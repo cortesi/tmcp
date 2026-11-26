@@ -16,6 +16,10 @@
 //!   for Code Exchange)
 //! - Automatic PKCE challenge generation and verification
 //! - CSRF protection via state parameter
+//! - Issuer validation of the authorization response (RFC 9207): the flow
+//!   records the issuer from the validated server metadata, and
+//!   `OAuth2Client::exchange_code` checks the response's `iss` against it, by
+//!   exact string comparison, before the code leaves the client
 //! - Secure token storage and management
 //!
 //! ### MCP-Specific Requirements
@@ -24,9 +28,20 @@
 //! - **Short-lived Tokens**: Support for token refresh to handle short-lived
 //!   access tokens
 //! - **Audience Binding**: Tokens are bound to specific MCP server endpoints
+//! - **Issuer Binding**: Credentials belong to the authorization server that
+//!   issued them. Key stored credentials by `OAuth2Config::issuer`, and
+//!   register again when the authorization server changes: a client refuses a
+//!   token of another issuer
 //!
 //! ### Dynamic Client Registration (RFC7591)
+//!
+//! MCP deprecates dynamic registration in favor of Client ID Metadata
+//! Documents: a client that can publish one, at an HTTPS URL that is also its
+//! client ID, uses it when the server metadata sets
+//! `client_id_metadata_document_supported`, and registers only otherwise.
 //! - Automatic client registration with OAuth providers
+//! - An `application_type` from the redirect URIs (`native` for loopback, `web`
+//!   otherwise), for OpenID Connect servers
 //! - OAuth metadata discovery via `.well-known` endpoints
 //! - Support for protected registration endpoints
 //! - Fallback mechanisms for manual registration
@@ -77,6 +92,9 @@
 //!         redirect_url: "http://localhost:8080/callback".to_string(),
 //!         resource: "https://mcp.example.com".to_string(),
 //!         scopes: vec!["read".to_string(), "write".to_string()],
+//!         // From the validated authorization server metadata.
+//!         issuer: Some("https://auth.example.com".to_string()),
+//!         iss_parameter_supported: true,
 //!     };
 //!
 //!     // Create OAuth client and start the callback server
@@ -87,10 +105,10 @@
 //!     let flow = oauth_client.begin_authorization();
 //!     println!("Open this URL in your browser: {}", flow.auth_url());
 //!
-//!     let (code, state) = callback_server.wait_for_callback().await?;
+//!     let callback = callback_server.wait_for_callback().await?;
 //!
-//!     // Exchange code for token
-//!     let token = oauth_client.exchange_code(flow, code, state).await?;
+//!     // Check the state and issuer of the callback, and exchange its code
+//!     let token = oauth_client.exchange_code(flow, callback).await?;
 //!     println!("Access token obtained!");
 //!
 //!     Ok(())
@@ -167,6 +185,8 @@
 //!         registration_endpoint: None, // Will discover registration endpoint
 //!         metadata: ClientMetadata::new("My MCP Client", "http://localhost:8080/callback")
 //!             .with_scopes(&["read".to_string()]),
+//!         issuer: Some("https://auth.example.com".to_string()),
+//!         iss_parameter_supported: true,
 //!     })
 //!     .await?;
 //!

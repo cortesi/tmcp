@@ -66,6 +66,17 @@ pub struct ClientMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
 
+    /// The kind of client for OpenID Connect registration: `native` or
+    /// `web`. Registration fills it in from the redirect URIs when it is
+    /// `None`: `native` when every one is loopback, and else `web`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub application_type: Option<String>,
+
+    /// The client ID of a client ID metadata document, which must equal the
+    /// URL of the document. Registration requests leave it out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+
     /// Additional metadata fields
     #[serde(flatten)]
     pub additional: HashMap<String, serde_json::Value>,
@@ -89,7 +100,20 @@ impl ClientMetadata {
             tos_uri: None,
             policy_uri: None,
             resource: None,
+            application_type: None,
+            client_id: None,
             additional: HashMap::new(),
+        }
+    }
+
+    /// Return the application type that the redirect URIs imply: `native`
+    /// when every one is a loopback URL, and else `web`.
+    pub fn implied_application_type(&self) -> &'static str {
+        let uris = self.redirect_uris.as_deref().unwrap_or_default();
+        if !uris.is_empty() && uris.iter().all(|uri| is_loopback_http_url(uri)) {
+            "native"
+        } else {
+            "web"
         }
     }
 
@@ -203,6 +227,10 @@ impl DynamicRegistrationClient {
         metadata: ClientMetadata,
         access_token: Option<&str>,
     ) -> Result<ClientRegistrationResponse, Error> {
+        let mut metadata = metadata;
+        if metadata.application_type.is_none() {
+            metadata.application_type = Some(metadata.implied_application_type().to_owned());
+        }
         let mut request = self
             .http_client
             .post(registration_endpoint)
@@ -236,6 +264,17 @@ impl DynamicRegistrationClient {
         } else {
             // Try to parse error response
             match response.json::<RegistrationError>().await {
+                // An OpenID Connect server checks the redirect URIs against
+                // the application type.
+                Ok(error) if error.error == "invalid_redirect_uri" => {
+                    Err(Error::AuthorizationFailed(format!(
+                        "Registration refused the redirect URIs {:?} for application_type \
+                         `{}`: {}",
+                        metadata.redirect_uris.unwrap_or_default(),
+                        metadata.application_type.unwrap_or_default(),
+                        error.error_description.unwrap_or_default()
+                    )))
+                }
                 Ok(error) => Err(Error::AuthorizationFailed(format!(
                     "Registration failed: {} - {}",
                     error.error,
@@ -297,6 +336,8 @@ impl OAuth2Config {
                 .scope
                 .map(|s| s.split_whitespace().map(String::from).collect())
                 .unwrap_or_default(),
+            issuer: None,
+            iss_parameter_supported: false,
         })
     }
 }
@@ -304,6 +345,20 @@ impl OAuth2Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn application_type_follows_the_redirect_uris() {
+        let native = ClientMetadata::new("Client", "http://127.0.0.1:8080/callback");
+        assert_eq!(native.implied_application_type(), "native");
+        let web = ClientMetadata::new("Client", "https://client.example.com/callback");
+        assert_eq!(web.implied_application_type(), "web");
+        let mut mixed = native;
+        mixed
+            .redirect_uris
+            .get_or_insert_with(Vec::new)
+            .push("https://client.example.com/callback".to_owned());
+        assert_eq!(mixed.implied_application_type(), "web");
+    }
 
     #[test]
     fn test_client_metadata_creation() {

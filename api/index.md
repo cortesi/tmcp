@@ -53,6 +53,6 @@ Example programs for tmcp.
 - Publish: crates.io
 - Workspace dependencies: tmcp
 - Workspace dependents: tmcp-examples (dev)
-- Unnameable: crate::auth::server::middleware::BearerAuthMiddleware
-- Items: 118
+- Unnameable: crate::auth::oauth_client::AuthorizationCallback, crate::auth::server::middleware::BearerAuthMiddleware
+- Items: 120
 - Exposes: axum, http, jsonwebtoken, reqwest, serde_core, serde_json, tmcp, tmcp-core, tokio, tower-layer, url

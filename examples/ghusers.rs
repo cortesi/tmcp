@@ -109,6 +109,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             redirect_url: format!("http://localhost:{}/callback", args.port),
             resource: GITHUB_MCP_ENDPOINT.to_string(),
             scopes: vec!["read:user".to_string()], // GitHub scope for reading user data
+            issuer: None,
+            iss_parameter_supported: false,
         };
 
         let oauth_client = OAuth2Client::new(config)?;
@@ -119,8 +121,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             refresh_token: None,
             expires_in: None,
             expires_at: None, // GitHub tokens don't expire by default
+            issuer: None,
         };
-        oauth_client.set_token(token).await;
+        oauth_client.set_token(token).await?;
 
         oauth_client
     } else {
@@ -135,6 +138,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             redirect_url: format!("http://localhost:{}/callback", args.port),
             resource: GITHUB_MCP_ENDPOINT.to_string(),
             scopes: vec!["read:user".to_string()],
+            issuer: None,
+            iss_parameter_supported: false,
         };
 
         let oauth_client = OAuth2Client::new(config)?;
@@ -156,12 +161,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
 
         debug!("Waiting for OAuth callback on port {}...", args.port);
-        let (code, state) = callback_server.wait_for_callback().await?;
+        let callback = callback_server.wait_for_callback().await?;
 
         debug!("Received authorization code, exchanging for token...");
 
         // Exchange code for token
-        let _token = oauth_client.exchange_code(flow, code, state).await?;
+        let _token = oauth_client.exchange_code(flow, callback).await?;
         debug!("Successfully obtained access token");
 
         oauth_client

@@ -55,6 +55,18 @@ pub struct OAuth2Config {
     pub resource: String,
     /// Requested OAuth scopes.
     pub scopes: Vec<String>,
+    /// The issuer identifier of the authorization server, from its validated
+    /// metadata.
+    ///
+    /// Each authorization flow records it, and checks the `iss` of the
+    /// authorization response against it (RFC 9207). The client's tokens
+    /// are bound to it: a token of another issuer is refused. Credentials
+    /// belong to one authorization server, so a store keys them by issuer.
+    pub issuer: Option<String>,
+    /// Whether the metadata of the authorization server sets
+    /// `authorization_response_iss_parameter_supported`. An authorization
+    /// response without `iss` then fails.
+    pub iss_parameter_supported: bool,
 }
 
 #[derive(Clone)]
@@ -68,6 +80,9 @@ pub struct OAuth2Token {
     pub expires_in: Option<Duration>,
     /// Optional expiration instant.
     pub expires_at: Option<Instant>,
+    /// The issuer of the authorization server that issued the token, when
+    /// known. A client of another issuer refuses the token.
+    pub issuer: Option<String>,
 }
 
 impl fmt::Debug for OAuth2Token {
@@ -80,6 +95,7 @@ impl fmt::Debug for OAuth2Token {
             )
             .field("expires_in", &self.expires_in)
             .field("expires_at", &self.expires_at)
+            .field("issuer", &self.issuer)
             .finish()
     }
 }
@@ -98,6 +114,12 @@ impl OAuth2Token {
             Instant::now(),
             SystemTime::now(),
         )
+    }
+
+    /// Return the token bound to the authorization server `issuer`.
+    pub fn with_issuer(mut self, issuer: impl Into<String>) -> Self {
+        self.issuer = Some(issuer.into());
+        self
     }
 
     /// Return the runtime expiration as a durable wall-clock time.
@@ -129,6 +151,7 @@ impl OAuth2Token {
             refresh_token,
             expires_in,
             expires_at,
+            issuer: None,
         }
     }
 
@@ -155,11 +178,19 @@ pub struct DynamicRegistrationConfig {
     pub token_url: String,
     /// Resource audience the registered client requests tokens for.
     pub resource: String,
-    /// Explicit registration endpoint; discovered from the auth URL origin when
-    /// `None`.
+    /// Explicit registration endpoint; discovered from the metadata of
+    /// `issuer` when `None`.
     pub registration_endpoint: Option<String>,
     /// Client metadata submitted to the registration endpoint.
     pub metadata: ClientMetadata,
+    /// The issuer identifier of the authorization server, from its validated
+    /// metadata. It locates the registration endpoint, and binds the
+    /// registered client: see [`OAuth2Config::issuer`]. A server without
+    /// metadata has none, and its auth URL origin stands in for discovery.
+    pub issuer: Option<String>,
+    /// Whether the authorization server promises `iss` in its authorization
+    /// responses: see [`OAuth2Config::iss_parameter_supported`].
+    pub iss_parameter_supported: bool,
 }
 
 /// In-flight authorization code flow state.
@@ -174,6 +205,32 @@ pub struct AuthorizationFlow {
     pkce_verifier: PkceCodeVerifier,
     /// Expected CSRF state value for the callback.
     csrf_token: CsrfToken,
+    /// The issuer that the response must name, recorded with the verifier.
+    issuer: Option<String>,
+    /// Whether the response must carry `iss`.
+    iss_parameter_supported: bool,
+}
+
+/// The parameters of an authorization response at the redirect URI.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthorizationCallback {
+    /// The authorization code.
+    pub code: String,
+    /// The `state` value, which must match the flow.
+    pub state: String,
+    /// The issuer that the authorization server named in the response
+    /// (RFC 9207), when it named one.
+    pub iss: Option<String>,
+}
+
+impl fmt::Debug for AuthorizationCallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthorizationCallback")
+            .field("code", &"[REDACTED]")
+            .field("state", &self.state)
+            .field("iss", &self.iss)
+            .finish()
+    }
 }
 
 impl AuthorizationFlow {
@@ -257,6 +314,8 @@ impl OAuth2Client {
             resource,
             registration_endpoint,
             mut metadata,
+            issuer,
+            iss_parameter_supported,
         } = config;
 
         if metadata.resource.is_none() {
@@ -266,15 +325,22 @@ impl OAuth2Client {
         let registration_client = DynamicRegistrationClient::for_endpoint(
             registration_endpoint.as_deref().unwrap_or(&auth_url),
         )?;
-        let reg_endpoint =
-            Self::registration_endpoint(&registration_client, &auth_url, registration_endpoint)
-                .await?;
+        let reg_endpoint = Self::registration_endpoint(
+            &registration_client,
+            issuer.as_deref(),
+            &auth_url,
+            registration_endpoint,
+        )
+        .await?;
 
         let registration = registration_client
             .register(&reg_endpoint, metadata, None)
             .await?;
 
-        let config = OAuth2Config::from_registration(registration, auth_url, token_url, resource)?;
+        let mut config =
+            OAuth2Config::from_registration(registration, auth_url, token_url, resource)?;
+        config.issuer = issuer;
+        config.iss_parameter_supported = iss_parameter_supported;
         Self::new(config)
     }
 
@@ -282,6 +348,7 @@ impl OAuth2Client {
     /// discovery.
     async fn registration_endpoint(
         registration_client: &DynamicRegistrationClient,
+        issuer: Option<&str>,
         auth_url: &str,
         registration_endpoint: Option<String>,
     ) -> Result<String, Error> {
@@ -289,14 +356,19 @@ impl OAuth2Client {
             return Ok(endpoint);
         }
 
-        let auth_url_parsed = Url::parse(auth_url)
-            .map_err(|e| Error::InvalidConfiguration(format!("Invalid auth URL: {e}")))?;
-        if !matches!(auth_url_parsed.scheme(), "http" | "https") {
-            return Err(Error::InvalidConfiguration(
-                "Auth URL must use http or https".to_string(),
-            ));
-        }
-        let issuer = auth_url_parsed.origin().ascii_serialization();
+        let issuer = match issuer {
+            Some(issuer) => issuer.to_owned(),
+            None => {
+                let auth_url_parsed = Url::parse(auth_url)
+                    .map_err(|e| Error::InvalidConfiguration(format!("Invalid auth URL: {e}")))?;
+                if !matches!(auth_url_parsed.scheme(), "http" | "https") {
+                    return Err(Error::InvalidConfiguration(
+                        "Auth URL must use http or https".to_string(),
+                    ));
+                }
+                auth_url_parsed.origin().ascii_serialization()
+            }
+        };
 
         registration_client
             .discover_registration_endpoint(&issuer)
@@ -394,19 +466,23 @@ impl OAuth2Client {
             auth_url,
             pkce_verifier,
             csrf_token,
+            issuer: self.config.issuer.clone(),
+            iss_parameter_supported: self.config.iss_parameter_supported,
         }
     }
 
-    /// Exchange an authorization code for a token, consuming the flow state.
+    /// Exchange the authorization code of a callback for a token, consuming
+    /// the flow state.
     ///
     /// The callback `state` is compared against the flow's CSRF token in
-    /// constant time.
+    /// constant time, and its `iss` against the flow's issuer (RFC 9207),
+    /// before the code goes to the token endpoint.
     pub async fn exchange_code(
         &self,
         flow: AuthorizationFlow,
-        code: String,
-        state: String,
+        callback: AuthorizationCallback,
     ) -> Result<OAuth2Token, Error> {
+        let AuthorizationCallback { code, state, iss } = callback;
         let state_matches: bool = state
             .as_bytes()
             .ct_eq(flow.csrf_token.secret().as_bytes())
@@ -414,6 +490,7 @@ impl OAuth2Client {
         if !state_matches {
             return Err(Error::AuthorizationFailed("CSRF token mismatch".into()));
         }
+        check_issuer(&flow, iss.as_deref())?;
         let _lifecycle_guard = self.lifecycle_lock.lock().await;
 
         let mut token_request = self
@@ -455,6 +532,7 @@ impl OAuth2Client {
             refresh_token: token_result.refresh_token().map(|t| t.secret().clone()),
             expires_in,
             expires_at: expires_in.map(|duration| Instant::now() + duration),
+            issuer: self.config.issuer.clone(),
         };
 
         self.install_token_locked(oauth_token.clone()).await;
@@ -584,6 +662,7 @@ impl OAuth2Client {
                 "Stored OAuth credential no longer exists".to_string(),
             ));
         };
+        self.check_token_issuer(&stored)?;
 
         let differs = match &*self.token.read().await {
             Some(cached) => cached.access_token != stored.access_token,
@@ -664,15 +743,37 @@ impl OAuth2Client {
                 .or_else(|| Some(refresh_token.to_string())),
             expires_in,
             expires_at: expires_in.map(|duration| Instant::now() + duration),
+            issuer: self.config.issuer.clone(),
         };
 
         Ok(oauth_token)
     }
 
     /// Set the current token in the cache.
-    pub async fn set_token(&self, token: OAuth2Token) {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AuthorizationFailed`] for a token of another issuer:
+    /// credentials bind to the authorization server that issued them, and a
+    /// change of server needs a new registration.
+    pub async fn set_token(&self, token: OAuth2Token) -> Result<(), Error> {
+        self.check_token_issuer(&token)?;
         let _lifecycle_guard = self.lifecycle_lock.lock().await;
         self.install_token_locked(token).await;
+        Ok(())
+    }
+
+    /// Refuse a token of another issuer than the client's.
+    fn check_token_issuer(&self, token: &OAuth2Token) -> Result<(), Error> {
+        match (&token.issuer, &self.config.issuer) {
+            (Some(token_issuer), Some(issuer)) if token_issuer != issuer => {
+                Err(Error::AuthorizationFailed(format!(
+                    "the credential belongs to issuer `{token_issuer}`, not `{issuer}`: \
+                     register with the new authorization server"
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Return the currently cached token, if one is present.
@@ -694,6 +795,29 @@ impl OAuth2Client {
                 .checked_add(1)
                 .expect("OAuth token revision overflow");
         });
+    }
+}
+
+/// Check the `iss` of an authorization response against the issuer that its
+/// flow recorded, by exact string comparison (RFC 9207 Section 2.4):
+///
+/// - a present `iss` must equal the recorded issuer;
+/// - an absent `iss` fails when the server promises it, and else passes.
+fn check_issuer(flow: &AuthorizationFlow, iss: Option<&str>) -> Result<(), Error> {
+    match (iss, flow.issuer.as_deref()) {
+        (Some(iss), Some(issuer)) if iss == issuer => Ok(()),
+        (Some(iss), Some(issuer)) => Err(Error::AuthorizationFailed(format!(
+            "the authorization response comes from issuer `{iss}`, not `{issuer}`"
+        ))),
+        (Some(iss), None) => Err(Error::AuthorizationFailed(format!(
+            "the authorization response names issuer `{iss}`, but the flow recorded none: \
+             set OAuth2Config::issuer from the authorization server metadata"
+        ))),
+        (None, _) if flow.iss_parameter_supported => Err(Error::AuthorizationFailed(
+            "the authorization response has no `iss`, which its authorization server promises"
+                .to_owned(),
+        )),
+        (None, _) => Ok(()),
     }
 }
 
@@ -726,7 +850,7 @@ const MAX_CALLBACK_REQUEST_LEN: usize = 8 * 1024;
 ///
 /// Surfaces `error`/`error_description` parameters from OAuth error redirects
 /// as authorization failures; otherwise both `code` and `state` are required.
-fn parse_callback_query(query: Option<&str>) -> Result<(String, String), Error> {
+fn parse_callback_query(query: Option<&str>) -> Result<AuthorizationCallback, Error> {
     let query = query.unwrap_or_default();
     if query.is_empty() {
         return Err(Error::AuthorizationFailed(
@@ -742,6 +866,7 @@ fn parse_callback_query(query: Option<&str>) -> Result<(String, String), Error> 
 
     let mut code = None;
     let mut state = None;
+    let mut iss = None;
     let mut error = None;
     let mut error_description = None;
 
@@ -749,6 +874,7 @@ fn parse_callback_query(query: Option<&str>) -> Result<(String, String), Error> 
         match key.as_ref() {
             "code" => code = Some(value.into_owned()),
             "state" => state = Some(value.into_owned()),
+            "iss" => iss = Some(value.into_owned()),
             "error" => error = Some(value.into_owned()),
             "error_description" => error_description = Some(value.into_owned()),
             _ => {}
@@ -767,7 +893,7 @@ fn parse_callback_query(query: Option<&str>) -> Result<(String, String), Error> 
         code.ok_or_else(|| Error::AuthorizationFailed("Missing authorization code".to_string()))?;
     let state = state.ok_or_else(|| Error::AuthorizationFailed("Missing state".to_string()))?;
 
-    Ok((code, state))
+    Ok(AuthorizationCallback { code, state, iss })
 }
 
 /// Split a request target into its path and optional query string.
@@ -898,13 +1024,13 @@ impl OAuth2CallbackServer {
         format!("http://127.0.0.1:{}/callback", self.port)
     }
 
-    /// Wait for the OAuth redirect callback and return (code, state).
+    /// Wait for the OAuth redirect callback and return its parameters.
     ///
     /// Requests for paths other than `/callback` (e.g. `/favicon.ico`) receive
     /// a 404 response and the server keeps waiting. OAuth error redirects
     /// surface their `error`/`error_description` parameters as an
     /// authorization failure.
-    pub async fn wait_for_callback(&self) -> Result<(String, String), Error> {
+    pub async fn wait_for_callback(&self) -> Result<AuthorizationCallback, Error> {
         loop {
             let (mut stream, _) = self.listener.accept().await.map_err(|e| {
                 Error::Transport(format!("Failed to accept callback connection: {e}"))
@@ -930,7 +1056,7 @@ impl OAuth2CallbackServer {
             }
 
             match parse_callback_query(query) {
-                Ok((code, state)) => {
+                Ok(callback) => {
                     send_http_response(
                         &mut stream,
                         "200 OK",
@@ -938,7 +1064,7 @@ impl OAuth2CallbackServer {
                         SUCCESS_HTML,
                     )
                     .await?;
-                    return Ok((code, state));
+                    return Ok(callback);
                 }
                 Err(err) => {
                     let message = err.to_string();
@@ -1018,6 +1144,8 @@ mod tests {
             redirect_url: "http://127.0.0.1/callback".to_owned(),
             resource: "https://example.com/mcp".to_owned(),
             scopes: Vec::new(),
+            issuer: None,
+            iss_parameter_supported: false,
         }
     }
 
@@ -1028,6 +1156,7 @@ mod tests {
             refresh_token: Some("secret-refresh".to_string()),
             expires_in: Some(Duration::from_secs(60)),
             expires_at: None,
+            issuer: None,
         };
 
         let debug = format!("{token:?}");
@@ -1099,8 +1228,10 @@ mod tests {
                 refresh_token: Some("refresh".to_owned()),
                 expires_in: None,
                 expires_at: None,
+                issuer: None,
             })
-            .await;
+            .await
+            .unwrap();
 
         revisions.changed().await.unwrap();
         assert_eq!(*revisions.borrow_and_update(), 1);
@@ -1127,10 +1258,12 @@ mod tests {
         let state = flow.csrf_token.secret().clone();
         let mut revisions = client.subscribe_token_revisions();
 
-        let token = client
-            .exchange_code(flow, "code".to_owned(), state)
-            .await
-            .unwrap();
+        let callback = AuthorizationCallback {
+            code: "code".to_owned(),
+            state,
+            iss: None,
+        };
+        let token = client.exchange_code(flow, callback).await.unwrap();
 
         revisions.changed().await.unwrap();
         assert_eq!(*revisions.borrow_and_update(), 1);
@@ -1170,6 +1303,8 @@ mod tests {
             redirect_url: "http://127.0.0.1:8080/callback".to_string(),
             resource: "https://mcp.example.com".to_string(),
             scopes: vec![],
+            issuer: None,
+            iss_parameter_supported: false,
         };
 
         let err = OAuth2Client::new(config).map(|_| ()).unwrap_err();
@@ -1184,5 +1319,66 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("access_denied"));
         assert!(err.to_string().contains("User cancelled"));
+    }
+
+    #[test]
+    fn callback_query_carries_the_issuer() {
+        let callback =
+            parse_callback_query(Some("code=c&state=s&iss=https%3A%2F%2Fauth.example.com"))
+                .unwrap();
+        assert_eq!(callback.iss.as_deref(), Some("https://auth.example.com"));
+        assert!(!format!("{callback:?}").contains("\"c\""));
+    }
+
+    #[test]
+    fn the_issuer_of_a_response_follows_the_rfc_9207_table() {
+        let client = |issuer: Option<&str>, supported: bool| {
+            let mut config = test_config();
+            config.issuer = issuer.map(str::to_owned);
+            config.iss_parameter_supported = supported;
+            OAuth2Client::new(config).unwrap()
+        };
+        let issuer = "https://auth.example.com";
+        let check = |client: &OAuth2Client, iss: Option<&str>| {
+            check_issuer(&client.begin_authorization(), iss)
+        };
+        // Supported: a present iss must match, and an absent one fails.
+        let strict = client(Some(issuer), true);
+        assert!(check(&strict, Some(issuer)).is_ok());
+        assert!(check(&strict, Some("https://auth.example.com/")).is_err());
+        assert!(check(&strict, Some("https://AUTH.example.com")).is_err());
+        assert!(check(&strict, None).is_err());
+        // Not supported: a present iss must still match, and an absent one
+        // passes.
+        let lax = client(Some(issuer), false);
+        assert!(check(&lax, Some(issuer)).is_ok());
+        assert!(check(&lax, Some("https://evil.example.com")).is_err());
+        assert!(check(&lax, None).is_ok());
+        // A present iss with no recorded issuer fails.
+        let unknown = client(None, false);
+        assert!(check(&unknown, Some(issuer)).is_err());
+        assert!(check(&unknown, None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn tokens_bind_to_their_issuer() {
+        let mut config = test_config();
+        config.issuer = Some("https://auth.example.com".to_owned());
+        let client = OAuth2Client::new(config).unwrap();
+        let token = OAuth2Token::from_system_time("access".to_owned(), None, None);
+        client
+            .set_token(token.clone().with_issuer("https://auth.example.com"))
+            .await
+            .unwrap();
+        client.set_token(token.clone()).await.unwrap();
+        let error = client
+            .set_token(token.with_issuer("https://other.example.com"))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("register with the new authorization server")
+        );
     }
 }

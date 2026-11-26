@@ -582,8 +582,10 @@ pub const RESOURCE_NOT_FOUND: i32 = -32002;
 /// Legacy MCP error code (2025-11-25 only) for a request that needs a URL
 /// elicitation. Modern servers ask through an input-required result.
 pub const URL_ELICITATION_REQUIRED: i32 = -32042;
-/// Implementation-specific JSON-RPC error code indicating authorization failed.
-pub const AUTHORIZATION_FAILED: i32 = -32041;
+/// Implementation-defined JSON-RPC error code indicating authorization failed.
+/// A client makes it for an HTTP 401; it lies in the range that the
+/// specification leaves to implementations (`-32000` to `-32019`).
+pub const AUTHORIZATION_FAILED: i32 = -32010;
 
 /// MCP error code: the HTTP headers of a request do not match its body, or a
 /// required header is missing or malformed.
