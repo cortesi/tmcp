@@ -166,6 +166,14 @@ pub enum Error {
     InputRequired(Box<InputRequiredResult>),
 }
 
+impl From<InputRequiredResult> for Error {
+    /// Ask for client input: a handler returns the input-required result
+    /// with `?` or `Err(result.into())`.
+    fn from(result: InputRequiredResult) -> Self {
+        Self::InputRequired(Box::new(result))
+    }
+}
+
 #[derive(Debug, Clone, Error)]
 /// Error type for tool calls that should be surfaced as tool results.
 #[error("{code}: {message}")]

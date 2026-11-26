@@ -431,6 +431,53 @@ impl ClientRequest {
         }
     }
 
+    /// Return the answers and the request state of a retry, for the requests
+    /// that accept client input.
+    pub fn input(&self) -> (Option<&InputResponses>, Option<&str>) {
+        match self {
+            Self::CallTool {
+                input_responses,
+                request_state,
+                ..
+            }
+            | Self::GetPrompt {
+                input_responses,
+                request_state,
+                ..
+            }
+            | Self::ReadResource {
+                input_responses,
+                request_state,
+                ..
+            } => (input_responses.as_ref(), request_state.as_deref()),
+            _ => (None, None),
+        }
+    }
+
+    /// Set the answers and the request state of a retry. Requests that do not
+    /// accept client input stay as they are.
+    pub fn set_input(&mut self, responses: Option<InputResponses>, state: Option<String>) {
+        if let Self::CallTool {
+            input_responses,
+            request_state,
+            ..
+        }
+        | Self::GetPrompt {
+            input_responses,
+            request_state,
+            ..
+        }
+        | Self::ReadResource {
+            input_responses,
+            request_state,
+            ..
+        } = self
+        {
+            *input_responses = responses;
+            *request_state = state;
+        }
+    }
+
     /// Return the request `_meta`, if present.
     pub fn meta(&self) -> Option<&RequestMeta> {
         match self {

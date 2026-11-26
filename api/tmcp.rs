@@ -130,18 +130,18 @@ use tmcp_core::schema::{
     ArgumentInfo, CallToolResponse, CallToolResult, CancelTaskResult, ClientCapabilities,
     ClientNotification, ClientRequest, CompleteContext, CompleteResult, CreateMessageParams,
     CreateMessageResult, Cursor, ElicitRequestParams, ElicitResult, Era, GetPromptResult,
-    GetTaskPayloadResult, GetTaskResult, Implementation, InitializeResult, JSONRPCMessage,
-    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListRootsResult,
-    ListTasksResult, ListToolsResult, LoggingLevel, ProgressToken, Prompt, ProtocolVersion,
-    ReadResourceResult, Reference, RequestId, RequestMeta, Resource, ResourceTemplate,
-    ServerDescription, ServerNotification, ServerRequest, SupportedProtocolVersions, TaskMetadata,
-    Tool,
+    GetTaskPayloadResult, GetTaskResult, Implementation, InitializeResult, InputResponses,
+    JSONRPCMessage, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
+    ListRootsResult, ListTasksResult, ListToolsResult, LoggingLevel, ProgressToken, Prompt,
+    ProtocolVersion, ReadResourceResult, Reference, RequestId, RequestMeta, Resource,
+    ResourceTemplate, ServerDescription, ServerNotification, ServerRequest,
+    SupportedProtocolVersions, TaskMetadata, Tool,
 };
 pub use tmcp_core::{
     Arguments, Error, McpApi, McpApiOptions, McpApiRefreshSnapshot, McpApiRefreshState,
-    McpApiRenderOptions, Result, TOOL_ERROR_INTERNAL, TOOL_ERROR_INVALID_INPUT,
-    TOOL_ERROR_NOT_FOUND, TOOL_ERROR_TIMEOUT, ToolError, ToolResponse, ToolResult, render_mcp_api,
-    schema,
+    McpApiRenderOptions, RequestStateCodec, Result, StateBinding, TOOL_ERROR_INTERNAL,
+    TOOL_ERROR_INVALID_INPUT, TOOL_ERROR_NOT_FOUND, TOOL_ERROR_TIMEOUT, ToolError, ToolResponse,
+    ToolResult, render_mcp_api, schema,
 };
 pub use tmcp_macros::{
     Group, ToolResponse, delegate_server_handler, group, mcp_server, tool, tool_group, tool_params,
@@ -1427,7 +1427,24 @@ impl ServerCtx {
         client: impl 'static + ClientHandler,
     ) -> Self;
 
+    /// Decode the answer under `key` of a retry of the current request, or
+    /// return `None` without one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidParams`] when the answer does not decode as
+    /// `T`.
+    pub fn input<T: DeserializeOwned>(&self, key: &str) -> crate::Result<Option<T>>;
+
+    /// Return the answers that a retry of the current request carries, for a
+    /// handler that asked with an explicit input-required result.
+    #[must_use]
+    pub fn input_responses(&self) -> Option<&InputResponses>;
+
     /// Return whether the current request has been cancelled.
+    ///
+    /// A handler that asked for client input on a modern request follows the
+    /// retry that it answers now.
     #[must_use]
     pub fn is_cancelled(&self) -> bool;
 
@@ -1472,6 +1489,11 @@ impl ServerCtx {
     /// Return one `_meta` field the client sent with the active request.
     #[must_use]
     pub fn request_meta(&self, key: &str) -> Option<&Value>;
+
+    /// Return the request state that a retry of the current request carries,
+    /// for a handler that asked with an explicit input-required result.
+    #[must_use]
+    pub fn request_state(&self) -> Option<&str>;
 
     /// Check that the client declared `required` for the current request.
     ///
@@ -1530,6 +1552,15 @@ impl ServerCtx {
     /// an HTTP request. A host without a transport can set its own values.
     #[must_use]
     pub fn with_extensions(&self, extensions: Extensions) -> Self;
+
+    /// Create a new context that carries the answers and the request state of
+    /// a retry.
+    #[must_use]
+    pub fn with_input(
+        &self,
+        responses: Option<InputResponses>,
+        request_state: Option<String>,
+    ) -> Self;
 
     /// Create a new context with a specific progress token.
     #[must_use]

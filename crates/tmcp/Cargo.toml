@@ -21,6 +21,7 @@ async-trait = "0.1"
 bytes = "1.11"
 dashmap = "6.1"
 futures = "0.3"
+getrandom = "0.3"
 http = "1.4"
 schemars = "1.1"
 serde = { version = "1.0", features = ["derive"] }

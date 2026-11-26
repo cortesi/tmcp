@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-use futures::{SinkExt, StreamExt};
+use futures::{SinkExt, StreamExt, future::try_join_all};
 use serde::de::DeserializeOwned;
 #[cfg(unix)]
 use tokio::net::UnixListener;
@@ -27,12 +27,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    Error, Result,
+    Error, Result, StateBinding,
     connection::ServerHandler,
     context::ServerCtx,
     era::{self, LegacySession, RequestContext, Routed},
+    input::{Current, Event, HeldTable},
     jsonrpc::{
-        create_jsonrpc_notification, jsonrpc_response_in, parse_typed_notification,
+        create_jsonrpc_notification, jsonrpc_response_in, params_object, parse_typed_notification,
         parse_typed_request,
     },
     request_handler::RequestHandler,
@@ -910,6 +911,9 @@ struct Dispatch {
     /// The server software from `describe`, for the `_meta` of modern
     /// results. The first modern request fills it.
     server_info: OnceCell<Option<Implementation>>,
+    /// The handlers that wait for the retry of a request that asked for
+    /// client input.
+    held: HeldTable,
 }
 
 impl Dispatch {
@@ -919,6 +923,7 @@ impl Dispatch {
             versions,
             cache: CacheHints::default(),
             server_info: OnceCell::new(),
+            held: HeldTable::new(),
         }
     }
 
@@ -994,7 +999,7 @@ fn spawn_request_handler(
 
     tokio::spawn(async move {
         let request_id = request.id.clone();
-        let response = dispatch_request(&*conn, request, &ctx, &dispatch).await;
+        let response = dispatch_request(&conn, request, &ctx, &dispatch).await;
         let suppressed = ctx.finish_request();
         in_flight_requests.fetch_sub(1, Ordering::SeqCst);
 
@@ -1151,7 +1156,7 @@ fn finish_result(
 /// Parse one request, dispatch it to the handler with the request context
 /// `context`, and build its response in the era of the request.
 async fn dispatch_request(
-    connection: &dyn ServerHandler,
+    connection: &Arc<dyn ServerHandler>,
     request: JSONRPCRequest,
     context: &ServerCtx,
     dispatch: &Dispatch,
@@ -1164,19 +1169,151 @@ async fn dispatch_request(
     tracing::info!("Server handling request: {:?} method: {}", id, method);
     let era = context.era();
 
+    // The digest of the params binds the request state of a held handler to
+    // its request; params whose `_meta` does not encode have none.
+    let params_map = params.clone().and_then(|params| params_object(params).ok());
     let result = match parse_typed_request::<ClientRequest>(&method, params) {
         Ok(ClientRequest::Discover { .. }) => {
-            discover(connection, context, &dispatch.versions).await
+            discover(connection.as_ref(), context, &dispatch.versions).await
         }
+        Ok(client_request) if era::accepts_input_required(&method) => match era {
+            Era::Modern => {
+                let binding = StateBinding::new(&method, params_map.as_ref(), None);
+                held_round(
+                    connection,
+                    client_request,
+                    context,
+                    &dispatch.held,
+                    &binding,
+                )
+                .await
+            }
+            Era::Legacy => legacy_rounds(connection.as_ref(), client_request, context).await,
+        },
         Ok(client_request) => connection.handle_request(context, client_request).await,
         Err(e) => Err(e),
     };
     let server_info = match era {
-        Era::Modern => dispatch.server_info(connection, context).await,
+        Era::Modern => dispatch.server_info(connection.as_ref(), context).await,
         Era::Legacy => None,
     };
     let result = finish_result(era, &method, result, server_info, dispatch.cache);
     jsonrpc_response_in(era, id, result)
+}
+
+/// The most rounds of client input that a legacy request runs for a handler
+/// that asks with explicit input-required results.
+const MAX_LEGACY_INPUT_ROUNDS: usize = 8;
+
+/// Return the request that a held handler answers: the request of
+/// `context`, with the progress token and log level of `request`.
+fn current_request(context: &ServerCtx, request: &ClientRequest) -> Current {
+    Current {
+        cancel: context.cancel_token().unwrap_or_default(),
+        progress_token: request.meta().and_then(|meta| meta.progress_token.clone()),
+        progress_counter: Arc::default(),
+        log_level: context
+            .request_context()
+            .and_then(|request| request.log_level),
+    }
+}
+
+/// Run one round of a modern request that may ask for client input.
+///
+/// A retry whose request state names a held handler resumes it. Any other
+/// request starts its handler on a task of its own. The round ends with the
+/// outcome of the handler, or with an input-required result when the handler
+/// asks for input, which keeps the handler until the retry.
+async fn held_round(
+    connection: &Arc<dyn ServerHandler>,
+    request: ClientRequest,
+    context: &ServerCtx,
+    table: &HeldTable,
+    binding: &StateBinding,
+) -> Result<serde_json::Value> {
+    let current = current_request(context, &request);
+    let (responses, state) = request.input();
+    let (responses, state) = (responses.cloned(), state.map(str::to_owned));
+    let held = match state
+        .as_deref()
+        .and_then(|state| table.resume(state, binding, responses.as_ref(), current.clone()))
+    {
+        Some(resumed) => resumed?,
+        None => {
+            let held = table.start(current);
+            let handler_context = context
+                .with_held(Arc::clone(&held))
+                .with_input(responses, state);
+            let connection = Arc::clone(connection);
+            let task_held = Arc::clone(&held);
+            tokio::spawn(async move {
+                let outcome = connection.handle_request(&handler_context, request).await;
+                task_held.finish(outcome);
+            });
+            held
+        }
+    };
+    match held.next_event().await {
+        Event::Outcome(outcome) => {
+            table.forget(&held);
+            outcome
+        }
+        Event::Asks(requests) => {
+            let state = table.park(&held, binding)?;
+            Ok(serde_json::to_value(InputRequiredResult::new(
+                Some(requests),
+                Some(state),
+            ))?)
+        }
+    }
+}
+
+/// Run a legacy request whose handler may ask for input with explicit
+/// input-required results.
+///
+/// The legacy era lets the server ask the client directly, so each round
+/// sends the input requests as legacy requests at the same time, and runs the
+/// handler again with the answers and the request state.
+async fn legacy_rounds(
+    connection: &dyn ServerHandler,
+    request: ClientRequest,
+    context: &ServerCtx,
+) -> Result<serde_json::Value> {
+    let mut round_context = context.clone();
+    for _ in 0..MAX_LEGACY_INPUT_ROUNDS {
+        match connection
+            .handle_request(&round_context, request.clone())
+            .await
+        {
+            Err(Error::InputRequired(input)) => {
+                let asks = input
+                    .input_requests
+                    .iter()
+                    .flat_map(InputRequests::iter)
+                    .map(|(key, ask)| async move {
+                        let answer = match ask {
+                            InputRequest::Elicit(params) => {
+                                serde_json::to_value(context.elicit((**params).clone()).await?)
+                            }
+                            InputRequest::CreateMessage(params) => serde_json::to_value(
+                                context.create_message((**params).clone()).await?,
+                            ),
+                            InputRequest::ListRoots(_) => {
+                                serde_json::to_value(context.list_roots().await?)
+                            }
+                        }?;
+                        Ok::<_, Error>((key.clone(), answer))
+                    });
+                let answers = try_join_all(asks).await?;
+                let responses = InputResponses(answers.into_iter().collect());
+                round_context = context.with_input(Some(responses), input.request_state.clone());
+            }
+            outcome => return outcome,
+        }
+    }
+    Err(Error::InternalError(format!(
+        "the handler asked for client input more than {MAX_LEGACY_INPUT_ROUNDS} times"
+    )))
 }
 
 /// Handle one client request with a server handler, without a transport.

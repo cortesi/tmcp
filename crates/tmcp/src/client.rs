@@ -3,7 +3,7 @@ use std::path::Path;
 use std::{collections::HashMap, future::Future, process::Stdio, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use futures::{SinkExt, StreamExt};
+use futures::{SinkExt, StreamExt, future::try_join_all};
 use serde::{Serialize, de::DeserializeOwned};
 #[cfg(unix)]
 use tokio::net::UnixStream;
@@ -35,6 +35,9 @@ use crate::{
 /// Maximum number of queued outbound client notifications before backpressure
 /// applies.
 const CLIENT_NOTIFICATION_BUFFER: usize = 64;
+
+/// The most rounds of client input that one request runs before it fails.
+const MAX_INPUT_ROUNDS: usize = 8;
 
 /// How long `init` waits for the answer to its `server/discover` probe before
 /// it treats the server as legacy.
@@ -671,6 +674,61 @@ where
         self.request_handler.request(request).await
     }
 
+    /// Send a request that may ask for client input, and drive its rounds.
+    ///
+    /// An input-required result goes to the client handler: each input
+    /// request to [`ClientHandler::elicit`], [`ClientHandler::create_message`],
+    /// or [`ClientHandler::list_roots`], at the same time. The request then
+    /// goes again, with a new ID, the answers, and the exact request state.
+    /// A server that asks more than a bound of times fails the request.
+    async fn request_with_input<T>(&self, mut request: ClientRequest) -> Result<T>
+    where
+        T: DeserializeOwned + Send + 'static,
+    {
+        for _ in 0..MAX_INPUT_ROUNDS {
+            match self.request_and_wait::<T>(request.clone()).await {
+                Err(Error::InputRequired(input)) => {
+                    let responses = self.answer_input(&input).await?;
+                    request.set_input(responses, input.request_state.clone());
+                }
+                outcome => return outcome,
+            }
+        }
+        Err(Error::Protocol(format!(
+            "the server asked for client input more than {MAX_INPUT_ROUNDS} times"
+        )))
+    }
+
+    /// Answer the input requests of an input-required result with the client
+    /// handler.
+    async fn answer_input(&self, input: &InputRequiredResult) -> Result<Option<InputResponses>> {
+        let Some(requests) = &input.input_requests else {
+            return Ok(None);
+        };
+        let context = self
+            .context
+            .as_ref()
+            .ok_or_else(|| Error::InternalError("Client context not available".into()))?;
+        let answers = requests.iter().map(|(key, ask)| async move {
+            let answer = match ask {
+                InputRequest::Elicit(params) => {
+                    serde_json::to_value(self.connection.elicit(context, (**params).clone()).await?)
+                }
+                InputRequest::CreateMessage(params) => serde_json::to_value(
+                    self.connection
+                        .create_message(context, "sampling/createMessage", (**params).clone())
+                        .await?,
+                ),
+                InputRequest::ListRoots(_) => {
+                    serde_json::to_value(self.connection.list_roots(context).await?)
+                }
+            }?;
+            Ok::<_, Error>((key.clone(), answer))
+        });
+        let answers = try_join_all(answers).await?;
+        Ok(Some(InputResponses(answers.into_iter().collect())))
+    }
+
     /// Send a notification to the server
     async fn send_notification(
         &self,
@@ -963,7 +1021,7 @@ where
     ) -> Result<CallToolResult> {
         let args = crate::Arguments::from_struct(arguments)?;
         let request = ClientRequest::call_tool(name, Some(args), None);
-        self.request_and_wait(request).await
+        self.request_with_input(request).await
     }
 
     /// Call a tool with a request-scoped progress token.
@@ -990,7 +1048,7 @@ where
                 ..RequestMeta::default()
             }),
         };
-        self.request_and_wait(request).await
+        self.request_with_input(request).await
     }
 
     /// Call a tool with arguments and task metadata.
@@ -1005,7 +1063,7 @@ where
     ) -> Result<CallToolResponse> {
         let args = crate::Arguments::from_struct(arguments)?;
         let request = ClientRequest::call_tool(name, Some(args), task);
-        self.request_and_wait(request).await
+        self.request_with_input(request).await
     }
 
     /// Call a tool and deserialize the JSON text response into a typed result.
@@ -1123,7 +1181,7 @@ where
 
     /// Read a resource by URI
     pub async fn read_resource(&self, uri: impl Into<String> + Send) -> Result<ReadResourceResult> {
-        self.request_and_wait(ClientRequest::read_resource(uri))
+        self.request_with_input(ClientRequest::read_resource(uri))
             .await
     }
 
@@ -1163,7 +1221,7 @@ where
         name: impl Into<String> + Send,
         arguments: Option<HashMap<String, String>>,
     ) -> Result<GetPromptResult> {
-        self.request_and_wait(ClientRequest::get_prompt(name, arguments))
+        self.request_with_input(ClientRequest::get_prompt(name, arguments))
             .await
     }
 

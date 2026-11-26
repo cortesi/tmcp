@@ -24,6 +24,7 @@ use std::{
     path::Path,
     str::FromStr,
     sync::Arc,
+    time::{Duration, SystemTime},
     vec::IntoIter,
 };
 
@@ -267,6 +268,8 @@ impl Error {
     pub fn tool_execution_failed(tool: impl Into<String>, message: impl Into<String>) -> Self;
 }
 
+impl From<InputRequiredResult> for Error {}
+
 impl From<serde_json::Error> for Error {}
 
 impl From<std::io::Error> for Error {}
@@ -360,8 +363,53 @@ pub struct McpApiRenderOptions {
     pub color: bool,
 }
 
+/// Seals and opens request state with a secret key.
+#[derive(Clone)]
+pub struct RequestStateCodec {/* private fields */}
+
+impl RequestStateCodec {
+    /// Create a codec with a secret `key`, whose state stays valid for `ttl`.
+    pub fn new(key: [u8; 32], ttl: Duration) -> Self;
+
+    /// Open a sealed state for the request `binding` at `now`, and return
+    /// its payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InputExpired`] when the state is malformed, its tag
+    /// does not verify, it has expired, or it belongs to another method,
+    /// params, or principal.
+    pub fn open(
+        &self,
+        binding: &StateBinding,
+        state: &str,
+        now: SystemTime,
+    ) -> crate::Result<Value>;
+
+    /// Seal `payload` for the request `binding`, valid from `now` for the
+    /// time to live of the codec.
+    pub fn seal(&self, binding: &StateBinding, payload: Value, now: SystemTime) -> String;
+}
+
 /// Result alias using the crate error type.
 pub type Result<T> = Result<T, Error>;
+
+/// The request that a sealed state belongs to.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StateBinding {
+    /// The method of the request.
+    pub method: String,
+    /// The SHA-256 digest of the params of the request, without `_meta`,
+    /// `inputResponses`, and `requestState`, in hex.
+    pub params_digest: String,
+    /// The authenticated principal of the request, if any.
+    pub principal: Option<String>,
+}
+
+impl StateBinding {
+    /// Bind state to a request of `method` with `params` and `principal`.
+    pub fn new(method: &str, params: Option<&Map<String, Value>>, principal: Option<&str>) -> Self;
+}
 
 /// Error type for tool calls that should be surfaced as tool results.
 #[derive(Clone, Debug, Display, std::error::Error)]
@@ -397,6 +445,10 @@ impl ToolError {
 
 /// Result alias for tool calls that return structured tool errors.
 pub type ToolResult<T = CallToolResult> = Result<T, ToolError>;
+
+/// Return the digest of the params of a request, without the fields that a
+/// retry adds or changes.
+pub fn params_digest(params: Option<&Map<String, Value>>) -> String;
 
 /// Render an MCP API snapshot for a human reader.
 pub fn render_mcp_api(api: &McpApi, options: McpApiRenderOptions) -> String;
@@ -1328,6 +1380,10 @@ pub mod schema {
             client_info: Implementation,
         ) -> Self;
 
+        /// Return the answers and the request state of a retry, for the requests
+        /// that accept client input.
+        pub fn input(&self) -> (Option<&InputResponses>, Option<&str>);
+
         /// Create a new ListPrompts request
         pub fn list_prompts(cursor: Option<Cursor>) -> Self;
 
@@ -1357,6 +1413,10 @@ pub mod schema {
 
         /// Create a new ReadResource request
         pub fn read_resource(uri: impl Into<String>) -> Self;
+
+        /// Set the answers and the request state of a retry. Requests that do not
+        /// accept client input stay as they are.
+        pub fn set_input(&mut self, responses: Option<InputResponses>, state: Option<String>);
 
         /// Create a new SetLevel request
         pub fn set_level(level: LoggingLevel) -> Self;
@@ -2361,6 +2421,22 @@ pub mod schema {
 
         /// Return the client capabilities that the requests need together.
         pub fn required_capabilities(&self) -> ClientCapabilities;
+
+        /// Ask the client to sample a model under `key`.
+        pub fn with_create_message(
+            self,
+            key: impl Into<String>,
+            params: CreateMessageParams,
+        ) -> Self;
+
+        /// Ask the user for input under `key`.
+        pub fn with_elicit(self, key: impl Into<String>, params: ElicitRequestParams) -> Self;
+
+        /// Ask for the client's roots under `key`.
+        pub fn with_list_roots(self, key: impl Into<String>) -> Self;
+
+        /// Set the opaque state that the client echoes on the retry.
+        pub fn with_state(self, state: impl Into<String>) -> Self;
     }
 
     impl InputRequiredResult {

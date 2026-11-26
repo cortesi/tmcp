@@ -1,0 +1,241 @@
+//! Integrity-protected request state for multi round-trip requests.
+//!
+//! A server that puts state into `requestState` gets it back from a client,
+//! which may change it. The spec requires the server to protect state that
+//! affects authorization or business logic, and to reject state that fails
+//! verification. [`RequestStateCodec`] seals a payload with an HMAC-SHA256
+//! tag, an expiry, the method and a digest of the params of the request, and
+//! an optional principal, and opens only state that matches all of them.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::{Hmac, KeyInit, Mac};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+
+use crate::{Error, Result};
+
+/// The HMAC of the codec.
+type HmacSha256 = Hmac<Sha256>;
+
+/// The request that a sealed state belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateBinding {
+    /// The method of the request.
+    pub method: String,
+    /// The SHA-256 digest of the params of the request, without `_meta`,
+    /// `inputResponses`, and `requestState`, in hex.
+    pub params_digest: String,
+    /// The authenticated principal of the request, if any.
+    pub principal: Option<String>,
+}
+
+impl StateBinding {
+    /// Bind state to a request of `method` with `params` and `principal`.
+    pub fn new(method: &str, params: Option<&Map<String, Value>>, principal: Option<&str>) -> Self {
+        Self {
+            method: method.to_owned(),
+            params_digest: params_digest(params),
+            principal: principal.map(str::to_owned),
+        }
+    }
+}
+
+/// Return the digest of the params of a request, without the fields that a
+/// retry adds or changes.
+pub fn params_digest(params: Option<&Map<String, Value>>) -> String {
+    let mut params = params.cloned().unwrap_or_default();
+    params.remove("_meta");
+    params.remove("inputResponses");
+    params.remove("requestState");
+    // A `Map` without `preserve_order` keeps its keys sorted, so the encoding
+    // is canonical.
+    let encoded = serde_json::to_vec(&Value::Object(params)).expect("JSON values encode");
+    Sha256::digest(encoded)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The sealed claims of a request state.
+#[derive(Debug, Serialize, Deserialize)]
+struct Claims {
+    /// The method of the request.
+    m: String,
+    /// The params digest of the request.
+    d: String,
+    /// The principal of the request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p: Option<String>,
+    /// The expiry, in milliseconds since the Unix epoch.
+    e: u64,
+    /// The payload of the server.
+    s: Value,
+}
+
+/// Seals and opens request state with a secret key.
+#[derive(Clone)]
+pub struct RequestStateCodec {
+    /// The secret HMAC key.
+    key: [u8; 32],
+    /// How long a sealed state stays valid.
+    ttl: Duration,
+}
+
+impl RequestStateCodec {
+    /// Create a codec with a secret `key`, whose state stays valid for `ttl`.
+    pub fn new(key: [u8; 32], ttl: Duration) -> Self {
+        Self { key, ttl }
+    }
+
+    /// Seal `payload` for the request `binding`, valid from `now` for the
+    /// time to live of the codec.
+    pub fn seal(&self, binding: &StateBinding, payload: Value, now: SystemTime) -> String {
+        let claims = Claims {
+            m: binding.method.clone(),
+            d: binding.params_digest.clone(),
+            p: binding.principal.clone(),
+            e: millis(now + self.ttl),
+            s: payload,
+        };
+        let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).expect("claims encode"));
+        let tag = URL_SAFE_NO_PAD.encode(self.tag(body.as_bytes()));
+        format!("{body}.{tag}")
+    }
+
+    /// Open a sealed state for the request `binding` at `now`, and return
+    /// its payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InputExpired`] when the state is malformed, its tag
+    /// does not verify, it has expired, or it belongs to another method,
+    /// params, or principal.
+    pub fn open(&self, binding: &StateBinding, state: &str, now: SystemTime) -> Result<Value> {
+        let (body, tag) = state
+            .split_once('.')
+            .ok_or_else(|| rejected("the request state is malformed"))?;
+        let tag = URL_SAFE_NO_PAD
+            .decode(tag)
+            .map_err(|_| rejected("the request state is malformed"))?;
+        let mut mac = self.mac();
+        mac.update(body.as_bytes());
+        mac.verify_slice(&tag)
+            .map_err(|_| rejected("the request state does not verify"))?;
+        let claims: Claims = URL_SAFE_NO_PAD
+            .decode(body)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .ok_or_else(|| rejected("the request state is malformed"))?;
+        if millis(now) >= claims.e {
+            return Err(rejected("the request state has expired"));
+        }
+        if claims.m != binding.method
+            || claims.d != binding.params_digest
+            || claims.p != binding.principal
+        {
+            return Err(rejected("the request state belongs to another request"));
+        }
+        Ok(claims.s)
+    }
+
+    /// Return a MAC keyed with the secret key.
+    fn mac(&self) -> HmacSha256 {
+        HmacSha256::new_from_slice(&self.key).expect("HMAC takes a key of any length")
+    }
+
+    /// Return the tag of `body`.
+    fn tag(&self, body: &[u8]) -> Vec<u8> {
+        let mut mac = self.mac();
+        mac.update(body);
+        mac.finalize().into_bytes().to_vec()
+    }
+}
+
+/// Return `time` in milliseconds since the Unix epoch.
+fn millis(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |since| {
+        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+    })
+}
+
+/// Return the error for state that the codec rejects.
+fn rejected(reason: &str) -> Error {
+    Error::InputExpired(reason.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn codec() -> RequestStateCodec {
+        RequestStateCodec::new([7; 32], Duration::from_secs(60))
+    }
+
+    fn binding() -> StateBinding {
+        let params = json!({"name": "tool", "arguments": {"a": 1}});
+        StateBinding::new("tools/call", params.as_object(), Some("alice"))
+    }
+
+    #[test]
+    fn state_round_trips_for_its_request() {
+        let now = SystemTime::now();
+        let state = codec().seal(&binding(), json!({"step": 2}), now);
+        assert_eq!(
+            codec().open(&binding(), &state, now).unwrap(),
+            json!({"step": 2})
+        );
+    }
+
+    #[test]
+    fn the_digest_ignores_the_retry_fields() {
+        let first = json!({"name": "tool", "arguments": {"a": 1}});
+        let retry = json!({
+            "arguments": {"a": 1},
+            "name": "tool",
+            "inputResponses": {"k": {}},
+            "requestState": "x",
+            "_meta": {"progressToken": 1}
+        });
+        assert_eq!(
+            params_digest(first.as_object()),
+            params_digest(retry.as_object())
+        );
+    }
+
+    #[test]
+    fn tampered_expired_and_misbound_state_is_rejected() {
+        let now = SystemTime::now();
+        let state = codec().seal(&binding(), json!(1), now);
+        let (body, tag) = state.split_once('.').unwrap();
+        let mut forged = body.to_owned();
+        forged.push('A');
+        assert!(
+            codec()
+                .open(&binding(), &format!("{forged}.{tag}"), now)
+                .is_err()
+        );
+
+        let later = now + Duration::from_secs(61);
+        assert!(codec().open(&binding(), &state, later).is_err());
+
+        let other_principal = StateBinding {
+            principal: Some("mallory".to_owned()),
+            ..binding()
+        };
+        assert!(codec().open(&other_principal, &state, now).is_err());
+        let other_method = StateBinding {
+            method: "prompts/get".to_owned(),
+            ..binding()
+        };
+        assert!(codec().open(&other_method, &state, now).is_err());
+
+        let other_key = RequestStateCodec::new([8; 32], Duration::from_secs(60));
+        assert!(other_key.open(&binding(), &state, now).is_err());
+        assert!(codec().open(&binding(), "not-a-state", now).is_err());
+    }
+}

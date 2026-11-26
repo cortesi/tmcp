@@ -208,6 +208,40 @@ impl InputRequiredResult {
         }
     }
 
+    /// Ask the user for input under `key`.
+    pub fn with_elicit(mut self, key: impl Into<String>, params: ElicitRequestParams) -> Self {
+        self.input_requests
+            .get_or_insert_with(InputRequests::default)
+            .insert(key, InputRequest::Elicit(Box::new(params)));
+        self
+    }
+
+    /// Ask the client to sample a model under `key`.
+    pub fn with_create_message(
+        mut self,
+        key: impl Into<String>,
+        params: CreateMessageParams,
+    ) -> Self {
+        self.input_requests
+            .get_or_insert_with(InputRequests::default)
+            .insert(key, InputRequest::CreateMessage(Box::new(params)));
+        self
+    }
+
+    /// Ask for the client's roots under `key`.
+    pub fn with_list_roots(mut self, key: impl Into<String>) -> Self {
+        self.input_requests
+            .get_or_insert_with(InputRequests::default)
+            .insert(key, InputRequest::ListRoots(None));
+        self
+    }
+
+    /// Set the opaque state that the client echoes on the retry.
+    pub fn with_state(mut self, state: impl Into<String>) -> Self {
+        self.request_state = Some(state.into());
+        self
+    }
+
     /// Return the client capabilities that the requests need together.
     pub fn required_capabilities(&self) -> ClientCapabilities {
         self.input_requests

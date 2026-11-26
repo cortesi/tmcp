@@ -24,6 +24,7 @@ use crate::{
     connection::ClientHandler,
     custom::{CustomRequest, check_payload},
     era::RequestContext,
+    input::Held,
     legacy::LegacyCtx,
     request_handler::{
         CancelSender, DEFAULT_TIMEOUT_MS, NO_TIMEOUT_MS, RequestHandler, TransportSink,
@@ -222,6 +223,12 @@ pub struct ServerCtx {
     /// The protocol context of the current request, if this context handles
     /// one.
     request: Option<Arc<RequestContext>>,
+    /// The held handler of a modern request that may ask for client input.
+    held: Option<Arc<Held>>,
+    /// The answers that a retry of the current request carries.
+    input_responses: Option<Arc<schema::InputResponses>>,
+    /// The request state that a retry of the current request carries.
+    request_state: Option<Arc<str>>,
 }
 
 /// The client that receives the requests of a server.
@@ -372,6 +379,9 @@ impl ServerCtx {
             in_flight: InFlight::default(),
             connection_closed: CancellationToken::new(),
             request: None,
+            held: None,
+            input_responses: None,
+            request_state: None,
         }
     }
 
@@ -407,7 +417,64 @@ impl ServerCtx {
         ctx.progress_counter = None;
         ctx.request_meta = None;
         ctx.request = None;
+        ctx.held = None;
+        ctx.input_responses = None;
+        ctx.request_state = None;
         ctx
+    }
+
+    /// Return the cancellation token of the current request.
+    pub(crate) fn cancel_token(&self) -> Option<CancellationToken> {
+        self.cancel.clone()
+    }
+
+    /// Create a new context whose asks for client input go to `held`.
+    pub(crate) fn with_held(&self, held: Arc<Held>) -> Self {
+        let mut ctx = self.clone();
+        ctx.held = Some(held);
+        ctx
+    }
+
+    /// Create a new context that carries the answers and the request state of
+    /// a retry.
+    #[must_use]
+    pub fn with_input(
+        &self,
+        responses: Option<schema::InputResponses>,
+        request_state: Option<String>,
+    ) -> Self {
+        let mut ctx = self.clone();
+        ctx.input_responses = responses.map(Arc::new);
+        ctx.request_state = request_state.map(Arc::from);
+        ctx
+    }
+
+    /// Return the answers that a retry of the current request carries, for a
+    /// handler that asked with an explicit input-required result.
+    #[must_use]
+    pub fn input_responses(&self) -> Option<&schema::InputResponses> {
+        self.input_responses.as_deref()
+    }
+
+    /// Return the request state that a retry of the current request carries,
+    /// for a handler that asked with an explicit input-required result.
+    #[must_use]
+    pub fn request_state(&self) -> Option<&str> {
+        self.request_state.as_deref()
+    }
+
+    /// Decode the answer under `key` of a retry of the current request, or
+    /// return `None` without one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidParams`] when the answer does not decode as
+    /// `T`.
+    pub fn input<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        self.input_responses()
+            .and_then(|responses| responses.get::<T>(key))
+            .transpose()
+            .map_err(|error| Error::InvalidParams(format!("input response `{key}`: {error}")))
     }
 
     /// Create a new context for a request with the protocol context
@@ -493,8 +560,16 @@ impl ServerCtx {
     }
 
     /// Return whether the current request has been cancelled.
+    ///
+    /// A handler that asked for client input on a modern request follows the
+    /// retry that it answers now.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
+        if let Some(held) = &self.held {
+            return held
+                .current()
+                .is_some_and(|current| current.cancel.is_cancelled());
+        }
         self.cancel
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
@@ -506,6 +581,9 @@ impl ServerCtx {
     /// without a transport cancels the token of [`Self::for_request`]. A
     /// context without a request never resolves this future.
     pub async fn cancelled(&self) {
+        if let Some(held) = &self.held {
+            return held.cancelled().await;
+        }
         match &self.cancel {
             Some(token) => token.cancelled().await,
             None => pending().await,
@@ -577,7 +655,18 @@ impl ServerCtx {
     /// progress tokens and bounded-queue failures are ignored because MCP
     /// progress is advisory.
     pub fn send_progress_update(&self, total: Option<f64>, message: Option<&str>) {
-        let (Some(token), Some(counter)) = (&self.progress_token, &self.progress_counter) else {
+        // A held handler reports the progress of the retry that it answers
+        // now, and none while it waits for one.
+        let current = self.held.as_ref().map(|held| held.current());
+        let (token, counter) = match &current {
+            Some(Some(current)) => (
+                current.progress_token.as_ref(),
+                Some(&current.progress_counter),
+            ),
+            Some(None) => return,
+            None => (self.progress_token.as_ref(), self.progress_counter.as_ref()),
+        };
+        let (Some(token), Some(counter)) = (token, counter) else {
             return;
         };
         let progress = counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -630,9 +719,14 @@ impl ServerCtx {
     ) -> Result<()> {
         if let Some(request) = &self.request
             && request.era() == schema::Era::Modern
-            && request.log_level.is_none_or(|minimum| level < minimum)
         {
-            return Ok(());
+            let minimum = match &self.held {
+                Some(held) => held.current().and_then(|current| current.log_level),
+                None => request.log_level,
+            };
+            if minimum.is_none_or(|minimum| level < minimum) {
+                return Ok(());
+            }
         }
         let data = serde_json::to_value(data).map_err(|err| Error::JsonParse {
             message: err.to_string(),
@@ -704,7 +798,7 @@ impl ServerCtx {
         T: DeserializeOwned + Send + 'static,
     {
         if self.era() == schema::Era::Modern {
-            return Err(Error::RequiresLegacy(request.method().to_owned()));
+            return self.ask(request, timeout).await;
         }
         match &self.peer {
             ClientPeer::Remote { requests, .. } => {
@@ -718,6 +812,48 @@ impl ServerCtx {
                 RequestHandler::decode_response(request.method(), response)
             }
         }
+    }
+
+    /// Ask the client for input on a modern request, through the held handler
+    /// of the request, and wait for the answer.
+    async fn ask<T>(&self, request: schema::ServerRequest, deadline: Option<Duration>) -> Result<T>
+    where
+        T: DeserializeOwned + Send + 'static,
+    {
+        let method = request.method();
+        let input = match request {
+            schema::ServerRequest::Elicit(params) => schema::InputRequest::Elicit(params),
+            schema::ServerRequest::CreateMessage(params) => {
+                schema::InputRequest::CreateMessage(params)
+            }
+            schema::ServerRequest::ListRoots { _meta } => {
+                schema::InputRequest::ListRoots(_meta.map(|meta| meta.other))
+            }
+            _ => return Err(Error::RequiresLegacy(method.to_owned())),
+        };
+        let Some(held) = &self.held else {
+            return Err(Error::RequiresLegacy(format!(
+                "{method} outside tools/call, prompts/get, and resources/read"
+            )));
+        };
+        self.require_client_capability(&input.required_capabilities())?;
+        let answer = held.ask(input);
+        let timeout_ms = deadline.map_or(DEFAULT_TIMEOUT_MS, timeout_millis);
+        let answer = if timeout_ms == NO_TIMEOUT_MS {
+            answer.await
+        } else {
+            timeout(Duration::from_millis(timeout_ms), answer)
+                .await
+                .map_err(|_| Error::Timeout {
+                    request_id: format!("{method} input"),
+                    timeout_ms,
+                })?
+        };
+        let answer = answer.map_err(|_| Error::Cancelled {
+            request_id: format!("{method} input"),
+        })?;
+        serde_json::from_value(answer)
+            .map_err(|error| Error::InvalidParams(format!("answer to {method}: {error}")))
     }
 
     /// Send a custom request to the client and wait for its result.

@@ -114,6 +114,8 @@ mod context;
 mod custom;
 /// Era routing of server connections.
 mod era;
+/// Held handlers: client input on modern requests.
+mod input;
 /// JSON-RPC message definitions.
 mod jsonrpc;
 /// Operations of the legacy era only.
@@ -147,9 +149,9 @@ pub use server::{HandlerFactory, NotificationFanout};
 pub use server::{Server, ServerHandle, TcpServerHandle, handle_request};
 pub use tmcp_core::{
     Arguments, Error, McpApi, McpApiOptions, McpApiRefreshSnapshot, McpApiRefreshState,
-    McpApiRenderOptions, Result, TOOL_ERROR_INTERNAL, TOOL_ERROR_INVALID_INPUT,
-    TOOL_ERROR_NOT_FOUND, TOOL_ERROR_TIMEOUT, ToolError, ToolResponse, ToolResult, render_mcp_api,
-    schema,
+    McpApiRenderOptions, RequestStateCodec, Result, StateBinding, TOOL_ERROR_INTERNAL,
+    TOOL_ERROR_INVALID_INPUT, TOOL_ERROR_NOT_FOUND, TOOL_ERROR_TIMEOUT, ToolError, ToolResponse,
+    ToolResult, render_mcp_api, schema,
 };
 pub use tmcp_macros::{
     Group, ToolResponse, delegate_server_handler, group, mcp_server, tool, tool_group, tool_params,
