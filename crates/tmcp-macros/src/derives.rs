@@ -4,6 +4,8 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::punctuated::Punctuated;
 
+use crate::parse::lower_mcp_attrs;
+
 /// Collect derive identifiers from attributes.
 fn collect_derive_idents(attrs: &[syn::Attribute]) -> Vec<String> {
     let mut idents = Vec::new();
@@ -79,8 +81,17 @@ fn add_private_crate_attrs(item: &mut syn::DeriveInput, added: &[String]) {
     }
 }
 
-/// Expand `#[tool_params]`: add serde + schemars derives for parameter structs.
+/// Expand `#[tool_params]`: add serde + schemars derives for parameter
+/// structs, and lower `#[mcp(header = "Name")]` on their fields.
 pub fn expand_tool_params(mut item: syn::DeriveInput) -> TokenStream {
+    if let syn::Data::Struct(data) = &mut item.data {
+        for field in data.fields.iter_mut() {
+            match lower_mcp_attrs(&field.attrs) {
+                Ok(attrs) => field.attrs = attrs,
+                Err(error) => return error.to_compile_error(),
+            }
+        }
+    }
     let added = add_missing_derives(
         &mut item,
         &[

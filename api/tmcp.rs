@@ -127,11 +127,11 @@ use serde::Serialize;
 use serde_core::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use tmcp_core::schema::{
-    ArgumentInfo, CallToolResponse, CallToolResult, CancelTaskResult, ClientCapabilities,
-    ClientNotification, ClientRequest, CompleteContext, CompleteResult, CreateMessageParams,
-    CreateMessageResult, Cursor, ElicitRequestParams, ElicitResult, Era, GetPromptResult,
-    GetTaskPayloadResult, GetTaskResult, Implementation, InitializeResult, InputResponses,
-    JSONRPCMessage, JSONRPCRequest, JSONRPCResponse, ListPromptsResult,
+    ArgumentInfo, CacheHints, CallToolResponse, CallToolResult, CancelTaskResult,
+    ClientCapabilities, ClientNotification, ClientRequest, CompleteContext, CompleteResult,
+    CreateMessageParams, CreateMessageResult, Cursor, ElicitRequestParams, ElicitResult, Era,
+    GetPromptResult, GetTaskPayloadResult, GetTaskResult, Implementation, InitializeResult,
+    InputResponses, JSONRPCMessage, JSONRPCRequest, JSONRPCResponse, ListPromptsResult,
     ListResourceTemplatesResult, ListResourcesResult, ListRootsResult, ListTasksResult,
     ListToolsResult, LoggingLevel, ProgressToken, Prompt, ProtocolVersion, ReadResourceResult,
     Reference, RequestId, RequestMeta, Resource, ResourceTemplate, ServerDescription,
@@ -1255,10 +1255,6 @@ pub struct GroupInfo {
     pub tool_count: usize,
 }
 
-/// Factory invoked once per connection to create its handler.
-#[doc(hidden)]
-pub type HandlerFactory = Arc<dyn Fn() -> Box<dyn ServerHandler> + Send + Sync>;
-
 /// The endpoint of a server that serves modern requests that each arrive on
 /// their own, such as the POST requests of the HTTP transport.
 ///
@@ -1270,8 +1266,8 @@ pub type HandlerFactory = Arc<dyn Fn() -> Box<dyn ServerHandler> + Send + Sync>;
 pub struct ModernEndpoint {/* private fields */}
 
 impl ModernEndpoint {
-    /// Create an endpoint with one handler from `factory`.
-    pub fn new(factory: &HandlerFactory, versions: SupportedProtocolVersions) -> Self;
+    /// Create an endpoint with one handler of `server`.
+    pub fn new(server: &Server) -> Self;
 
     /// Route a request: `None` for a request without a modern protocol
     /// version, and else its request context or the error that answers it.
@@ -1302,6 +1298,18 @@ impl ModernEndpoint {
 /// Fan-out delivering a server notification to every active session.
 #[doc(hidden)]
 pub type NotificationFanout = Box<dyn Fn(&ServerNotification) + Send + Sync>;
+
+/// The decoded `Mcp-Param-*` headers of a modern HTTP request, keyed by the
+/// lowercase name portion.
+///
+/// A transport that mirrors tool parameters into headers puts them into the
+/// extensions of each `tools/call`, and the endpoint checks them against the
+/// tool's `x-mcp-header` annotations. A hook for the HTTP transport of
+/// `tmcp-http`. Not a stable API.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[doc(hidden)]
+#[doc(hidden)]
+pub struct ParamHeaders(pub HashMap<String, String>);
 
 /// The protocol context of one request: its version and the client
 /// capabilities and identity that apply to it.
@@ -1346,25 +1354,13 @@ impl RequestContext {
 pub struct RequestPrincipal(pub String);
 
 /// MCP Server implementation
+///
+/// A clone shares the handler factory, so each transport can serve many
+/// connections from one configured server.
+#[derive(Clone)]
 pub struct Server {/* private fields */}
 
 impl Server {
-    /// Create a server from a shared, pre-boxed handler factory.
-    ///
-    /// A hook for the HTTP transport of `tmcp-http`, which creates one server
-    /// for each session. Not a stable API.
-    #[doc(hidden)]
-    pub fn from_factory(
-        factory: HandlerFactory,
-        protocol_versions: SupportedProtocolVersions,
-    ) -> Self;
-
-    /// Return the handler factory and the protocol versions of the server.
-    ///
-    /// A hook for the HTTP transport of `tmcp-http`. Not a stable API.
-    #[doc(hidden)]
-    pub fn into_factory(self) -> (HandlerFactory, SupportedProtocolVersions);
-
     /// Create a new server with a handler factory.
     ///
     /// The factory function is called once for each incoming connection,
@@ -1443,6 +1439,14 @@ impl Server {
     /// bind and the mode change. The returned [`UnixServerHandle`] stops the
     /// accept loop and removes the socket file.
     pub async fn serve_unix(self, path: impl AsRef<Path>) -> crate::Result<UnixServerHandle>;
+
+    /// Set the cache hints of the cacheable modern results that set none:
+    /// `server/discover`, the lists, and `resources/read`.
+    ///
+    /// The default is `ttlMs: 0` and `cacheScope: "private"`, which is always
+    /// safe. A result sets its own hints with its `with_cache` builder. Give a
+    /// list the same scope on every page. A legacy result carries no hints.
+    pub fn with_cache_hints(self, hints: CacheHints) -> Self;
 
     /// Replace the MCP protocol versions accepted by this server.
     pub fn with_protocol_versions(self, versions: SupportedProtocolVersions) -> Self;
@@ -1944,11 +1948,18 @@ impl ToolSet {
     /// List all groups with their current state.
     pub fn list_groups(&self) -> Vec<GroupInfo>;
 
-    /// List currently visible tools.
+    /// List the tools visible to the request of `ctx`.
     ///
     /// Tools are returned in deterministic name-sorted order (ascending);
-    /// cursors are interpreted as offsets into that ordering.
-    pub fn list_tools(&self, cursor: Option<Cursor>) -> crate::Result<ListToolsResult>;
+    /// cursors are interpreted as offsets into that ordering. A modern
+    /// request sees no group activation tools: in the modern era the visible
+    /// set is server state that the operator changes with
+    /// [`ToolSet::activate_group`], not a side effect of client calls.
+    pub fn list_tools(
+        &self,
+        ctx: &ServerCtx,
+        cursor: Option<Cursor>,
+    ) -> crate::Result<ListToolsResult>;
 
     /// Emit `notifications/tools/list_changed` explicitly.
     pub fn notify_list_changed(&self, ctx: &ServerCtx) -> crate::Result<()>;
@@ -1997,6 +2008,13 @@ impl ToolSet {
 pub struct ToolSetView<'a> {/* private fields */}
 
 impl ToolSetView<'_> {
+    /// Return the context of the request that lists or calls the tool.
+    ///
+    /// A modern server must list the same tools to every request with the
+    /// same authorization, so a predicate may vary the set by the request's
+    /// principal or extensions, and not by the requests before it.
+    pub fn context(&self) -> &ServerCtx;
+
     /// Check whether a group is active in the current snapshot.
     pub fn is_group_active(&self, name: &str) -> bool;
 }

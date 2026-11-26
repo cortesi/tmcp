@@ -8,8 +8,9 @@ mod tests {
     use tmcp::{
         Arguments, Result, Server, ServerCtx, ServerHandler,
         schema::{
-            self, CallToolResponse, CallToolResult, ListToolsResult, LoggingLevel, ProtocolVersion,
-            ServerDescription, SupportedProtocolVersions, Tool, ToolSchema,
+            self, CacheHints, CacheScope, CallToolResponse, CallToolResult, ListToolsResult,
+            LoggingLevel, ProtocolVersion, ServerDescription, SupportedProtocolVersions, Tool,
+            ToolSchema,
         },
         testutils::WireConnection,
     };
@@ -268,5 +269,38 @@ mod tests {
         let mut conn = start(SupportedProtocolVersions::legacy_only()).await;
         let response = modern(&mut conn, 1, "tools/list", json!({})).await;
         assert_eq!(response["error"]["code"], -32022);
+    }
+
+    #[tokio::test]
+    async fn server_cache_hints_apply_to_cacheable_results() {
+        let hints = CacheHints {
+            ttl_ms: 60_000,
+            scope: CacheScope::Public,
+        };
+        let mut conn = WireConnection::start_server(
+            Server::new(|| LoggingServer)
+                .with_protocol_versions(dual())
+                .with_cache_hints(hints),
+        )
+        .await
+        .expect("start server");
+        for (id, method) in [(1, "tools/list"), (2, "server/discover")] {
+            conn.send(&json!({
+                "jsonrpc": "2.0", "id": id, "method": method,
+                "params": {"_meta": meta(&json!({}))}
+            }))
+            .await;
+            let result = &conn.recv().await["result"];
+            assert_eq!(result["ttlMs"], 60_000, "{method}");
+            assert_eq!(result["cacheScope"], "public", "{method}");
+        }
+        conn.send(&json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"_meta": meta(&json!({})), "name": "echo"}
+        }))
+        .await;
+        let result = &conn.recv().await["result"];
+        assert_eq!(result["resultType"], "complete");
+        assert!(result.get("ttlMs").is_none());
     }
 }

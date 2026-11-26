@@ -112,11 +112,11 @@ pub fn generate_toolset_list_tools(toolset_field: &syn::Ident) -> TokenStream {
     quote! {
         async fn list_tools(
             &self,
-            _context: &::tmcp::ServerCtx,
+            context: &::tmcp::ServerCtx,
             cursor: Option<::tmcp::schema::Cursor>,
         ) -> ::tmcp::Result<::tmcp::schema::ListToolsResult> {
             self.__ensure_tools_registered()?;
-            self.#toolset_field.list_tools(cursor)
+            self.#toolset_field.list_tools(context, cursor)
         }
     }
 }

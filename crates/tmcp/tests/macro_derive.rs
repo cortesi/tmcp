@@ -744,6 +744,70 @@ mod tests {
         );
     }
 
+    /// Parameters with a field mirrored into a header.
+    #[tmcp::tool_params]
+    struct TenantQuery {
+        /// The tenant that owns the data.
+        #[mcp(header = "Tenant")]
+        tenant: String,
+        /// The query to run.
+        query: String,
+    }
+
+    #[derive(Debug, Default)]
+    struct HeaderServer;
+
+    #[mcp_server]
+    /// Server whose tools mirror parameters into headers
+    impl HeaderServer {
+        #[tool]
+        /// Run a query in a region
+        async fn regional(
+            &self,
+            /// The region to run in
+            #[mcp(header = "Region")]
+            region: String,
+            limit: i64,
+        ) -> Result<CallToolResult> {
+            Ok(CallToolResult::new().with_text_content(format!("{region}:{limit}")))
+        }
+
+        #[tool]
+        /// Run a query for a tenant
+        async fn tenant_query(&self, params: TenantQuery) -> Result<CallToolResult> {
+            Ok(CallToolResult::new()
+                .with_text_content(format!("{}:{}", params.tenant, params.query)))
+        }
+    }
+
+    #[tokio::test]
+    async fn header_attributes_reach_the_schema() {
+        let server = HeaderServer;
+        let ctx = TestServerContext::new();
+        let tools = server.list_tools(ctx.ctx(), None).await.unwrap();
+        let names: Vec<_> = tools.tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(names, ["regional", "tenant_query"]);
+        let headers = |name: &str| -> Vec<String> {
+            let tool = tools.tools.iter().find(|tool| tool.name == name).unwrap();
+            tool.header_params()
+                .unwrap()
+                .iter()
+                .map(HeaderParam::header_name)
+                .collect()
+        };
+        assert_eq!(headers("regional"), ["Mcp-Param-Region"]);
+        assert_eq!(headers("tenant_query"), ["Mcp-Param-Tenant"]);
+        let regional = tools
+            .tools
+            .iter()
+            .find(|tool| tool.name == "regional")
+            .unwrap();
+        assert_eq!(
+            regional.input_schema.0["properties"]["region"]["description"],
+            serde_json::json!("The region to run in")
+        );
+    }
+
     #[tokio::test]
     async fn test_flat_param_serde_default() {
         let server = FlatAttrServer;

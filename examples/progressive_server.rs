@@ -1,5 +1,9 @@
 //! Progressive discovery server example.
 //!
+//! The automatic activation tools serve legacy clients, where each connection
+//! has its own handler. A modern request sees no activation tools: in the
+//! modern era the visible set is server state that the operator changes.
+//!
 //! Run with:
 //!   cargo run --example progressive_server
 

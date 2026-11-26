@@ -147,7 +147,7 @@ pub use mcp_api_inspect::{
 #[cfg(unix)]
 pub use server::UnixServerHandle;
 #[doc(hidden)]
-pub use server::{HandlerFactory, ModernEndpoint, NotificationFanout, error_response};
+pub use server::{ModernEndpoint, NotificationFanout, ParamHeaders, error_response};
 pub use server::{
     RequestPrincipal, Server, ServerHandle, TcpServerHandle, handle_custom_request, handle_request,
 };

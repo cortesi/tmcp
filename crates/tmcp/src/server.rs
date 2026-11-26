@@ -1,19 +1,21 @@
-#[cfg(unix)]
 use std::{
-    fs, io,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-};
-use std::{
+    collections::HashMap,
     net::SocketAddr,
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
+#[cfg(unix)]
+use std::{
+    fs, io,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
 
 use futures::{SinkExt, StreamExt, future::try_join_all};
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 #[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::{
@@ -47,7 +49,7 @@ use crate::{
 pub type NotificationFanout = Box<dyn Fn(&ServerNotification) + Send + Sync>;
 
 /// Factory invoked once per connection to create its handler.
-pub type HandlerFactory = Arc<dyn Fn() -> Box<dyn ServerHandler> + Send + Sync>;
+type HandlerFactory = Arc<dyn Fn() -> Box<dyn ServerHandler> + Send + Sync>;
 
 /// Maximum number of queued outbound server notifications before backpressure
 /// applies.
@@ -57,11 +59,17 @@ const SERVER_NOTIFICATION_BUFFER: usize = 64;
 const SERVER_RESPONSE_BUFFER: usize = 64;
 
 /// MCP Server implementation
+///
+/// A clone shares the handler factory, so each transport can serve many
+/// connections from one configured server.
+#[derive(Clone)]
 pub struct Server {
     /// Factory for creating per-connection handlers.
     connection_factory: HandlerFactory,
     /// MCP protocol versions in server preference order.
     protocol_versions: SupportedProtocolVersions,
+    /// The cache hints of a cacheable modern result that sets none.
+    cache: CacheHints,
 }
 
 impl Server {
@@ -106,6 +114,7 @@ impl Server {
         Self {
             connection_factory: Arc::new(move || Box::new(factory()) as Box<dyn ServerHandler>),
             protocol_versions: SupportedProtocolVersions::default(),
+            cache: CacheHints::default(),
         }
     }
 
@@ -115,27 +124,15 @@ impl Server {
         self
     }
 
-    /// Create a server from a shared, pre-boxed handler factory.
+    /// Set the cache hints of the cacheable modern results that set none:
+    /// `server/discover`, the lists, and `resources/read`.
     ///
-    /// A hook for the HTTP transport of `tmcp-http`, which creates one server
-    /// for each session. Not a stable API.
-    #[doc(hidden)]
-    pub fn from_factory(
-        factory: HandlerFactory,
-        protocol_versions: SupportedProtocolVersions,
-    ) -> Self {
-        Self {
-            connection_factory: factory,
-            protocol_versions,
-        }
-    }
-
-    /// Return the handler factory and the protocol versions of the server.
-    ///
-    /// A hook for the HTTP transport of `tmcp-http`. Not a stable API.
-    #[doc(hidden)]
-    pub fn into_factory(self) -> (HandlerFactory, SupportedProtocolVersions) {
-        (self.connection_factory, self.protocol_versions)
+    /// The default is `ttlMs: 0` and `cacheScope: "private"`, which is always
+    /// safe. A result sets its own hints with its `with_cache` builder. Give a
+    /// list the same scope on every page. A legacy result carries no hints.
+    pub fn with_cache_hints(mut self, hints: CacheHints) -> Self {
+        self.cache = hints;
+        self
     }
 
     /// Serve a single connection using the provided transport
@@ -191,10 +188,6 @@ impl Server {
         let bound_addr = listener.local_addr()?;
         info!("MCP server listening on {}", bound_addr);
 
-        // The shared connection factory is cloned into each connection task.
-        let connection_factory = self.connection_factory;
-        let protocol_versions = self.protocol_versions;
-
         // Create shutdown token for coordinating shutdown
         let shutdown_token = CancellationToken::new();
         let shutdown_token_loop = shutdown_token.clone();
@@ -215,8 +208,7 @@ impl Server {
                                 info!("New connection from {}", peer_addr);
 
                                 Self::spawn_connection(
-                                    connection_factory.clone(),
-                                    protocol_versions.clone(),
+                                    self.clone(),
                                     stream,
                                     peer_addr.to_string(),
                                 );
@@ -256,8 +248,6 @@ impl Server {
         }
         info!("MCP server listening on {}", path.display());
 
-        let connection_factory = self.connection_factory;
-        let protocol_versions = self.protocol_versions;
         let shutdown_token = CancellationToken::new();
         let shutdown_token_loop = shutdown_token.clone();
         let socket_name = path.display().to_string();
@@ -273,8 +263,7 @@ impl Server {
                             Ok((stream, _peer)) => {
                                 info!("New connection on {}", socket_name);
                                 Self::spawn_connection(
-                                    connection_factory.clone(),
-                                    protocol_versions.clone(),
+                                    self.clone(),
                                     stream,
                                     socket_name.clone(),
                                 );
@@ -296,19 +285,11 @@ impl Server {
     }
 
     /// Serve one accepted connection in a task of its own.
-    fn spawn_connection<S>(
-        connection_factory: HandlerFactory,
-        protocol_versions: SupportedProtocolVersions,
-        stream: S,
-        peer: String,
-    ) where
+    fn spawn_connection<S>(server: Self, stream: S, peer: String)
+    where
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
     {
         tokio::spawn(async move {
-            let server = Self {
-                connection_factory,
-                protocol_versions,
-            };
             let transport = Box::new(StreamTransport::new(stream));
             match server.serve(transport).await {
                 Ok(()) => info!("Connection from {} closed", peer),
@@ -386,7 +367,7 @@ impl ServerHandle {
 
         // Create connection instance wrapped in Arc for shared access
         let connection: Arc<dyn ServerHandler> = Arc::from((server.connection_factory)());
-        let protocol_versions = server.protocol_versions;
+        let dispatch = Arc::new(Dispatch::new(&server));
 
         // Create a single ServerCtx instance that will be used throughout the
         // connection
@@ -400,7 +381,6 @@ impl ServerHandle {
         // It gates the notifications of the connection; a connection without
         // it sends only request-scoped notifications.
         let mut legacy: Option<Arc<LegacySession>> = None;
-        let dispatch = Arc::new(Dispatch::new(protocol_versions));
 
         // Whether on_connect has run: after the legacy handshake, or before
         // the first modern request.
@@ -941,6 +921,20 @@ fn route_notification(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestPrincipal(pub String);
 
+/// The decoded `Mcp-Param-*` headers of a modern HTTP request, keyed by the
+/// lowercase name portion.
+///
+/// A transport that mirrors tool parameters into headers puts them into the
+/// extensions of each `tools/call`, and the endpoint checks them against the
+/// tool's `x-mcp-header` annotations. A hook for the HTTP transport of
+/// `tmcp-http`. Not a stable API.
+#[doc(hidden)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParamHeaders(pub HashMap<String, String>);
+
+/// The most `tools/list` pages that the endpoint reads to find a tool.
+const MAX_TOOL_PAGES: usize = 64;
+
 /// The endpoint of a server that serves modern requests that each arrive on
 /// their own, such as the POST requests of the HTTP transport.
 ///
@@ -953,14 +947,18 @@ pub struct ModernEndpoint {
     handler: Arc<dyn ServerHandler>,
     /// The dispatch state that the requests share.
     dispatch: Arc<Dispatch>,
+    /// The header parameters of each tool that a call has looked up. A
+    /// change of the tool list clears it.
+    header_params: StdMutex<HashMap<String, Arc<[HeaderParam]>>>,
 }
 
 impl ModernEndpoint {
-    /// Create an endpoint with one handler from `factory`.
-    pub fn new(factory: &HandlerFactory, versions: SupportedProtocolVersions) -> Self {
+    /// Create an endpoint with one handler of `server`.
+    pub fn new(server: &Server) -> Self {
         Self {
-            handler: Arc::from(factory()),
-            dispatch: Arc::new(Dispatch::new(versions)),
+            handler: Arc::from((server.connection_factory)()),
+            dispatch: Arc::new(Dispatch::new(server)),
+            header_params: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -999,13 +997,104 @@ impl ModernEndpoint {
             .with_extensions(extensions)
             .for_request(request.id.clone(), cancel)
             .with_request_context(request_context);
+        if let Err(error) = self.check_param_headers(&request, &context).await {
+            return error_response(Era::Modern, request.id, error);
+        }
         dispatch_request(&self.handler, request, &context, &self.dispatch).await
+    }
+
+    /// Check the `Mcp-Param-*` headers of a `tools/call` against the
+    /// annotations of its tool: each annotated argument needs a header that
+    /// matches it, and each header of an annotation needs its argument.
+    async fn check_param_headers(
+        &self,
+        request: &JSONRPCRequest,
+        context: &ServerCtx,
+    ) -> Result<()> {
+        let Some(headers) = context.extensions().get::<ParamHeaders>() else {
+            return Ok(());
+        };
+        if request.request.method != "tools/call" {
+            return Ok(());
+        }
+        let params = request.request.params.as_ref();
+        let Some(name) = params
+            .and_then(|params| params.other.get("name"))
+            .and_then(Value::as_str)
+        else {
+            return Ok(());
+        };
+        let arguments = params.and_then(|params| params.other.get("arguments"));
+        let Some(tool_params) = self.tool_header_params(name, context).await? else {
+            return Ok(());
+        };
+        for param in tool_params.iter() {
+            let header = headers.0.get(&param.name.to_ascii_lowercase());
+            if !param.matches(header.map(String::as_str), arguments) {
+                let body = param.value_in(arguments);
+                return Err(Error::HeaderMismatch(format!(
+                    "{} header value {} does not match body value {}",
+                    param.header_name(),
+                    header.map_or("(none)".to_owned(), |value| format!("'{value}'")),
+                    body.map_or("(none)".to_owned(), |value| format!("'{value}'")),
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Return the header parameters of the tool `name`, from the cache or
+    /// the handler's tool list. A tool that the list lacks has none to
+    /// check, and its call fails on its own. A tool with invalid annotations
+    /// is the handler's error, and has none to check either.
+    async fn tool_header_params(
+        &self,
+        name: &str,
+        context: &ServerCtx,
+    ) -> Result<Option<Arc<[HeaderParam]>>> {
+        if let Some(params) = self
+            .header_params
+            .lock()
+            .expect("the header parameter cache is not poisoned")
+            .get(name)
+        {
+            return Ok(Some(Arc::clone(params)));
+        }
+        let mut cursor = None;
+        for _ in 0..MAX_TOOL_PAGES {
+            let page = self.handler.list_tools(context, cursor).await?;
+            if let Some(tool) = page.tools.iter().find(|tool| tool.name == name) {
+                let params: Arc<[HeaderParam]> = match tool.header_params() {
+                    Ok(params) => params.into(),
+                    Err(error) => {
+                        warn!("{error}");
+                        Arc::from([])
+                    }
+                };
+                self.header_params
+                    .lock()
+                    .expect("the header parameter cache is not poisoned")
+                    .insert(name.to_owned(), Arc::clone(&params));
+                return Ok(Some(params));
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(None)
     }
 
     /// Route a notification to the open subscriptions, and return the copies
     /// for the stream that carries it: an acknowledgment opens its
     /// subscription and goes to its own stream.
     pub fn route_notification(&self, notification: &ServerNotification) -> Vec<ServerNotification> {
+        if matches!(notification, ServerNotification::ToolListChanged { .. }) {
+            self.header_params
+                .lock()
+                .expect("the header parameter cache is not poisoned")
+                .clear();
+        }
         self.dispatch.hub.route(notification)
     }
 }
@@ -1035,11 +1124,11 @@ struct Dispatch {
 }
 
 impl Dispatch {
-    /// Create the dispatch state of a server with `versions`.
-    fn new(versions: SupportedProtocolVersions) -> Self {
+    /// Create the dispatch state of `server`.
+    fn new(server: &Server) -> Self {
         Self {
-            versions,
-            cache: CacheHints::default(),
+            versions: server.protocol_versions.clone(),
+            cache: server.cache,
             server_info: OnceCell::new(),
             held: HeldTable::new(),
             hub: SubscriptionHub::default(),
@@ -1224,7 +1313,7 @@ async fn discover<H: ServerHandler + ?Sized>(
     connection: &H,
     context: &ServerCtx,
     versions: &SupportedProtocolVersions,
-) -> Result<serde_json::Value> {
+) -> Result<Value> {
     let description = connection.describe(context).await?;
     let modern = versions
         .of_era(Era::Modern)
@@ -1249,10 +1338,10 @@ async fn discover<H: ServerHandler + ?Sized>(
 fn finish_result(
     era: Era,
     method: &str,
-    result: Result<serde_json::Value>,
+    result: Result<Value>,
     server_info: Option<&Implementation>,
     cache: CacheHints,
-) -> Result<serde_json::Value> {
+) -> Result<Value> {
     let mut value = match result {
         Err(Error::InputRequired(input)) => {
             if era == Era::Modern && era::accepts_input_required(method) {
@@ -1341,7 +1430,7 @@ async fn listen<H: ServerHandler + ?Sized>(
     context: &ServerCtx,
     hub: &SubscriptionHub,
     requested: &SubscriptionFilter,
-) -> Result<serde_json::Value> {
+) -> Result<Value> {
     let id = context
         .request_id()
         .cloned()
@@ -1388,7 +1477,7 @@ async fn custom_request<H: ServerHandler + ?Sized>(
     context: &ServerCtx,
     method: &str,
     params: Option<serde_json::Map<String, serde_json::Value>>,
-) -> Result<serde_json::Value> {
+) -> Result<Value> {
     if let Some(params) = &params {
         custom::check_payload(method, params, connection.custom_request_limit())?;
     }
@@ -1415,7 +1504,7 @@ pub async fn handle_custom_request<H>(
     context: &ServerCtx,
     method: &str,
     params: Option<serde_json::Map<String, serde_json::Value>>,
-) -> Result<serde_json::Value>
+) -> Result<Value>
 where
     H: ServerHandler + ?Sized,
 {
@@ -1462,7 +1551,7 @@ async fn held_round(
     context: &ServerCtx,
     table: &HeldTable,
     binding: &StateBinding,
-) -> Result<serde_json::Value> {
+) -> Result<Value> {
     let current = current_request(context, &request);
     let (responses, state) = request.input();
     let (responses, state) = (responses.cloned(), state.map(str::to_owned));
@@ -1510,7 +1599,7 @@ async fn legacy_rounds(
     connection: &dyn ServerHandler,
     request: ClientRequest,
     context: &ServerCtx,
-) -> Result<serde_json::Value> {
+) -> Result<Value> {
     let mut round_context = context.clone();
     for _ in 0..MAX_LEGACY_INPUT_ROUNDS {
         match connection

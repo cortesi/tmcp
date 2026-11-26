@@ -22,7 +22,7 @@ Macros to make defining MCP servers easier
 - Publish: crates.io
 - Workspace dependencies: tmcp-macros
 - Workspace dependents: tmcp
-- Items: 667
+- Items: 677
 - Exposes: base64, schemars, serde_core, serde_json
 
 ## tmcp

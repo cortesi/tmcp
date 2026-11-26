@@ -3,7 +3,14 @@
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, time::Duration};
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
     use async_trait::async_trait;
     use reqwest::Client as HttpClient;
@@ -376,5 +383,148 @@ mod tests {
         }
         drop(send);
         assert_eq!(events.recv().await, Some("cancelled"));
+    }
+
+    /// A server with a tool that mirrors `region` into a header, and a tool
+    /// whose annotation breaks the rules.
+    struct HeaderServer {
+        /// How many times the server listed its tools.
+        lists: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ServerHandler for HeaderServer {
+        async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("header-http").with_tools(None))
+        }
+
+        async fn list_tools(
+            &self,
+            _ctx: &ServerCtx,
+            _cursor: Option<schema::Cursor>,
+        ) -> Result<ListToolsResult> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            let sql = ToolSchema(json!({
+                "type": "object",
+                "properties": {
+                    "region": {"type": "string", "x-mcp-header": "Region"},
+                    "query": {"type": "string"}
+                }
+            }));
+            let bad = ToolSchema(json!({
+                "type": "object",
+                "properties": {"n": {"type": "number", "x-mcp-header": "N"}}
+            }));
+            Ok(ListToolsResult::new()
+                .with_tools(vec![Tool::new("sql", sql), Tool::new("bad", bad)]))
+        }
+
+        async fn call_tool(
+            &self,
+            _ctx: &ServerCtx,
+            _name: String,
+            arguments: Option<Arguments>,
+            _task: Option<schema::TaskMetadata>,
+        ) -> Result<CallToolResponse> {
+            let region = arguments
+                .and_then(|arguments| arguments.get::<String>("region"))
+                .unwrap_or_default();
+            Ok(CallToolResponse::result(
+                CallToolResult::new().with_text_content(region),
+            ))
+        }
+    }
+
+    /// Serve the header test server, and return its URL and list counter.
+    async fn serve_headers() -> (ServerHandle, String, Arc<AtomicUsize>) {
+        let lists = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&lists);
+        let handle = Server::new(move || HeaderServer {
+            lists: Arc::clone(&counter),
+        })
+        .with_protocol_versions(dual())
+        .serve_http("127.0.0.1:0")
+        .await
+        .expect("serve");
+        let url = format!("http://{}", handle.bound_addr.as_ref().unwrap());
+        (handle, url, lists)
+    }
+
+    #[tokio::test]
+    async fn the_client_mirrors_annotated_arguments_into_headers() {
+        let (_server, url, lists) = serve_headers().await;
+        let client = connect(&url, dual()).await;
+        let call = || client.call_tool("sql", json!({"region": "Hello, 世界", "query": "x"}));
+
+        // The first call knows no schema: the server refuses it, and the
+        // client lists the tools and retries with the header.
+        let result = call().await.expect("call");
+        assert_eq!(result.text(), Some("Hello, 世界"));
+        assert_eq!(lists.load(Ordering::SeqCst), 2);
+
+        // The listing leaves out the tool with the invalid annotation.
+        let tools = client.list_tools(None).await.expect("list");
+        let names: Vec<_> = tools.tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(names, ["sql"]);
+
+        // A known schema needs no retry.
+        let before = lists.load(Ordering::SeqCst);
+        assert_eq!(call().await.expect("call").text(), Some("Hello, 世界"));
+        assert_eq!(lists.load(Ordering::SeqCst), before);
+    }
+
+    #[tokio::test]
+    async fn the_server_checks_parameter_headers_against_the_body() {
+        let (_server, url, _lists) = serve_headers().await;
+        let standard = [
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "sql"),
+        ];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut headers = standard.to_vec();
+            headers.extend_from_slice(extra);
+            headers
+        };
+        let call = |arguments: Value| {
+            request(
+                "tools/call",
+                json!({"name": "sql", "arguments": arguments}),
+                "2026-07-28",
+            )
+        };
+        let region = call(json!({"region": "us-west1"}));
+        for (body, headers, status) in [
+            (&region, with(&[("Mcp-Param-Region", "us-west1")]), 200),
+            (
+                &region,
+                with(&[("mcp-param-region", "=?base64?dXMtd2VzdDE=?=")]),
+                200,
+            ),
+            (&region, with(&[]), 400),
+            (&region, with(&[("Mcp-Param-Region", "eu-west1")]), 400),
+            (
+                &region,
+                with(&[("Mcp-Param-Region", "=?base64?!!!?=")]),
+                400,
+            ),
+            (
+                &call(json!({})),
+                with(&[("Mcp-Param-Region", "us-west1")]),
+                400,
+            ),
+            (&call(json!({"region": null})), with(&[]), 200),
+            (
+                &region,
+                with(&[("Mcp-Param-Region", "us-west1"), ("Mcp-Param-Other", "x")]),
+                200,
+            ),
+        ] {
+            let (got, _, messages) = post(&url, body, &headers).await;
+            assert_eq!(got, status, "{headers:?} {body}");
+            if status == 400 {
+                assert_eq!(messages[0]["error"]["code"], -32020);
+            }
+        }
     }
 }

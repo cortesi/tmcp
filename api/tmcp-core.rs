@@ -485,6 +485,9 @@ pub mod schema {
     /// JSON-RPC protocol version string.
     pub const JSONRPC_VERSION: &str = "2.0";
 
+    /// The prefix of the header that carries a mirrored parameter.
+    pub const MCP_PARAM_HEADER_PREFIX: &str = "Mcp-Param-";
+
     /// The `_meta` key of the client capabilities of a modern request.
     pub const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 
@@ -524,6 +527,9 @@ pub mod schema {
     /// Legacy MCP error code (2025-11-25 only) for a request that needs a URL
     /// elicitation. Modern servers ask through an input-required result.
     pub const URL_ELICITATION_REQUIRED: i32 = -32042;
+
+    /// The schema keyword that mirrors a parameter into a header.
+    pub const X_MCP_HEADER: &str = "x-mcp-header";
 
     /// Optional annotations for the client describing how to use content.
 #[derive(Clone, Debug, Default, Deserialize<'de>, Serialize)]
@@ -2116,6 +2122,43 @@ pub mod schema {
         /// Third-party extension keys should be namespaced, such as with reverse-DNS keys,
         /// and must not use MCP-reserved prefixes.
         pub fn with_meta_entry(self, key: impl Into<String>, value: Value) -> Self;
+    }
+
+    /// A tool parameter that a modern HTTP request mirrors into a header.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct HeaderParam {
+        /// The name portion of the header, as the schema spells it.
+        pub name: String,
+        /// The chain of `properties` keys from the schema root to the parameter.
+        pub path: Vec<String>,
+        /// The type of the parameter.
+        pub kind: HeaderParamKind,
+    }
+
+    impl HeaderParam {
+        /// Return the full header name, `Mcp-Param-{name}`.
+        pub fn header_name(&self) -> String;
+
+        /// Return whether the decoded header text `header` matches the argument
+        /// at the parameter's path: both absent, or both present and equal.
+        /// Integers compare numerically, so `42.0` matches `42`.
+        pub fn matches(&self, header: Option<&str>, arguments: Option<&Value>) -> bool;
+
+        /// Return the argument at the parameter's path as header text, before
+        /// any transport encoding. A missing or null argument, or one that is not
+        /// a string, integer, or boolean, has no header.
+        pub fn value_in(&self, arguments: Option<&Value>) -> Option<String>;
+    }
+
+    /// The type of a mirrored parameter.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum HeaderParamKind {
+        /// A string, sent as it is.
+        String,
+        /// An integer, sent in decimal and compared numerically.
+        Integer,
+        /// A boolean, sent as `true` or `false`.
+        Boolean,
     }
 
     /// An optionally-sized icon that can be displayed in a user interface.
@@ -4882,6 +4925,16 @@ pub mod schema {
         /// ```
         pub fn from_schema<T: JsonSchema>(name: impl Into<String>) -> Self;
 
+        /// Return the parameters that a modern HTTP request mirrors into
+        /// headers, or why the tool's `x-mcp-header` annotations are invalid.
+        ///
+        /// An annotation must be a non-empty HTTP token, unique among the tool's
+        /// annotations without regard to case. It must sit on a string, integer,
+        /// or boolean property that the root reaches through `properties` keys
+        /// alone: not through `items`, a composition or conditional keyword, or
+        /// `$ref`.
+        pub fn header_params(&self) -> Result<Vec<HeaderParam>, ToolHeaderError>;
+
         /// Create a new tool with the provided name and input schema.
         pub fn new(name: impl Into<String>, input_schema: ToolSchema) -> Self;
 
@@ -5004,6 +5057,18 @@ pub mod schema {
         pub task_support: Option<ToolTaskSupport>,
     }
 
+    /// A tool whose `x-mcp-header` annotations break the rules.
+    ///
+    /// A modern HTTP client leaves such a tool out of its tool list.
+    #[derive(Clone, Debug, Display, Eq, PartialEq, std::error::Error)]
+    #[error("tool `{tool}` has an invalid x-mcp-header: {reason}")]
+    pub struct ToolHeaderError {
+        /// The name of the tool.
+        pub tool: String,
+        /// Why the annotation is invalid.
+        pub reason: String,
+    }
+
     /// The result of a tool use, provided back to the assistant.
 #[derive(Clone, Debug, Deserialize<'de>, Serialize)]
     pub struct ToolResultContent {
@@ -5121,6 +5186,12 @@ pub mod schema {
 
     impl ToolSchema {
         /// Compile this schema for repeated validation.
+        ///
+        /// A schema without `$schema` is JSON Schema 2020-12; one with `$schema`
+        /// uses that dialect, and an unknown dialect fails. A `$ref` resolves only
+        /// within the schema: the compiler fetches nothing from the network or
+        /// the file system, and an unresolved reference fails. The schema may nest
+        /// at most 64 levels deep and hold at most 10,000 objects.
         pub fn compile(&self) -> Result<ToolSchemaValidator, ToolSchemaCompileError>;
 
         /// Get the schema description if present.
@@ -5128,14 +5199,22 @@ pub mod schema {
         /// This extracts the "description" field from the root of the JSON Schema.
         pub fn description(&self) -> Option<&str>;
 
-        /// Build a schema from a schemars JsonSchema type.
+        /// Build an input schema from a schemars JsonSchema type.
         ///
         /// This preserves the complete schema including descriptions, enums,
-        /// formats, and all other JSON Schema features.
+        /// formats, and all other JSON Schema features. A root with an object
+        /// shape becomes `type: "object"`, as the input of a tool must be.
         pub fn from_json_schema<T: JsonSchema>() -> Self;
 
         /// Checks if a given property name is required in this schema.
         pub fn is_required(&self, name: &str) -> bool;
+
+        /// Build an output schema from a schemars JsonSchema type.
+        ///
+        /// The schema keeps the root that schemars generates, of any type. A
+        /// legacy client receives only an object output schema: the legacy
+        /// projection removes another, with the structured content it describes.
+        pub fn output_from_json_schema<T: JsonSchema>() -> Self;
 
         /// Get the properties map if this is an object schema.
         pub fn properties(&self) -> Option<&Map<String, Value>>;

@@ -148,13 +148,20 @@ pub fn generate_list_tools(info: &ServerInfo, args: &ServerMacroArgs) -> TokenSt
             _cursor: Option<::tmcp::schema::Cursor>,
         ) -> ::tmcp::Result<::tmcp::schema::ListToolsResult> {
             #body
-            let mut names = ::std::collections::BTreeSet::new();
-            for tool in &tools {
-                if !names.insert(tool.name.as_str()) {
+            let mut tools = tools;
+            // The same order as a ToolSet: sorted by name.
+            tools.sort_by(|a, b| a.name.cmp(&b.name));
+            for pair in tools.windows(2) {
+                if pair[0].name == pair[1].name {
                     return Err(::tmcp::Error::InvalidConfiguration(
-                        format!("duplicate tool name `{}`", tool.name),
+                        format!("duplicate tool name `{}`", pair[0].name),
                     ));
                 }
+            }
+            for tool in &tools {
+                tool.header_params().map_err(|error| {
+                    ::tmcp::Error::InvalidConfiguration(error.to_string())
+                })?;
             }
             let mut result = ::tmcp::schema::ListToolsResult::new();
             result.tools = tools;

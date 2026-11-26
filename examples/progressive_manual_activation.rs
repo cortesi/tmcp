@@ -1,5 +1,10 @@
 //! Progressive discovery example with custom activate/deactivate tools.
 //!
+//! Activation tools that clients call suit legacy connections, where each
+//! connection has its own handler. A modern server must not change its tool
+//! list as a side effect of requests, so it changes its groups from operator
+//! code instead.
+//!
 //! Run with:
 //!   cargo run --example progressive_manual_activation
 

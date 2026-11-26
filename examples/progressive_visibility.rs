@@ -1,5 +1,8 @@
 //! Dynamic visibility example using ToolSet predicates.
 //!
+//! A predicate also sees the request through `ToolSetView::context`, so a
+//! modern server can vary the visible set by the authorization of the request.
+//!
 //! Run with:
 //!   cargo run --example progressive_visibility
 

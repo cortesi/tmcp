@@ -37,8 +37,7 @@ use axum::{
 use dashmap::DashMap;
 use futures::{Sink, SinkExt, Stream, StreamExt, channel::mpsc};
 use tmcp::{
-    Error, HandlerFactory, ModernEndpoint, NotificationFanout, Result, Server, ServerHandle,
-    error_response,
+    Error, ModernEndpoint, NotificationFanout, Result, Server, ServerHandle, error_response,
     transport::{IncomingMessage, Transport, TransportStream},
 };
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::interval};
@@ -58,7 +57,6 @@ use crate::{
     auth::server::AuthInfo,
     schema::{
         Era, JSONRPCMessage, JSONRPCNotification, JSONRPCResponse, ProtocolVersion, RequestId,
-        SupportedProtocolVersions,
     },
 };
 
@@ -134,10 +132,8 @@ pub struct HttpServer {
 struct HttpServerState {
     /// Active sessions keyed by server-generated session id.
     sessions: Arc<DashMap<String, HttpSession>>,
-    /// Factory producing one handler per session.
-    factory: HandlerFactory,
-    /// MCP protocol versions in server preference order.
-    protocol_versions: SupportedProtocolVersions,
+    /// The configured server, cloned for each session.
+    server: Server,
     /// Master shutdown token covering the listener and all sessions.
     shutdown: CancellationToken,
     /// Cross-origin policy applied to all MCP requests.
@@ -364,17 +360,13 @@ pub struct EmbeddedHttpRoutes {
 }
 
 impl HttpServer {
-    /// Create a new HTTP server around a per-session handler factory.
-    pub fn new(
-        factory: HandlerFactory,
-        protocol_versions: SupportedProtocolVersions,
-        cors: CorsPolicy,
-    ) -> Self {
-        let endpoint = Arc::new(ModernEndpoint::new(&factory, protocol_versions.clone()));
+    /// Create a new HTTP server for `server`, with one handler for each
+    /// legacy session and one for all modern requests.
+    pub fn new(server: Server, cors: CorsPolicy) -> Self {
+        let endpoint = Arc::new(ModernEndpoint::new(&server));
         let state = HttpServerState {
             sessions: Arc::new(DashMap::new()),
-            factory,
-            protocol_versions,
+            server,
             shutdown: CancellationToken::new(),
             cors: Arc::new(cors),
             endpoint,
@@ -615,7 +607,7 @@ async fn handle_post(State(state): State<HttpServerState>, request: Request) -> 
 
     // A server without legacy versions has no sessions, and ignores a session
     // ID that an older client sends.
-    let legacy = state.protocol_versions.supports_era(Era::Legacy);
+    let legacy = state.endpoint.versions().supports_era(Era::Legacy);
     let session_header = session_id_header(&headers).filter(|_| legacy);
 
     // A request with a modern protocol version, outside a session, is served
@@ -723,7 +715,8 @@ fn modern_only_post(state: &HttpServerState, message: &JSONRPCMessage) -> Respon
             .to_owned();
         Error::UnsupportedProtocolVersion {
             supported: state
-                .protocol_versions
+                .endpoint
+                .versions()
                 .as_slice()
                 .iter()
                 .map(|version| version.as_str().to_owned())
@@ -768,8 +761,8 @@ async fn handle_initialize_post(
         routes: routes.clone(),
         session_id: session_id.clone(),
     };
-    let server = Server::from_factory(state.factory.clone(), state.protocol_versions.clone());
-    let handle = match ServerHandle::from_transport(server, Box::new(transport)).await {
+    let handle = match ServerHandle::from_transport(state.server.clone(), Box::new(transport)).await
+    {
         Ok(handle) => handle,
         Err(error) => {
             error!("Failed to start HTTP session connection: {}", error);
@@ -828,7 +821,7 @@ async fn handle_initialize_post(
 
 /// Handle inbound HTTP GET requests for the standing SSE stream.
 async fn handle_get(State(state): State<HttpServerState>, request: Request) -> Response {
-    if !state.protocol_versions.supports_era(Era::Legacy) {
+    if !state.endpoint.versions().supports_era(Era::Legacy) {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
     let (parts, _) = request.into_parts();
@@ -897,7 +890,7 @@ async fn handle_get(State(state): State<HttpServerState>, request: Request) -> R
 
 /// Handle session termination via HTTP DELETE.
 async fn handle_delete(State(state): State<HttpServerState>, request: Request) -> Response {
-    if !state.protocol_versions.supports_era(Era::Legacy) {
+    if !state.endpoint.versions().supports_era(Era::Legacy) {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
     let (parts, _) = request.into_parts();

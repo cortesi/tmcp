@@ -138,16 +138,67 @@ pub fn is_option_cursor_type(ty: &syn::Type) -> bool {
 /// Whether a parameter attribute is harvested onto generated flat-argument
 /// structs.
 fn is_flat_param_attr(attr: &syn::Attribute) -> bool {
-    attr.path().is_ident("serde") || attr.path().is_ident("schemars") || attr.path().is_ident("doc")
+    ["serde", "schemars", "doc", "mcp"]
+        .iter()
+        .any(|name| attr.path().is_ident(name))
 }
 
-/// Filter parameter attributes to those relevant for serde/schemars/docs.
-fn filter_flat_param_attrs(attrs: &[syn::Attribute]) -> Vec<syn::Attribute> {
-    attrs
+/// Return the attributes of a flat parameter for its generated field: the
+/// serde, schemars, and doc attributes, with each `#[mcp(...)]` lowered.
+fn filter_flat_param_attrs(attrs: &[syn::Attribute]) -> Result<Vec<syn::Attribute>> {
+    let attrs: Vec<_> = attrs
         .iter()
         .filter(|attr| is_flat_param_attr(attr))
         .cloned()
-        .collect()
+        .collect();
+    lower_mcp_attrs(&attrs)
+}
+
+/// Lower each `#[mcp(header = "Name")]` in `attrs` to the schemars
+/// `x-mcp-header` extension, and keep the other attributes.
+///
+/// The name must be a non-empty HTTP token: the modern HTTP transport sends
+/// the argument in the header `Mcp-Param-Name`.
+pub fn lower_mcp_attrs(attrs: &[syn::Attribute]) -> Result<Vec<syn::Attribute>> {
+    let mut lowered = Vec::with_capacity(attrs.len());
+    for attr in attrs {
+        if !attr.path().is_ident("mcp") {
+            lowered.push(attr.clone());
+            continue;
+        }
+        attr.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("header") {
+                return Err(meta.error("unknown mcp attribute; expected `header = \"Name\"`"));
+            }
+            let name: syn::LitStr = meta.value()?.parse()?;
+            let value = name.value();
+            let token =
+                |byte: u8| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte);
+            if value.is_empty() || !value.bytes().all(token) {
+                return Err(syn::Error::new(
+                    name.span(),
+                    "a header name must be a non-empty HTTP token, such as \"Region\"",
+                ));
+            }
+            lowered.push(syn::parse_quote! { #[schemars(extend("x-mcp-header" = #name))] });
+            Ok(())
+        })?;
+    }
+    Ok(lowered)
+}
+
+/// Remove the harvested attributes from the parameters of a tool
+/// signature, which may not carry them.
+fn strip_param_attrs(signature: &mut syn::Signature) {
+    for input in &mut signature.inputs {
+        let syn::FnArg::Typed(pat_type) = input else {
+            continue;
+        };
+        if is_server_ctx_type(&pat_type.ty) {
+            continue;
+        }
+        pat_type.attrs.retain(|attr| !is_flat_param_attr(attr));
+    }
 }
 
 /// Remove harvested parameter attributes from `#[tool]` methods in an impl
@@ -163,15 +214,7 @@ fn strip_tool_param_attrs(impl_block: &mut ItemImpl) {
             continue;
         }
         method.attrs.retain(|attr| !attr.path().is_ident("tool"));
-        for input in &mut method.sig.inputs {
-            let syn::FnArg::Typed(pat_type) = input else {
-                continue;
-            };
-            if is_server_ctx_type(&pat_type.ty) {
-                continue;
-            }
-            pat_type.attrs.retain(|attr| !is_flat_param_attr(attr));
-        }
+        strip_param_attrs(&mut method.sig);
     }
 }
 
@@ -190,7 +233,7 @@ fn parse_flat_param(param: &syn::PatType) -> Result<FlatParam> {
     Ok(FlatParam {
         ident,
         ty: (*param.ty).clone(),
-        attrs: filter_flat_param_attrs(&param.attrs),
+        attrs: filter_flat_param_attrs(&param.attrs)?,
     })
 }
 
@@ -754,6 +797,14 @@ pub fn parse_tool_method(method: &syn::ImplItemFn) -> Result<Option<ToolMethod>>
     }))
 }
 
+/// Return a free tool function without the harvested attributes of its
+/// parameters, for re-emission.
+pub fn strip_free_tool_function(function: &syn::ItemFn) -> syn::ItemFn {
+    let mut function = function.clone();
+    strip_param_attrs(&mut function.sig);
+    function
+}
+
 /// Parse a free function tagged as a delegated tool.
 pub fn parse_free_tool_function(
     attr: &proc_macro2::TokenStream,
@@ -1007,6 +1058,26 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[test]
+    fn mcp_header_attributes_lower_to_the_schema_extension() {
+        let attrs = vec![
+            syn::parse_quote! { #[doc = " The region."] },
+            syn::parse_quote! { #[mcp(header = "Region")] },
+        ];
+        let lowered = lower_mcp_attrs(&attrs).unwrap();
+        let expected: syn::Attribute =
+            syn::parse_quote! { #[schemars(extend("x-mcp-header" = "Region"))] };
+        assert_eq!(lowered[1], expected);
+
+        for bad in [
+            syn::parse_quote! { #[mcp(header = "Bad Name")] },
+            syn::parse_quote! { #[mcp(header = "")] },
+            syn::parse_quote! { #[mcp(other = "x")] },
+        ] {
+            assert!(lower_mcp_attrs(&[bad]).is_err());
+        }
+    }
 
     #[test]
     fn test_doc_extraction() {

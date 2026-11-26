@@ -44,6 +44,8 @@ mod sampling;
 mod subscriptions;
 /// Task types and helpers.
 mod tasks;
+/// Tool parameters mirrored into HTTP headers.
+mod tool_headers;
 /// Tool schema types.
 mod tools;
 
@@ -65,4 +67,5 @@ pub use roots::*;
 pub use sampling::*;
 pub use subscriptions::*;
 pub use tasks::*;
+pub use tool_headers::*;
 pub use tools::*;

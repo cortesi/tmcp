@@ -158,9 +158,8 @@ impl HttpBuilder {
                 "HTTP embed builders do not have a bind address; call into_router()".to_string(),
             )
         })?;
-        let (factory, protocol_versions) = self.server.into_factory();
-        let http =
-            HttpServer::new(factory, protocol_versions, self.cors).with_keep_alive(self.keep_alive);
+
+        let http = HttpServer::new(self.server, self.cors).with_keep_alive(self.keep_alive);
         let EmbeddedHttpRoutes {
             mcp_router,
             aux_routes,
@@ -177,9 +176,8 @@ impl HttpBuilder {
     /// Build tmcp HTTP routers for embedding into an existing Axum application.
     pub async fn into_router(self) -> Result<EmbeddedHttpServer> {
         let endpoint_path = self.endpoint_path;
-        let (factory, protocol_versions) = self.server.into_factory();
-        let http =
-            HttpServer::new(factory, protocol_versions, self.cors).with_keep_alive(self.keep_alive);
+
+        let http = HttpServer::new(self.server, self.cors).with_keep_alive(self.keep_alive);
         let EmbeddedHttpRoutes {
             mcp_router,
             aux_routes,

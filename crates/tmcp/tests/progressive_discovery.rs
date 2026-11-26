@@ -7,10 +7,14 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
+    use serde_json::json;
     use tmcp::{
-        Arguments, Error, Group, GroupConfig, Result, ServerCtx, ServerHandler, ToolFuture,
-        ToolSet, Visibility, group, mcp_server,
-        schema::{CallToolResult, ServerNotification, Tool, ToolSchema},
+        Arguments, Error, Group, GroupConfig, RequestContext, Result, ServerCtx, ServerHandler,
+        ToolFuture, ToolSet, Visibility, group, mcp_server,
+        schema::{
+            CallToolResult, ClientCapabilities, Era, ProtocolVersion, ServerNotification, Tool,
+            ToolSchema,
+        },
         testutils::TestServerContext,
     };
 
@@ -155,6 +159,7 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(false));
         let flag_clone = flag.clone();
 
+        let ctx = TestServerContext::new();
         let tools = ToolSet::default();
         tools
             .register_with_visibility(
@@ -165,12 +170,12 @@ mod tests {
             )
             .unwrap();
 
-        let visible = tools.list_tools(None).unwrap();
+        let visible = tools.list_tools(ctx.ctx(), None).unwrap();
         assert!(!visible.tools.iter().any(|t| t.name == "conditional_tool"));
 
         flag.store(true, Ordering::Relaxed);
 
-        let visible = tools.list_tools(None).unwrap();
+        let visible = tools.list_tools(ctx.ctx(), None).unwrap();
         assert!(visible.tools.iter().any(|t| t.name == "conditional_tool"));
     }
 
@@ -240,7 +245,7 @@ mod tests {
             })
             .unwrap();
 
-        let list = tools.list_tools(None).unwrap();
+        let list = tools.list_tools(ctx.ctx(), None).unwrap();
         assert!(list.tools.iter().any(|t| t.name == "file_ops.activate"));
         assert!(!list.tools.iter().any(|t| t.name == "file_ops.deactivate"));
 
@@ -284,6 +289,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_tools_ordering() {
+        let ctx = TestServerContext::new();
         let tools = ToolSet::default();
         tools
             .register(
@@ -299,7 +305,7 @@ mod tests {
                 ok_handler,
             )
             .unwrap();
-        let list = tools.list_tools(None).unwrap();
+        let list = tools.list_tools(ctx.ctx(), None).unwrap();
         assert_eq!(list.tools[0].name, "a_tool");
         assert_eq!(list.tools[1].name, "b_tool");
     }
@@ -349,5 +355,85 @@ mod tests {
 
         let groups = server.tools.list_groups();
         assert!(groups.iter().any(|g| g.active));
+    }
+
+    /// Return the context of a modern request on `ctx`.
+    fn modern(ctx: &TestServerContext) -> ServerCtx {
+        ctx.ctx().with_request_context(RequestContext::modern(
+            ProtocolVersion::V2026_07_28,
+            ClientCapabilities::default(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn modern_requests_see_the_operator_state_without_activation_tools() {
+        let ctx = TestServerContext::new();
+        let modern = modern(&ctx);
+        let tools = ToolSet::default();
+        tools
+            .register_group(GroupConfig {
+                name: "ops".to_string(),
+                description: "Operations".to_string(),
+                parent: None,
+                on_activate: None,
+                on_deactivate: None,
+                show_deactivator: true,
+            })
+            .unwrap();
+        tools
+            .register_with_visibility(
+                "ops.restart",
+                Tool::new("ops.restart", ToolSchema::default()),
+                Visibility::Group("ops".to_string()),
+                ok_handler,
+            )
+            .unwrap();
+        let names = |ctx: &ServerCtx| -> Vec<String> {
+            let list = tools.list_tools(ctx, None).unwrap();
+            list.tools.into_iter().map(|tool| tool.name).collect()
+        };
+        assert_eq!(names(ctx.ctx()), ["ops.activate", "ops.deactivate"]);
+        assert!(names(&modern).is_empty());
+        let error = tools
+            .call_tool(&modern, "ops.activate", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::ToolNotFound(_)), "{error:?}");
+
+        // The operator changes the visible set.
+        tools.activate_group("ops", &modern).await.unwrap();
+        assert_eq!(names(&modern), ["ops.restart"]);
+    }
+
+    #[tokio::test]
+    async fn visibility_predicates_see_the_request() {
+        let ctx = TestServerContext::new();
+        let tools = ToolSet::default();
+        tools
+            .register_with_visibility(
+                "modern_only",
+                Tool::new("modern_only", ToolSchema::default()),
+                Visibility::When(Arc::new(|view| view.context().era() == Era::Modern)),
+                ok_handler,
+            )
+            .unwrap();
+        assert!(tools.list_tools(ctx.ctx(), None).unwrap().tools.is_empty());
+        assert_eq!(
+            tools.list_tools(&modern(&ctx), None).unwrap().tools.len(),
+            1
+        );
+    }
+
+    #[test]
+    fn registration_refuses_invalid_header_annotations() {
+        let tools = ToolSet::default();
+        let schema = ToolSchema(json!({
+            "type": "object",
+            "properties": {"n": {"type": "number", "x-mcp-header": "N"}}
+        }));
+        let error = tools
+            .register("t", Tool::new("t", schema), ok_handler)
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidConfiguration(_)), "{error:?}");
     }
 }

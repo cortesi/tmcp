@@ -20,11 +20,12 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::{FutureExt as _, Stream};
 use tmcp::{
-    Error, ModernEndpoint, RequestContext, RequestPrincipal, SubscriptionSink, error_response,
-    notification_message,
+    Error, ModernEndpoint, ParamHeaders, RequestContext, RequestPrincipal, SubscriptionSink,
+    error_response, notification_message,
     schema::{
-        Era, HEADER_MISMATCH, JSONRPCMessage, JSONRPCRequest, JSONRPCResponse, METHOD_NOT_FOUND,
-        MISSING_REQUIRED_CLIENT_CAPABILITY, ServerNotification, UNSUPPORTED_PROTOCOL_VERSION,
+        Era, HEADER_MISMATCH, JSONRPCMessage, JSONRPCRequest, JSONRPCResponse,
+        MCP_PARAM_HEADER_PREFIX, METHOD_NOT_FOUND, MISSING_REQUIRED_CLIENT_CAPABILITY,
+        ServerNotification, UNSUPPORTED_PROTOCOL_VERSION,
     },
 };
 use tokio::{sync::mpsc, task::yield_now};
@@ -155,6 +156,28 @@ fn check_headers(
     Ok(())
 }
 
+/// Return the decoded `Mcp-Param-*` headers of a request, keyed by the
+/// lowercase name portion. A value with characters that a header may not
+/// carry, or a sentinel that is not valid Base64, is a mismatch.
+fn param_headers(headers: &HeaderMap) -> Result<ParamHeaders, Error> {
+    let prefix = MCP_PARAM_HEADER_PREFIX.to_ascii_lowercase();
+    let mut params = ParamHeaders::default();
+    for (name, value) in headers {
+        let Some(param) = name.as_str().strip_prefix(&prefix) else {
+            continue;
+        };
+        // `to_str` admits only visible ASCII, space, and tab.
+        let text = value.to_str().map_err(|_| {
+            Error::HeaderMismatch(format!("the {name} header has invalid characters"))
+        })?;
+        let decoded = decode_header_value(text).ok_or_else(|| {
+            Error::HeaderMismatch(format!("the {name} header is not valid Base64"))
+        })?;
+        params.0.insert(param.to_owned(), decoded);
+    }
+    Ok(params)
+}
+
 /// Return the HTTP status of a JSON response: errors of routing and
 /// validation are `400`, and an unknown method is `404`.
 fn status_of(response: &JSONRPCResponse) -> StatusCode {
@@ -238,12 +261,21 @@ pub async fn serve(
             return json(status, error_response(Era::Modern, id, error));
         }
     };
-    if let Err(error) = check_headers(headers, &request, request_context.protocol_version.as_str())
-    {
-        return json(
-            StatusCode::BAD_REQUEST,
-            error_response(Era::Modern, id, error),
-        );
+    let checked = check_headers(headers, &request, request_context.protocol_version.as_str())
+        .and_then(|()| param_headers(headers));
+    match checked {
+        // The endpoint checks the parameter headers of a tool call against
+        // the tool's annotations.
+        Ok(params) if request.request.method == "tools/call" => {
+            extensions.insert(params);
+        }
+        Ok(_) => {}
+        Err(error) => {
+            return json(
+                StatusCode::BAD_REQUEST,
+                error_response(Era::Modern, id, error),
+            );
+        }
     }
     if let Some(principal) = principal {
         extensions.insert(RequestPrincipal(principal));

@@ -21,7 +21,10 @@ use crate::{
         ParamsKind, ServerInfo, ServerMacroArgs, TaskParamKind, ToolMethod, ToolReturnKind,
         ToolTaskSupport,
     },
-    parse::{is_call_tool_result_type, parse_free_tool_function, parse_impl_block},
+    parse::{
+        is_call_tool_result_type, parse_free_tool_function, parse_impl_block,
+        strip_free_tool_function,
+    },
     validate::{validate_custom_describe_fn, validate_server_forwarders, validate_tool_state_fn},
 };
 
@@ -53,8 +56,9 @@ fn delegated_descriptor_path(path: &syn::Path) -> syn::Path {
 
 /// Expand a free tool function and its schema and dispatch descriptor.
 pub fn expand_free_tool(attr: &TokenStream, input: &TokenStream) -> Result<TokenStream> {
-    let function = syn::parse2::<syn::ItemFn>(input.clone())?;
-    let info = parse_free_tool_function(attr, &function)?;
+    let parsed = syn::parse2::<syn::ItemFn>(input.clone())?;
+    let info = parse_free_tool_function(attr, &parsed)?;
+    let function = strip_free_tool_function(&parsed);
     let tool = &info.tool;
     let function_name = &tool.ident;
     let descriptor_name = format_ident!("__TmcpTool_{}", function_name.unraw());
@@ -463,7 +467,7 @@ fn build_tool_expr(
 
     let output_schema_setter = output_schema
         .map(|ty| {
-            quote! { tool = tool.with_output_schema(::tmcp::schema::ToolSchema::from_json_schema::<#ty>()); }
+            quote! { tool = tool.with_output_schema(::tmcp::schema::ToolSchema::output_from_json_schema::<#ty>()); }
         })
         .unwrap_or_default();
 
