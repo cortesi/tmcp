@@ -537,17 +537,32 @@ impl Default for CallToolResult {
     }
 }
 
-/// The response to a `tools/call` request.
-///
-/// Task-augmented tool calls may create a task instead of returning an
-/// immediate tool result.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The response to a `tools/call` request: a result, or the handle of a
+/// task of the Tasks extension (`resultType: "task"`).
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum CallToolResponse {
     /// The tool completed immediately.
     Result(CallToolResult),
     /// The tool created a task for out-of-band completion.
     Task(CreateTaskResult),
+}
+
+impl<'de> Deserialize<'de> for CallToolResponse {
+    /// Decode by `resultType`: a task handle says `task`, and anything else
+    /// is a tool result.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        if ResultType::of(&value) == ResultType::Task {
+            serde_json::from_value(value)
+                .map(Self::Task)
+                .map_err(DeError::custom)
+        } else {
+            serde_json::from_value(value)
+                .map(Self::Result)
+                .map_err(DeError::custom)
+        }
+    }
 }
 
 impl CallToolResponse {
@@ -619,26 +634,6 @@ pub struct ToolAnnotations {
     pub open_world_hint: Option<bool>,
 }
 
-/// Execution-related properties for a tool.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolExecution {
-    /// Whether the tool supports task-augmented invocation.
-    #[serde(rename = "taskSupport", skip_serializing_if = "Option::is_none")]
-    pub task_support: Option<ToolTaskSupport>,
-}
-
-/// Task support options for tool execution.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ToolTaskSupport {
-    /// The tool must not be invoked as a task.
-    Forbidden,
-    /// The tool may be invoked directly or as a task.
-    Optional,
-    /// The tool must be invoked as a task.
-    Required,
-}
-
 /// Definition for a tool the client can call.
 #[with_meta]
 #[with_basename]
@@ -650,9 +645,6 @@ pub struct Tool {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Optional tool description.
     pub description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    /// Execution-related properties for the tool.
-    pub execution: Option<ToolExecution>,
     #[serde(rename = "outputSchema", skip_serializing_if = "Option::is_none")]
     /// JSON Schema describing tool output.
     pub output_schema: Option<ToolSchema>,
@@ -670,7 +662,6 @@ impl Tool {
         Self {
             input_schema,
             description: None,
-            execution: None,
             output_schema: None,
             annotations: None,
             icons: None,
@@ -745,20 +736,6 @@ impl Tool {
     /// Set the output schema for the tool.
     pub fn with_output_schema(mut self, schema: ToolSchema) -> Self {
         self.output_schema = Some(schema);
-        self
-    }
-
-    /// Set execution metadata for the tool.
-    pub fn with_execution(mut self, execution: ToolExecution) -> Self {
-        self.execution = Some(execution);
-        self
-    }
-
-    /// Set task support for the tool.
-    pub fn with_task_support(mut self, support: ToolTaskSupport) -> Self {
-        self.execution
-            .get_or_insert(ToolExecution { task_support: None })
-            .task_support = Some(support);
         self
     }
 

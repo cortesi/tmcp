@@ -23,7 +23,7 @@ use tmcp::{
     Arguments, Result, Server, ServerCtx, ServerHandler,
     schema::{
         CallToolResponse, CallToolResult, Cursor, ListToolsResult, ServerCapabilities,
-        ServerDescription, TaskMetadata, Tool, ToolSchema,
+        ServerDescription, Tool, ToolSchema,
     },
 };
 use tmcp_http::{
@@ -83,7 +83,6 @@ impl ServerHandler for AppMcpServer {
         context: &ServerCtx,
         name: String,
         _arguments: Option<Arguments>,
-        _task: Option<TaskMetadata>,
     ) -> Result<CallToolResponse> {
         if name != "status" {
             return Err(tmcp::Error::ToolNotFound(name));

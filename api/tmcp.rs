@@ -127,16 +127,15 @@ use serde::Serialize;
 use serde_core::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use tmcp_core::schema::{
-    ArgumentInfo, CacheHints, CallToolResponse, CallToolResult, CancelTaskResult,
-    ClientCapabilities, ClientNotification, ClientRequest, CompleteContext, CompleteResult,
-    CreateMessageParams, CreateMessageResult, Cursor, ElicitRequestParams, ElicitResult, Era,
-    GetPromptResult, GetTaskPayloadResult, GetTaskResult, Implementation, InitializeResult,
-    InputResponses, JSONRPCMessage, JSONRPCRequest, JSONRPCResponse, ListPromptsResult,
-    ListResourceTemplatesResult, ListResourcesResult, ListRootsResult, ListTasksResult,
-    ListToolsResult, LoggingLevel, ProgressToken, Prompt, ProtocolVersion, ReadResourceResult,
-    Reference, RequestId, RequestMeta, Resource, ResourceTemplate, ServerDescription,
-    ServerNotification, ServerRequest, SubscriptionFilter, SupportedProtocolVersions, TaskMetadata,
-    Tool,
+    ArgumentInfo, CacheHints, CallToolResponse, CallToolResult, ClientCapabilities,
+    ClientNotification, ClientRequest, CompleteContext, CompleteResult, CreateMessageParams,
+    CreateMessageResult, CreateTaskResult, Cursor, DetailedTask, ElicitRequestParams, ElicitResult,
+    Era, GetPromptResult, Implementation, InitializeResult, InputRequests, InputResponses,
+    JSONRPCMessage, JSONRPCRequest, JSONRPCResponse, ListPromptsResult,
+    ListResourceTemplatesResult, ListResourcesResult, ListRootsResult, ListToolsResult,
+    LoggingLevel, ProgressToken, Prompt, ProtocolVersion, ReadResourceResult, Reference, RequestId,
+    RequestMeta, Resource, ResourceTemplate, ServerDescription, ServerNotification, ServerRequest,
+    SubscriptionFilter, SupportedProtocolVersions, Tool,
 };
 pub use tmcp_core::{
     Arguments, Error, McpApi, McpApiOptions, McpApiRefreshSnapshot, McpApiRefreshState,
@@ -169,14 +168,6 @@ pub const CUSTOM_PAYLOAD_LIMIT: usize = _;
 /// `RwLock<_>`, etc.) for any mutable state.
 #[async_trait]
 pub trait ClientHandler: Send + Sync {
-    /// Cancel a task by ID.
-    async fn cancel_task(
-        &self,
-        _context: &ClientCtx,
-        _task_id: String,
-    ) -> crate::Result<CancelTaskResult> {
-    }
-
     /// Handle a sampling request from the server by creating a message.
     async fn create_message(
         &self,
@@ -224,22 +215,6 @@ pub trait ClientHandler: Send + Sync {
     ) -> crate::Result<ElicitResult> {
     }
 
-    /// Retrieve the state of a task.
-    async fn get_task(
-        &self,
-        _context: &ClientCtx,
-        _task_id: String,
-    ) -> crate::Result<GetTaskResult> {
-    }
-
-    /// Retrieve the result of a completed task.
-    async fn get_task_payload(
-        &self,
-        _context: &ClientCtx,
-        _task_id: String,
-    ) -> crate::Result<GetTaskPayloadResult> {
-    }
-
     /// Dispatches a parsed server request to the appropriate handler method.
     ///
     /// The default implementation matches on the request variant and calls the
@@ -256,14 +231,6 @@ pub trait ClientHandler: Send + Sync {
 
     /// Handle a server request for the client's filesystem roots.
     async fn list_roots(&self, _context: &ClientCtx) -> crate::Result<ListRootsResult> {}
-
-    /// List tasks.
-    async fn list_tasks(
-        &self,
-        _context: &ClientCtx,
-        _cursor: Option<Cursor>,
-    ) -> crate::Result<ListTasksResult> {
-    }
 
     /// Handle a notification sent from the server
     ///
@@ -321,7 +288,6 @@ pub trait GroupDispatch {
         ctx: &'a ServerCtx,
         name: &'a str,
         arguments: Option<Arguments>,
-        task: Option<TaskMetadata>,
     ) -> ToolCallFuture<'a>;
 
     /// Register tools and child groups for this node.
@@ -390,23 +356,25 @@ impl<T> GroupRegistration for T where T: crate::Group + GroupDispatch {}
 /// - Fine-grained control over error handling
 #[async_trait]
 pub trait ServerHandler: Send + Sync {
-    /// Call a tool
+    /// Call a tool.
+    ///
+    /// A tool may answer with a task handle, `CallToolResponse::Task`, only
+    /// when [`ServerCtx::accepts_tasks`] holds; the server refuses a task for
+    /// any other request with `-32021`, which names the Tasks extension.
     async fn call_tool(
         &self,
         _context: &ServerCtx,
         name: String,
         _arguments: Option<Arguments>,
-        _task: Option<TaskMetadata>,
     ) -> crate::Result<CallToolResponse> {
     }
 
-    /// Cancel a task by ID.
-    async fn cancel_task(
-        &self,
-        _context: &ServerCtx,
-        _task_id: String,
-    ) -> crate::Result<CancelTaskResult> {
-    }
+    /// Ask to cancel the task `task_id`, for `tasks/cancel`. Tasks extension
+    /// only.
+    ///
+    /// Cancellation is cooperative: the task may still reach another final
+    /// status.
+    async fn cancel_task(&self, _context: &ServerCtx, task_id: String) -> crate::Result<()> {}
 
     /// Handle completion request
     async fn complete(
@@ -475,20 +443,14 @@ pub trait ServerHandler: Send + Sync {
     ) -> crate::Result<GetPromptResult> {
     }
 
-    /// Retrieve the state of a task.
-    async fn get_task(
-        &self,
-        _context: &ServerCtx,
-        _task_id: String,
-    ) -> crate::Result<GetTaskResult> {
-    }
-
-    /// Retrieve the result of a completed task.
-    async fn get_task_payload(
-        &self,
-        _context: &ServerCtx,
-        _task_id: String,
-    ) -> crate::Result<GetTaskPayloadResult> {
+    /// Return the state of the task `task_id`, for `tasks/get`. Tasks
+    /// extension only.
+    ///
+    /// The server calls it only for a request that declared the extension.
+    /// An unknown task, or one that another principal owns, is
+    /// `Error::InvalidParams`. [`crate::TaskStore`] implements the task
+    /// methods.
+    async fn get_task(&self, _context: &ServerCtx, task_id: String) -> crate::Result<DetailedTask> {
     }
 
     /// Dispatches a parsed client request to the appropriate handler method.
@@ -530,14 +492,6 @@ pub trait ServerHandler: Send + Sync {
 
     /// List roots (for server-initiated roots/list request)
     async fn list_roots(&self, _context: &ServerCtx) -> crate::Result<ListRootsResult> {}
-
-    /// List tasks (for server-initiated tasks/list request)
-    async fn list_tasks(
-        &self,
-        _context: &ServerCtx,
-        _cursor: Option<Cursor>,
-    ) -> crate::Result<ListTasksResult> {
-    }
 
     /// List available tools
     async fn list_tools(
@@ -613,6 +567,18 @@ pub trait ServerHandler: Send + Sync {
 
     /// Unsubscribe from resource updates. Legacy only.
     async fn unsubscribe_resource(&self, _context: &ServerCtx, _uri: String) -> crate::Result<()> {}
+
+    /// Answer the input requests of the task `task_id`, for `tasks/update`.
+    /// Tasks extension only.
+    ///
+    /// Answers to keys that are not outstanding are ignored.
+    async fn update_task(
+        &self,
+        _context: &ServerCtx,
+        task_id: String,
+        _input_responses: InputResponses,
+    ) -> crate::Result<()> {
+    }
 }
 
 /// Static schema and dispatch contract for a generated delegated-tool group.
@@ -628,14 +594,10 @@ pub trait ToolGroup {
         context: &'a ServerCtx,
         name: &str,
         arguments: Option<Arguments>,
-        task: Option<TaskMetadata>,
     ) -> ToolCallFuture<'a>;
 
     /// Builds the MCP schemas for this group's tools.
     fn schemas() -> Vec<Tool>;
-
-    /// Returns true when any group tool supports task-augmented calls.
-    fn supports_tasks() -> bool;
 }
 
 /// Hook invoked during activation/deactivation.
@@ -655,6 +617,15 @@ impl<C> Client<C>
 where
     C: 'static + ClientHandler + Send + Sync,
 {
+    /// Wait for the task `task_id` of a tool call to finish, and return its
+    /// result. Tasks extension only.
+    ///
+    /// The client polls `tasks/get` at the task's `pollIntervalMs`, and
+    /// answers each new input request through `tasks/update` with the client
+    /// handler. A failed task is its JSON-RPC error, and a cancelled one is
+    /// [`Error::Cancelled`].
+    pub async fn await_task(&self, task_id: &str) -> crate::Result<CallToolResult>;
+
     /// Call a tool with the given name and arguments.
     ///
     /// Arguments can be any serializable type. For tools that take no
@@ -709,6 +680,19 @@ where
         arguments: impl Send + Serialize,
     ) -> crate::Result<R>;
 
+    /// Call a tool, and return its result or the handle of the task that
+    /// the server created for it.
+    ///
+    /// A server answers with a task only when the client declares the Tasks
+    /// extension ([`schema::TASKS_EXTENSION`]) on a modern connection.
+    /// [`Client::await_task`] then waits for its result; [`Client::call_tool`]
+    /// does both.
+    pub async fn call_tool_response(
+        &self,
+        name: impl Into<String> + Send,
+        arguments: impl Send + Serialize,
+    ) -> crate::Result<CallToolResponse>;
+
     /// Call a tool and deserialize the structured content into a typed result.
     ///
     /// This is a convenience method for tools that return structured content.
@@ -731,22 +715,9 @@ where
         progress_token: ProgressToken,
     ) -> crate::Result<CallToolResult>;
 
-    /// Call a tool with arguments and task metadata.
-    ///
-    /// Use this when the call may create a task instead of returning an
-    /// immediate tool result.
-    pub async fn call_tool_with_task(
-        &self,
-        name: impl Into<String> + Send,
-        arguments: impl Send + Serialize,
-        task: Option<TaskMetadata>,
-    ) -> crate::Result<CallToolResponse>;
-
-    /// Cancel a task by ID.
-    pub async fn cancel_task(
-        &self,
-        task_id: impl Into<String> + Send,
-    ) -> crate::Result<CancelTaskResult>;
+    /// Ask the server to cancel a task. Cancellation is cooperative: the task
+    /// may still finish. Tasks extension only.
+    pub async fn cancel_task(&self, task_id: impl Into<String> + Send) -> crate::Result<()>;
 
     /// Handle completion requests
     pub async fn complete(
@@ -763,15 +734,8 @@ where
         arguments: Option<HashMap<String, String>>,
     ) -> crate::Result<GetPromptResult>;
 
-    /// Retrieve the state of a task.
-    pub async fn get_task(&self, task_id: impl Into<String> + Send)
-    -> crate::Result<GetTaskResult>;
-
-    /// Retrieve the result of a completed task.
-    pub async fn get_task_payload(
-        &self,
-        task_id: impl Into<String> + Send,
-    ) -> crate::Result<GetTaskPayloadResult>;
+    /// Return the state of a task. Tasks extension only.
+    pub async fn get_task(&self, task_id: impl Into<String> + Send) -> crate::Result<DetailedTask>;
 
     /// Run the legacy `initialize` handshake with the configured versions and
     /// capabilities. Prefer [`Self::init`], which also detects modern servers.
@@ -801,12 +765,6 @@ where
         &self,
         cursor: impl Into<Option<Cursor>> + Send,
     ) -> crate::Result<ListResourcesResult>;
-
-    /// List tasks with optional pagination.
-    pub async fn list_tasks(
-        &self,
-        cursor: impl Into<Option<Cursor>> + Send,
-    ) -> crate::Result<ListTasksResult>;
 
     /// List available tools with optional pagination
     pub async fn list_tools(
@@ -859,6 +817,13 @@ where
     /// Legacy only: a modern connection ends its `subscriptions/listen`
     /// stream instead.
     pub async fn unsubscribe_resource(&self, uri: impl Into<String> + Send) -> crate::Result<()>;
+
+    /// Answer the input requests of a task. Tasks extension only.
+    pub async fn update_task(
+        &self,
+        task_id: impl Into<String> + Send,
+        input_responses: InputResponses,
+    ) -> crate::Result<()>;
 
     /// Replace the MCP protocol versions offered by this client.
     pub fn with_protocol_versions(self, versions: SupportedProtocolVersions) -> Self;
@@ -1463,14 +1428,13 @@ impl Server {
 pub struct ServerCtx {/* private fields */}
 
 impl ServerCtx {
+    /// Return whether the current request may be answered with a task: a
+    /// modern request whose client declared the Tasks extension.
+    #[must_use]
+    pub fn accepts_tasks(&self) -> bool;
+
     /// Send a cancellation notification for the current request
     pub fn cancel(&self, reason: Option<String>) -> crate::Result<()>;
-
-    /// Cancel a task by ID on the client
-    pub async fn cancel_task(
-        &self,
-        task_id: impl Into<String> + Send,
-    ) -> crate::Result<CancelTaskResult>;
 
     /// Wait until the current request is cancelled.
     ///
@@ -1541,16 +1505,6 @@ impl ServerCtx {
     #[must_use]
     pub fn for_request(&self, request_id: RequestId, cancel: CancellationToken) -> Self;
 
-    /// Retrieve the state of a task from the client
-    pub async fn get_task(&self, task_id: impl Into<String> + Send)
-    -> crate::Result<GetTaskResult>;
-
-    /// Retrieve the result of a completed task from the client
-    pub async fn get_task_payload(
-        &self,
-        task_id: impl Into<String> + Send,
-    ) -> crate::Result<GetTaskPayloadResult>;
-
     /// Create the connection context of a server that a host drives in its
     /// own process, without a transport.
     ///
@@ -1601,17 +1555,15 @@ impl ServerCtx {
     /// List available filesystem roots from the client
     pub async fn list_roots(&self) -> crate::Result<ListRootsResult>;
 
-    /// List tasks with optional pagination from the client
-    pub async fn list_tasks(
-        &self,
-        cursor: impl Into<Option<Cursor>> + Send,
-    ) -> crate::Result<ListTasksResult>;
-
     /// Create a context that can emit notifications but cannot request client
     /// actions.
     pub fn notification_only(notification_tx: Sender<ServerNotification>) -> Self;
 
     /// Send a notification to the client
+    ///
+    /// A server-wide notification, such as a list change or a task status,
+    /// reaches the subscriptions that ask for it, even from a context that
+    /// outlives its request.
     pub fn notify(&self, notification: ServerNotification) -> crate::Result<()>;
 
     /// Return the progress token for this request, if present.
@@ -1818,6 +1770,7 @@ pub struct SpawnedServer {
 /// Dropping it ends the subscription: a modern client cancels its
 /// `subscriptions/listen` request, and an emulated legacy subscription stops
 /// following its resources.
+#[derive(Debug)]
 pub struct Subscription {/* private fields */}
 
 impl Subscription {
@@ -1850,6 +1803,99 @@ impl !Sync for Subscription {}
 #[doc(hidden)]
 #[doc(hidden)]
 pub struct SubscriptionSink(pub UnboundedSender<ServerNotification>);
+
+/// The handle that the work of a task uses to report on it.
+pub struct TaskHandle {/* private fields */}
+
+impl TaskHandle {
+    /// Ask the client for input, and wait for its answers.
+    ///
+    /// The task is `input_required` until the client answers every request
+    /// through `tasks/update`. The answers come back under the keys of
+    /// `requests`; on the wire each key carries the round, so it is unique
+    /// over the task's life.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Cancelled`] when the task is cancelled first.
+    pub async fn ask(&self, requests: InputRequests) -> crate::Result<InputResponses>;
+
+    /// Wait until the client cancels the task.
+    pub async fn cancelled(&self);
+
+    /// Return the ID of the task.
+    pub fn id(&self) -> &str;
+
+    /// Set the human-readable message about the current status.
+    pub fn set_status_message(&self, message: impl Into<String>);
+}
+
+/// An in-memory store of tasks. Clones share the store.
+#[derive(Clone, Default)]
+pub struct TaskStore {/* private fields */}
+
+impl TaskStore {
+    /// Ask to cancel a task, for `tasks/cancel`. Cancellation is
+    /// cooperative and eventually consistent: a task that has finished keeps
+    /// its status.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidParams`] for an unknown task, or one that
+    /// another principal created.
+    pub fn cancel(&self, ctx: &ServerCtx, task_id: &str) -> crate::Result<()>;
+
+    /// Return the state of a task, for `tasks/get`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidParams`] for an unknown task, or one that
+    /// another principal created.
+    pub fn get(&self, ctx: &ServerCtx, task_id: &str) -> crate::Result<DetailedTask>;
+
+    /// Create a store that keeps each task for an hour and suggests polling
+    /// each second.
+    pub fn new() -> Self;
+
+    /// Run `work` as a task of the request of `ctx`, and return the task
+    /// handle that answers the request.
+    ///
+    /// The task exists before this returns, so a `tasks/get` for it succeeds
+    /// at once. The work runs in the background: its result completes the
+    /// task, its error fails the task, and a cancellation drops it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::MissingClientCapability`] for a request that cannot
+    /// receive a task: see [`ServerCtx::accepts_tasks`].
+    pub fn spawn<T, F, Fut>(&self, ctx: &ServerCtx, work: F) -> crate::Result<CreateTaskResult>
+    where
+        F: FnOnce(TaskHandle) -> Fut,
+        Fut: 'static + Future<Output = crate::Result<T>> + Send,
+        T: Serialize;
+
+    /// Answer the outstanding input requests of a task, for `tasks/update`.
+    /// Answers to keys that are not outstanding are ignored. The work
+    /// resumes when every outstanding request has its answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidParams`] for an unknown task, or one that
+    /// another principal created.
+    pub fn update(
+        &self,
+        ctx: &ServerCtx,
+        task_id: &str,
+        responses: InputResponses,
+    ) -> crate::Result<()>;
+
+    /// Return a store that suggests polling at `interval`.
+    pub fn with_poll_interval(self, interval: Duration) -> Self;
+
+    /// Return a store that keeps each task for `ttl` after its creation, or
+    /// for the life of the store when `ttl` is `None`.
+    pub fn with_ttl(self, ttl: Option<Duration>) -> Self;
+}
 
 /// Handle for controlling a running TCP MCP server
 ///
@@ -1916,17 +1962,10 @@ impl ToolSet {
         ctx: &ServerCtx,
         name: &str,
         arguments: Option<Arguments>,
-        task: Option<TaskMetadata>,
         dispatch: F,
     ) -> crate::Result<CallToolResponse>
     where
-        F: for<'a> Fn(
-            &'a H,
-            &'a ServerCtx,
-            &'a str,
-            Option<Arguments>,
-            Option<TaskMetadata>,
-        ) -> ToolCallFuture<'a>;
+        F: for<'a> Fn(&'a H, &'a ServerCtx, &'a str, Option<Arguments>) -> ToolCallFuture<'a>;
 
     /// Deactivate a group and emit `notifications/tools/list_changed` if
     /// visibility changed.

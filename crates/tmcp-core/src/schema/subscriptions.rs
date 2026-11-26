@@ -31,7 +31,11 @@ pub struct SubscriptionFilter {
         skip_serializing_if = "Option::is_none"
     )]
     pub resource_subscriptions: Option<Vec<String>>,
-    /// Extension fields, such as the `taskIds` of the Tasks extension.
+    /// Receive `notifications/tasks` for these task IDs. Tasks extension
+    /// only.
+    #[serde(rename = "taskIds", skip_serializing_if = "Option::is_none")]
+    pub task_ids: Option<Vec<String>>,
+    /// The fields of other extensions.
     #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
     pub _extra: HashMap<String, Value>,
 }
@@ -63,6 +67,14 @@ impl SubscriptionFilter {
         self
     }
 
+    /// Subscribe to the status of one task. Tasks extension only.
+    pub fn with_task(mut self, task_id: impl Into<String>) -> Self {
+        self.task_ids
+            .get_or_insert_with(Vec::new)
+            .push(task_id.into());
+        self
+    }
+
     /// Return whether the filter selects no notification type.
     pub fn is_empty(&self) -> bool {
         self.tools_list_changed != Some(true)
@@ -72,6 +84,7 @@ impl SubscriptionFilter {
                 .resource_subscriptions
                 .as_ref()
                 .is_none_or(Vec::is_empty)
+            && self.task_ids.as_ref().is_none_or(Vec::is_empty)
             && self._extra.is_empty()
     }
 }
@@ -104,7 +117,7 @@ mod tests {
         });
         let filter: SubscriptionFilter = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(filter.tools_list_changed, Some(true));
-        assert!(filter._extra.contains_key("taskIds"));
+        assert_eq!(filter.task_ids, Some(vec!["t1".to_owned()]));
         assert_eq!(serde_json::to_value(&filter).unwrap(), wire);
         assert!(SubscriptionFilter::default().is_empty());
     }

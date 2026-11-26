@@ -220,24 +220,6 @@ impl ServerDescription {
         self.capabilities = self.capabilities.with_extension(id, settings);
         self
     }
-
-    /// Enable the legacy task listing capability.
-    pub fn with_tasks_list(mut self) -> Self {
-        self.capabilities = self.capabilities.with_tasks_list();
-        self
-    }
-
-    /// Enable the legacy task cancellation capability.
-    pub fn with_tasks_cancel(mut self) -> Self {
-        self.capabilities = self.capabilities.with_tasks_cancel();
-        self
-    }
-
-    /// Enable the legacy task-augmented `tools/call` capability.
-    pub fn with_task_tools_call(mut self) -> Self {
-        self.capabilities = self.capabilities.with_task_tools_call();
-        self
-    }
 }
 
 #[cfg(test)]

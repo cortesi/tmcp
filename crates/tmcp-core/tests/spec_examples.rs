@@ -290,7 +290,7 @@ mod tests {
         let description = ServerDescription::new("srv")
             .with_tools(Some(true))
             .with_extension("io.modelcontextprotocol/tasks", Value::Object(Map::new()));
-        let mut request = ClientRequest::call_tool("echo", None, None);
+        let mut request = ClientRequest::call_tool("echo", None);
         let meta = request.meta_mut();
         meta.protocol_version = Some(ProtocolVersion::V2026_07_28);
         meta.client_capabilities = Some(Box::new(ClientCapabilities::default().with_elicitation()));
@@ -316,7 +316,6 @@ mod tests {
                         properties: Default::default(),
                         required: None,
                     },
-                    task: None,
                     _meta: None,
                 },
             ))),

@@ -170,9 +170,6 @@ pub enum ClientRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         /// Arguments for the tool call.
         arguments: Option<Arguments>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        /// Task augmentation metadata for the tool call.
-        task: Option<TaskMetadata>,
         /// The answers to an earlier input-required result, on a retry.
         #[serde(rename = "inputResponses", skip_serializing_if = "Option::is_none")]
         input_responses: Option<InputResponses>,
@@ -205,24 +202,15 @@ pub enum ClientRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         _meta: Option<RequestMeta>,
     },
-    #[serde(rename = "tasks/result")]
-    /// Retrieve the result of a completed task.
-    GetTaskPayload {
-        /// The task identifier to retrieve results for.
+    #[serde(rename = "tasks/update")]
+    /// Answer the input requests of a task.
+    UpdateTask {
+        /// The task identifier to answer.
         #[serde(rename = "taskId")]
         task_id: String,
-        /// Request metadata reserved by the protocol.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        _meta: Option<RequestMeta>,
-    },
-    #[serde(rename = "tasks/list")]
-    /// List tasks.
-    ListTasks {
-        /// An opaque token representing the current pagination position.
-        /// If provided, the server should return results starting after this
-        /// cursor.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        cursor: Option<Cursor>,
+        /// The answers, keyed by the input request keys of the task.
+        #[serde(rename = "inputResponses")]
+        input_responses: InputResponses,
         /// Request metadata reserved by the protocol.
         #[serde(skip_serializing_if = "Option::is_none")]
         _meta: Option<RequestMeta>,
@@ -353,15 +341,10 @@ impl ClientRequest {
     }
 
     /// Create a new CallTool request
-    pub fn call_tool(
-        name: impl Into<String>,
-        arguments: Option<Arguments>,
-        task: Option<TaskMetadata>,
-    ) -> Self {
+    pub fn call_tool(name: impl Into<String>, arguments: Option<Arguments>) -> Self {
         Self::CallTool {
             name: name.into(),
             arguments,
-            task,
             input_responses: None,
             request_state: None,
             _meta: None,
@@ -375,13 +358,11 @@ impl ClientRequest {
     pub fn call_tool_with_meta(
         name: impl Into<String>,
         arguments: Option<Arguments>,
-        task: Option<TaskMetadata>,
         meta: serde_json::Map<String, serde_json::Value>,
     ) -> Self {
         Self::CallTool {
             name: name.into(),
             arguments,
-            task,
             input_responses: None,
             request_state: None,
             _meta: Some(RequestMeta {
@@ -407,18 +388,11 @@ impl ClientRequest {
         }
     }
 
-    /// Create a new GetTaskPayload request
-    pub fn get_task_payload(task_id: impl Into<String>) -> Self {
-        Self::GetTaskPayload {
+    /// Create a new UpdateTask request
+    pub fn update_task(task_id: impl Into<String>, input_responses: InputResponses) -> Self {
+        Self::UpdateTask {
             task_id: task_id.into(),
-            _meta: None,
-        }
-    }
-
-    /// Create a new ListTasks request
-    pub fn list_tasks(cursor: Option<Cursor>) -> Self {
-        Self::ListTasks {
-            cursor,
+            input_responses,
             _meta: None,
         }
     }
@@ -497,8 +471,7 @@ impl ClientRequest {
             | Self::CallTool { _meta, .. }
             | Self::ListTools { _meta, .. }
             | Self::GetTask { _meta, .. }
-            | Self::GetTaskPayload { _meta, .. }
-            | Self::ListTasks { _meta, .. }
+            | Self::UpdateTask { _meta, .. }
             | Self::CancelTask { _meta, .. } => _meta.as_ref(),
         }
     }
@@ -522,8 +495,7 @@ impl ClientRequest {
             | Self::CallTool { _meta, .. }
             | Self::ListTools { _meta, .. }
             | Self::GetTask { _meta, .. }
-            | Self::GetTaskPayload { _meta, .. }
-            | Self::ListTasks { _meta, .. }
+            | Self::UpdateTask { _meta, .. }
             | Self::CancelTask { _meta, .. } => _meta,
         };
         meta.get_or_insert_with(RequestMeta::default)
@@ -548,8 +520,7 @@ impl ClientRequest {
             Self::CallTool { .. } => "tools/call",
             Self::ListTools { .. } => "tools/list",
             Self::GetTask { .. } => "tasks/get",
-            Self::GetTaskPayload { .. } => "tasks/result",
-            Self::ListTasks { .. } => "tasks/list",
+            Self::UpdateTask { .. } => "tasks/update",
             Self::CancelTask { .. } => "tasks/cancel",
         }
     }
@@ -621,14 +592,6 @@ pub enum ClientNotification {
         #[serde(skip_serializing_if = "Option::is_none")]
         _meta: Option<Map<String, Value>>,
     },
-
-    /// An optional notification informing that a task's status has changed.
-    #[serde(rename = "notifications/tasks/status")]
-    TaskStatus {
-        /// The task whose status changed.
-        #[serde(flatten)]
-        params: TaskStatusNotificationParams,
-    },
 }
 
 impl ClientNotification {
@@ -666,11 +629,6 @@ impl ClientNotification {
     pub fn roots_list_changed() -> Self {
         Self::RootsListChanged { _meta: None }
     }
-
-    /// Create a new TaskStatus notification
-    pub fn task_status(params: TaskStatusNotificationParams) -> Self {
-        Self::TaskStatus { params }
-    }
 }
 
 /// Requests sent from the server to the client
@@ -705,52 +663,6 @@ pub enum ServerRequest {
     /// client. This allows servers to ask for user input during execution.
     #[serde(rename = "elicitation/create")]
     Elicit(Box<ElicitRequestParams>),
-
-    #[serde(rename = "tasks/get")]
-    /// Retrieve the state of a task.
-    GetTask {
-        /// The task identifier to query.
-        #[serde(rename = "taskId")]
-        task_id: String,
-        /// Request metadata reserved by the protocol.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        _meta: Option<RequestMeta>,
-    },
-
-    #[serde(rename = "tasks/result")]
-    /// Retrieve the result of a completed task.
-    GetTaskPayload {
-        /// The task identifier to retrieve results for.
-        #[serde(rename = "taskId")]
-        task_id: String,
-        /// Request metadata reserved by the protocol.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        _meta: Option<RequestMeta>,
-    },
-
-    #[serde(rename = "tasks/list")]
-    /// List tasks.
-    ListTasks {
-        /// An opaque token representing the current pagination position.
-        /// If provided, the server should return results starting after this
-        /// cursor.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        cursor: Option<Cursor>,
-        /// Request metadata reserved by the protocol.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        _meta: Option<RequestMeta>,
-    },
-
-    #[serde(rename = "tasks/cancel")]
-    /// Cancel a task.
-    CancelTask {
-        /// The task identifier to cancel.
-        #[serde(rename = "taskId")]
-        task_id: String,
-        /// Request metadata reserved by the protocol.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        _meta: Option<RequestMeta>,
-    },
 }
 
 impl ServerRequest {
@@ -774,38 +686,6 @@ impl ServerRequest {
         Self::Elicit(Box::new(params))
     }
 
-    /// Create a new GetTask request
-    pub fn get_task(task_id: impl Into<String>) -> Self {
-        Self::GetTask {
-            task_id: task_id.into(),
-            _meta: None,
-        }
-    }
-
-    /// Create a new GetTaskPayload request
-    pub fn get_task_payload(task_id: impl Into<String>) -> Self {
-        Self::GetTaskPayload {
-            task_id: task_id.into(),
-            _meta: None,
-        }
-    }
-
-    /// Create a new ListTasks request
-    pub fn list_tasks(cursor: Option<Cursor>) -> Self {
-        Self::ListTasks {
-            cursor,
-            _meta: None,
-        }
-    }
-
-    /// Create a new CancelTask request
-    pub fn cancel_task(task_id: impl Into<String>) -> Self {
-        Self::CancelTask {
-            task_id: task_id.into(),
-            _meta: None,
-        }
-    }
-
     /// Get the method name for this request
     pub fn method(&self) -> &'static str {
         match self {
@@ -813,10 +693,6 @@ impl ServerRequest {
             Self::CreateMessage(_) => "sampling/createMessage",
             Self::ListRoots { .. } => "roots/list",
             Self::Elicit(_) => "elicitation/create",
-            Self::GetTask { .. } => "tasks/get",
-            Self::GetTaskPayload { .. } => "tasks/result",
-            Self::ListTasks { .. } => "tasks/list",
-            Self::CancelTask { .. } => "tasks/cancel",
         }
     }
 }
@@ -946,12 +822,13 @@ pub enum ServerNotification {
         elicitation_id: String,
     },
 
-    /// An optional notification informing that a task's status has changed.
-    #[serde(rename = "notifications/tasks/status")]
+    /// The full state of a task whose status changed, sent to the
+    /// subscriptions that follow the task. Tasks extension only.
+    #[serde(rename = "notifications/tasks")]
     TaskStatus {
-        /// The task whose status changed.
+        /// The task, with the details of its status.
         #[serde(flatten)]
-        params: TaskStatusNotificationParams,
+        params: DetailedTask,
     },
 }
 
@@ -1022,8 +899,8 @@ impl ServerNotification {
     }
 
     /// Create a new TaskStatus notification
-    pub fn task_status(params: TaskStatusNotificationParams) -> Self {
-        Self::TaskStatus { params }
+    pub fn task_status(task: DetailedTask) -> Self {
+        Self::TaskStatus { params: task }
     }
 }
 
@@ -1264,10 +1141,6 @@ pub struct ElicitRequestFormParams {
     #[serde(rename = "requestedSchema")]
     pub requested_schema: ElicitSchema,
 
-    /// Task augmentation metadata for the elicitation.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub task: Option<TaskMetadata>,
-
     /// Request metadata reserved by the protocol.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub _meta: Option<RequestMeta>,
@@ -1290,10 +1163,6 @@ pub struct ElicitRequestURLParams {
 
     /// The URL that the user should navigate to.
     pub url: String,
-
-    /// Task augmentation metadata for the elicitation.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub task: Option<TaskMetadata>,
 
     /// Request metadata reserved by the protocol.
     #[serde(skip_serializing_if = "Option::is_none")]

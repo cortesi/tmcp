@@ -116,9 +116,8 @@ fn methods(delegate: &Expr) -> Vec<(&'static str, TokenStream)> {
                     context: &::tmcp::ServerCtx,
                     name: String,
                     arguments: Option<::tmcp::Arguments>,
-                    task: Option<::tmcp::schema::TaskMetadata>,
                 ) -> ::tmcp::Result<::tmcp::schema::CallToolResponse> {
-                    (#delegate).call_tool(context, name, arguments, task).await
+                    (#delegate).call_tool(context, name, arguments).await
                 }
             },
         ),
@@ -265,32 +264,21 @@ fn methods(delegate: &Expr) -> Vec<(&'static str, TokenStream)> {
                     &self,
                     context: &::tmcp::ServerCtx,
                     task_id: String,
-                ) -> ::tmcp::Result<::tmcp::schema::GetTaskResult> {
+                ) -> ::tmcp::Result<::tmcp::schema::DetailedTask> {
                     (#delegate).get_task(context, task_id).await
                 }
             },
         ),
         (
-            "get_task_payload",
+            "update_task",
             quote! {
-                async fn get_task_payload(
+                async fn update_task(
                     &self,
                     context: &::tmcp::ServerCtx,
                     task_id: String,
-                ) -> ::tmcp::Result<::tmcp::schema::GetTaskPayloadResult> {
-                    (#delegate).get_task_payload(context, task_id).await
-                }
-            },
-        ),
-        (
-            "list_tasks",
-            quote! {
-                async fn list_tasks(
-                    &self,
-                    context: &::tmcp::ServerCtx,
-                    cursor: Option<::tmcp::schema::Cursor>,
-                ) -> ::tmcp::Result<::tmcp::schema::ListTasksResult> {
-                    (#delegate).list_tasks(context, cursor).await
+                    input_responses: ::tmcp::schema::InputResponses,
+                ) -> ::tmcp::Result<()> {
+                    (#delegate).update_task(context, task_id, input_responses).await
                 }
             },
         ),
@@ -301,7 +289,7 @@ fn methods(delegate: &Expr) -> Vec<(&'static str, TokenStream)> {
                     &self,
                     context: &::tmcp::ServerCtx,
                     task_id: String,
-                ) -> ::tmcp::Result<::tmcp::schema::CancelTaskResult> {
+                ) -> ::tmcp::Result<()> {
                     (#delegate).cancel_task(context, task_id).await
                 }
             },

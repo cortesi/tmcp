@@ -9,8 +9,8 @@ use tokio::sync::Mutex;
 use crate::{
     Arguments, Error, Result, ServerCtx,
     schema::{
-        CallToolResponse, CallToolResult, Cursor, Era, ListToolsResult, ServerNotification,
-        TaskMetadata, Tool, ToolSchema,
+        CallToolResponse, CallToolResult, Cursor, Era, ListToolsResult, ServerNotification, Tool,
+        ToolSchema,
     },
 };
 
@@ -146,7 +146,6 @@ pub trait GroupDispatch {
         ctx: &'a ServerCtx,
         name: &'a str,
         arguments: Option<Arguments>,
-        task: Option<TaskMetadata>,
     ) -> ToolCallFuture<'a>;
 }
 
@@ -370,22 +369,15 @@ impl ToolSet {
         ctx: &ServerCtx,
         name: &str,
         arguments: Option<Arguments>,
-        task: Option<TaskMetadata>,
         dispatch: F,
     ) -> Result<CallToolResponse>
     where
-        F: for<'a> Fn(
-            &'a H,
-            &'a ServerCtx,
-            &'a str,
-            Option<Arguments>,
-            Option<TaskMetadata>,
-        ) -> ToolCallFuture<'a>,
+        F: for<'a> Fn(&'a H, &'a ServerCtx, &'a str, Option<Arguments>) -> ToolCallFuture<'a>,
     {
         if let Some(tool_handler) = self.visible_handler(ctx, name)? {
             return tool_handler(ctx, arguments).await.map(Into::into);
         }
-        dispatch(handler, ctx, name, arguments, task).await
+        dispatch(handler, ctx, name, arguments).await
     }
 
     /// Register tool metadata without a handler (macro-only).

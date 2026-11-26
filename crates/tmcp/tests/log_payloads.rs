@@ -47,7 +47,6 @@ mod tests {
             _ctx: &ServerCtx,
             _name: String,
             _arguments: Option<Arguments>,
-            _task: Option<schema::TaskMetadata>,
         ) -> Result<schema::CallToolResponse> {
             Ok(schema::CallToolResponse::result(
                 schema::CallToolResult::new().with_text_content(SENTINEL),

@@ -49,7 +49,6 @@ mod tests {
             context: &ServerCtx,
             name: String,
             _arguments: Option<Arguments>,
-            _task: Option<TaskMetadata>,
         ) -> Result<CallToolResponse> {
             if name != "whoami" {
                 return Err(tmcp::Error::ToolNotFound(name));

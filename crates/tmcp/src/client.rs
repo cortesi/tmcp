@@ -1,10 +1,17 @@
 #[cfg(unix)]
 use std::path::Path;
-use std::{collections::HashMap, future::Future, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use futures::{SinkExt, StreamExt, future::try_join_all};
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::{
@@ -12,6 +19,7 @@ use tokio::{
     process::{Child, Command},
     sync::{Mutex, mpsc},
     task::JoinHandle,
+    time::sleep,
 };
 use tracing::{debug, error, info, warn};
 
@@ -24,7 +32,7 @@ use crate::{
         create_jsonrpc_notification, jsonrpc_response, params_object, parse_typed_notification,
         parse_typed_request,
     },
-    request_handler::{ModernMeta, Pending, RequestHandler, timeout_millis},
+    request_handler::{ModernMeta, Pending, RequestHandler, error_from_response, timeout_millis},
     schema::*,
     subscriptions::{self, Subscription, SubscriptionRegistry},
     transport::{
@@ -39,6 +47,12 @@ const CLIENT_NOTIFICATION_BUFFER: usize = 64;
 
 /// The most rounds of client input that one request runs before it fails.
 const MAX_INPUT_ROUNDS: usize = 8;
+
+/// The poll interval of a task that suggests none, in milliseconds.
+const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
+
+/// The shortest poll interval that `await_task` honors, in milliseconds.
+const MIN_POLL_INTERVAL_MS: u64 = 10;
 
 /// How long `init` waits for the answer to its `server/discover` probe before
 /// it treats the server as legacy.
@@ -739,9 +753,14 @@ where
     /// Answer the input requests of an input-required result with the client
     /// handler.
     async fn answer_input(&self, input: &InputRequiredResult) -> Result<Option<InputResponses>> {
-        let Some(requests) = &input.input_requests else {
-            return Ok(None);
-        };
+        match &input.input_requests {
+            Some(requests) => self.answer_requests(requests).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Answer input requests with the client handler, all at the same time.
+    async fn answer_requests(&self, requests: &InputRequests) -> Result<InputResponses> {
         let context = self
             .context
             .as_ref()
@@ -763,15 +782,11 @@ where
             Ok::<_, Error>((key.clone(), answer))
         });
         let answers = try_join_all(answers).await?;
-        Ok(Some(InputResponses(answers.into_iter().collect())))
+        Ok(InputResponses(answers.into_iter().collect()))
     }
 
     /// Send a notification to the server
-    async fn send_notification(
-        &self,
-        method: &str,
-        params: Option<serde_json::Value>,
-    ) -> Result<()> {
+    async fn send_notification(&self, method: &str, params: Option<Value>) -> Result<()> {
         self.request_handler.send_notification(method, params).await
     }
 
@@ -1057,9 +1072,8 @@ where
         name: impl Into<String> + Send,
         arguments: impl Serialize + Send,
     ) -> Result<CallToolResult> {
-        let args = crate::Arguments::from_struct(arguments)?;
-        let request = ClientRequest::call_tool(name, Some(args), None);
-        self.request_with_input(request).await
+        let response = self.call_tool_response(name, arguments).await?;
+        self.finish_call(response).await
     }
 
     /// Call a tool with a request-scoped progress token.
@@ -1078,7 +1092,6 @@ where
         let request = ClientRequest::CallTool {
             name: name.into(),
             arguments: Some(args),
-            task: None,
             input_responses: None,
             request_state: None,
             _meta: Some(RequestMeta {
@@ -1086,22 +1099,90 @@ where
                 ..RequestMeta::default()
             }),
         };
-        self.request_with_input(request).await
+        let response = self.request_with_input(request).await?;
+        self.finish_call(response).await
     }
 
-    /// Call a tool with arguments and task metadata.
+    /// Call a tool, and return its result or the handle of the task that
+    /// the server created for it.
     ///
-    /// Use this when the call may create a task instead of returning an
-    /// immediate tool result.
-    pub async fn call_tool_with_task(
+    /// A server answers with a task only when the client declares the Tasks
+    /// extension ([`schema::TASKS_EXTENSION`]) on a modern connection.
+    /// [`Client::await_task`] then waits for its result; [`Client::call_tool`]
+    /// does both.
+    pub async fn call_tool_response(
         &self,
         name: impl Into<String> + Send,
         arguments: impl Serialize + Send,
-        task: Option<TaskMetadata>,
     ) -> Result<CallToolResponse> {
         let args = crate::Arguments::from_struct(arguments)?;
-        let request = ClientRequest::call_tool(name, Some(args), task);
+        let request = ClientRequest::call_tool(name, Some(args));
         self.request_with_input(request).await
+    }
+
+    /// Return the result of a tool call response, waiting for its task.
+    async fn finish_call(&self, response: CallToolResponse) -> Result<CallToolResult> {
+        match response {
+            CallToolResponse::Result(result) => Ok(result),
+            CallToolResponse::Task(created) => self.await_task(&created.task.task_id).await,
+        }
+    }
+
+    /// Wait for the task `task_id` of a tool call to finish, and return its
+    /// result. Tasks extension only.
+    ///
+    /// The client polls `tasks/get` at the task's `pollIntervalMs`, and
+    /// answers each new input request through `tasks/update` with the client
+    /// handler. A failed task is its JSON-RPC error, and a cancelled one is
+    /// [`Error::Cancelled`].
+    pub async fn await_task(&self, task_id: &str) -> Result<CallToolResult> {
+        let mut answered = HashSet::new();
+        loop {
+            let task = self.get_task(task_id).await?;
+            match task.task.status {
+                TaskStatus::Completed => {
+                    let result = task.result.ok_or_else(|| {
+                        Error::Protocol(format!("completed task {task_id} has no result"))
+                    })?;
+                    return Ok(serde_json::from_value(Value::Object(result))?);
+                }
+                TaskStatus::Failed => {
+                    let error = task.error.ok_or_else(|| {
+                        Error::Protocol(format!("failed task {task_id} has no error"))
+                    })?;
+                    return Err(error_from_response("tools/call", error));
+                }
+                TaskStatus::Cancelled => {
+                    return Err(Error::Cancelled {
+                        request_id: task_id.to_owned(),
+                    });
+                }
+                TaskStatus::InputRequired => {
+                    // Each key names one request over the task's life, so a
+                    // key seen before is already answered.
+                    let fresh: InputRequests = InputRequests(
+                        task.input_requests
+                            .unwrap_or_default()
+                            .0
+                            .into_iter()
+                            .filter(|(key, _)| !answered.contains(key))
+                            .collect(),
+                    );
+                    if !fresh.0.is_empty() {
+                        answered.extend(fresh.0.keys().cloned());
+                        let responses = self.answer_requests(&fresh).await?;
+                        self.update_task(task_id, responses).await?;
+                        continue;
+                    }
+                }
+                TaskStatus::Working => {}
+            }
+            let interval = task
+                .task
+                .poll_interval_ms
+                .unwrap_or(DEFAULT_POLL_INTERVAL_MS);
+            sleep(Duration::from_millis(interval.max(MIN_POLL_INTERVAL_MS))).await;
+        }
     }
 
     /// Call a tool and deserialize the JSON text response into a typed result.
@@ -1336,34 +1417,29 @@ where
         }
     }
 
-    /// Retrieve the state of a task.
-    pub async fn get_task(&self, task_id: impl Into<String> + Send) -> Result<GetTaskResult> {
+    /// Return the state of a task. Tasks extension only.
+    pub async fn get_task(&self, task_id: impl Into<String> + Send) -> Result<DetailedTask> {
         self.request_and_wait(ClientRequest::get_task(task_id))
             .await
     }
 
-    /// Retrieve the result of a completed task.
-    pub async fn get_task_payload(
+    /// Answer the input requests of a task. Tasks extension only.
+    pub async fn update_task(
         &self,
         task_id: impl Into<String> + Send,
-    ) -> Result<GetTaskPayloadResult> {
-        self.request_and_wait(ClientRequest::get_task_payload(task_id))
+        input_responses: InputResponses,
+    ) -> Result<()> {
+        self.request_and_wait::<EmptyResult>(ClientRequest::update_task(task_id, input_responses))
             .await
+            .map(drop)
     }
 
-    /// List tasks with optional pagination.
-    pub async fn list_tasks(
-        &self,
-        cursor: impl Into<Option<Cursor>> + Send,
-    ) -> Result<ListTasksResult> {
-        self.request_and_wait(ClientRequest::list_tasks(cursor.into()))
+    /// Ask the server to cancel a task. Cancellation is cooperative: the task
+    /// may still finish. Tasks extension only.
+    pub async fn cancel_task(&self, task_id: impl Into<String> + Send) -> Result<()> {
+        self.request_and_wait::<EmptyResult>(ClientRequest::cancel_task(task_id))
             .await
-    }
-
-    /// Cancel a task by ID.
-    pub async fn cancel_task(&self, task_id: impl Into<String> + Send) -> Result<CancelTaskResult> {
-        self.request_and_wait(ClientRequest::cancel_task(task_id))
-            .await
+            .map(drop)
     }
 }
 
@@ -1405,13 +1481,13 @@ async fn handle_custom_request<C: ClientHandler + ?Sized>(
     context: &ClientCtx,
     method: &str,
     params: Option<RequestParams>,
-) -> Result<serde_json::Value> {
+) -> Result<Value> {
     let params = params.map(params_object).transpose()?;
     if let Some(params) = &params {
         check_payload(method, params, connection.custom_request_limit())?;
     }
     connection
-        .custom_request(context, method, params.map(serde_json::Value::Object))
+        .custom_request(context, method, params.map(Value::Object))
         .await
 }
 
@@ -2175,7 +2251,6 @@ mod tests {
                 _context: &ServerCtx,
                 name: String,
                 _arguments: Option<crate::Arguments>,
-                _task: Option<TaskMetadata>,
             ) -> Result<CallToolResponse> {
                 if name == "fail" {
                     // Return a tool error (isError: true) with structured

@@ -11,8 +11,8 @@ use crate::{
     schema::{
         self, CallToolResponse, CallToolResult, ClientRequest, Cursor, ElicitRequestParams,
         ElicitResult, GetPromptResult, ListPromptsResult, ListResourceTemplatesResult,
-        ListResourcesResult, ListRootsResult, ListTasksResult, ListToolsResult, LoggingLevel,
-        ReadResourceResult, ServerDescription, ServerRequest,
+        ListResourcesResult, ListRootsResult, ListToolsResult, LoggingLevel, ReadResourceResult,
+        ServerDescription, ServerRequest,
     },
 };
 
@@ -63,44 +63,6 @@ pub trait ClientHandler: Send + Sync {
         _params: ElicitRequestParams,
     ) -> Result<ElicitResult> {
         Err(Error::InvalidRequest("elicit not implemented".into()))
-    }
-
-    /// Retrieve the state of a task.
-    async fn get_task(
-        &self,
-        _context: &ClientCtx,
-        _task_id: String,
-    ) -> Result<schema::GetTaskResult> {
-        Err(Error::InvalidRequest("get_task not implemented".into()))
-    }
-
-    /// Retrieve the result of a completed task.
-    async fn get_task_payload(
-        &self,
-        _context: &ClientCtx,
-        _task_id: String,
-    ) -> Result<schema::GetTaskPayloadResult> {
-        Err(Error::InvalidRequest(
-            "get_task_payload not implemented".into(),
-        ))
-    }
-
-    /// List tasks.
-    async fn list_tasks(
-        &self,
-        _context: &ClientCtx,
-        _cursor: Option<Cursor>,
-    ) -> Result<ListTasksResult> {
-        Ok(ListTasksResult::default())
-    }
-
-    /// Cancel a task by ID.
-    async fn cancel_task(
-        &self,
-        _context: &ClientCtx,
-        _task_id: String,
-    ) -> Result<schema::CancelTaskResult> {
-        Err(Error::InvalidRequest("cancel_task not implemented".into()))
     }
 
     /// Handle a notification sent from the server
@@ -172,18 +134,6 @@ pub trait ClientHandler: Send + Sync {
                 serialize_result(self.list_roots(context).await)
             }
             ServerRequest::Elicit(params) => serialize_result(self.elicit(context, *params).await),
-            ServerRequest::GetTask { task_id, _meta: _ } => {
-                serialize_result(self.get_task(context, task_id).await)
-            }
-            ServerRequest::GetTaskPayload { task_id, _meta: _ } => {
-                serialize_result(self.get_task_payload(context, task_id).await)
-            }
-            ServerRequest::ListTasks { cursor, _meta: _ } => {
-                serialize_result(self.list_tasks(context, cursor).await)
-            }
-            ServerRequest::CancelTask { task_id, _meta: _ } => {
-                serialize_result(self.cancel_task(context, task_id).await)
-            }
         }
     }
 }
@@ -283,13 +233,16 @@ pub trait ServerHandler: Send + Sync {
         Ok(ListToolsResult::default())
     }
 
-    /// Call a tool
+    /// Call a tool.
+    ///
+    /// A tool may answer with a task handle, `CallToolResponse::Task`, only
+    /// when [`ServerCtx::accepts_tasks`] holds; the server refuses a task for
+    /// any other request with `-32021`, which names the Tasks extension.
     async fn call_tool(
         &self,
         _context: &ServerCtx,
         name: String,
         _arguments: Option<crate::Arguments>,
-        _task: Option<schema::TaskMetadata>,
     ) -> Result<CallToolResponse> {
         Err(Error::ToolNotFound(name))
     }
@@ -390,42 +343,41 @@ pub trait ServerHandler: Send + Sync {
         Err(Error::MethodNotFound("sampling/createMessage".to_string()))
     }
 
-    /// Retrieve the state of a task.
+    /// Return the state of the task `task_id`, for `tasks/get`. Tasks
+    /// extension only.
+    ///
+    /// The server calls it only for a request that declared the extension.
+    /// An unknown task, or one that another principal owns, is
+    /// `Error::InvalidParams`. [`crate::TaskStore`] implements the task
+    /// methods.
     async fn get_task(
         &self,
         _context: &ServerCtx,
-        _task_id: String,
-    ) -> Result<schema::GetTaskResult> {
-        Err(Error::InvalidRequest("get_task not implemented".into()))
+        task_id: String,
+    ) -> Result<schema::DetailedTask> {
+        Err(Error::InvalidParams(format!("unknown task {task_id}")))
     }
 
-    /// Retrieve the result of a completed task.
-    async fn get_task_payload(
+    /// Answer the input requests of the task `task_id`, for `tasks/update`.
+    /// Tasks extension only.
+    ///
+    /// Answers to keys that are not outstanding are ignored.
+    async fn update_task(
         &self,
         _context: &ServerCtx,
-        _task_id: String,
-    ) -> Result<schema::GetTaskPayloadResult> {
-        Err(Error::InvalidRequest(
-            "get_task_payload not implemented".into(),
-        ))
+        task_id: String,
+        _input_responses: schema::InputResponses,
+    ) -> Result<()> {
+        Err(Error::InvalidParams(format!("unknown task {task_id}")))
     }
 
-    /// List tasks (for server-initiated tasks/list request)
-    async fn list_tasks(
-        &self,
-        _context: &ServerCtx,
-        _cursor: Option<Cursor>,
-    ) -> Result<ListTasksResult> {
-        Ok(ListTasksResult::default())
-    }
-
-    /// Cancel a task by ID.
-    async fn cancel_task(
-        &self,
-        _context: &ServerCtx,
-        _task_id: String,
-    ) -> Result<schema::CancelTaskResult> {
-        Err(Error::InvalidRequest("cancel_task not implemented".into()))
+    /// Ask to cancel the task `task_id`, for `tasks/cancel`. Tasks extension
+    /// only.
+    ///
+    /// Cancellation is cooperative: the task may still reach another final
+    /// status.
+    async fn cancel_task(&self, _context: &ServerCtx, task_id: String) -> Result<()> {
+        Err(Error::InvalidParams(format!("unknown task {task_id}")))
     }
 
     /// Handle a notification sent from the client
@@ -520,7 +472,6 @@ pub trait ServerHandler: Send + Sync {
             ClientRequest::CallTool {
                 name,
                 arguments,
-                task,
                 _meta,
                 ..
             } => {
@@ -541,7 +492,7 @@ pub trait ServerHandler: Send + Sync {
                     }
                     None => context.clone(),
                 };
-                let result = self.call_tool(&call_context, name, arguments, task).await;
+                let result = self.call_tool(&call_context, name, arguments).await;
                 match result {
                     Ok(result) => serialize_result(Ok(result)),
                     Err(Error::InvalidParams(message)) => {
@@ -587,14 +538,13 @@ pub trait ServerHandler: Send + Sync {
             ClientRequest::GetTask { task_id, _meta: _ } => {
                 serialize_result(self.get_task(context, task_id).await)
             }
-            ClientRequest::GetTaskPayload { task_id, _meta: _ } => {
-                serialize_result(self.get_task_payload(context, task_id).await)
-            }
-            ClientRequest::ListTasks { cursor, _meta: _ } => {
-                serialize_result(self.list_tasks(context, cursor).await)
-            }
+            ClientRequest::UpdateTask {
+                task_id,
+                input_responses,
+                _meta: _,
+            } => empty_result(self.update_task(context, task_id, input_responses).await),
             ClientRequest::CancelTask { task_id, _meta: _ } => {
-                serialize_result(self.cancel_task(context, task_id).await)
+                empty_result(self.cancel_task(context, task_id).await)
             }
         }
     }

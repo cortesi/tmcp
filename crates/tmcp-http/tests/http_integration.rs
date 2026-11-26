@@ -68,7 +68,6 @@ mod tests {
             context: &ServerCtx,
             name: String,
             arguments: Option<Arguments>,
-            _task: Option<TaskMetadata>,
         ) -> Result<CallToolResponse> {
             match name.as_str() {
                 "echo" => {

@@ -72,7 +72,6 @@ mod tests {
             ctx: &ServerCtx,
             name: String,
             _arguments: Option<Arguments>,
-            _task: Option<schema::TaskMetadata>,
         ) -> Result<CallToolResponse> {
             let text = match name.as_str() {
                 "log" => {
@@ -89,7 +88,6 @@ mod tests {
                             properties: HashMap::new(),
                             required: None,
                         },
-                        task: None,
                         _meta: None,
                     });
                     let answer = ctx.elicit(form).await?;
@@ -424,7 +422,6 @@ mod tests {
             _ctx: &ServerCtx,
             _name: String,
             arguments: Option<Arguments>,
-            _task: Option<schema::TaskMetadata>,
         ) -> Result<CallToolResponse> {
             let region = arguments
                 .and_then(|arguments| arguments.get::<String>("region"))
@@ -525,6 +522,86 @@ mod tests {
             if status == 400 {
                 assert_eq!(messages[0]["error"]["code"], -32020);
             }
+        }
+    }
+
+    /// A server whose `wait` tool runs as a task until it is cancelled.
+    struct TaskHttpServer {
+        /// The tasks of the server.
+        tasks: tmcp::TaskStore,
+    }
+
+    #[async_trait]
+    impl ServerHandler for TaskHttpServer {
+        async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("task-http")
+                .with_tools(None)
+                .with_extension(schema::TASKS_EXTENSION, json!({})))
+        }
+
+        async fn call_tool(
+            &self,
+            ctx: &ServerCtx,
+            _name: String,
+            _arguments: Option<Arguments>,
+        ) -> Result<CallToolResponse> {
+            let task = self.tasks.spawn(ctx, |task| async move {
+                task.cancelled().await;
+                Ok(CallToolResult::new())
+            })?;
+            Ok(CallToolResponse::task(task))
+        }
+
+        async fn get_task(&self, ctx: &ServerCtx, task_id: String) -> Result<schema::DetailedTask> {
+            self.tasks.get(ctx, &task_id)
+        }
+
+        async fn cancel_task(&self, ctx: &ServerCtx, task_id: String) -> Result<()> {
+            self.tasks.cancel(ctx, &task_id)
+        }
+    }
+
+    #[tokio::test]
+    async fn task_status_reaches_subscriptions_after_the_call_ends() {
+        let tasks = tmcp::TaskStore::new();
+        let handle = Server::new(move || TaskHttpServer {
+            tasks: tasks.clone(),
+        })
+        .with_protocol_versions(dual())
+        .serve_http("127.0.0.1:0")
+        .await
+        .expect("serve");
+        let url = format!("http://{}", handle.bound_addr.as_ref().unwrap());
+        let mut client = Client::new("task-client", "1.0.0")
+            .with_capabilities(
+                ClientCapabilities::default().with_extension(schema::TASKS_EXTENSION, json!({})),
+            )
+            .with_protocol_versions(dual());
+        client.connect_http(&url).await.expect("connect");
+
+        let CallToolResponse::Task(created) = client
+            .call_tool_response("wait", json!({}))
+            .await
+            .expect("call")
+        else {
+            panic!("expected a task");
+        };
+        let id = created.task.task_id;
+        let working = client.get_task(&id).await.expect("get");
+        assert_eq!(working.task.status, schema::TaskStatus::Working);
+
+        let mut subscription = client
+            .listen(SubscriptionFilter::default().with_task(id.clone()))
+            .await
+            .expect("listen");
+        assert_eq!(subscription.accepted().task_ids, Some(vec![id.clone()]));
+        client.cancel_task(&id).await.expect("cancel");
+        match subscription.next().await {
+            Some(ServerNotification::TaskStatus { params }) => {
+                assert_eq!(params.task.task_id, id);
+                assert_eq!(params.task.status, schema::TaskStatus::Cancelled);
+            }
+            other => panic!("expected a task status, got {other:?}"),
         }
     }
 }

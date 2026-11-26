@@ -703,7 +703,7 @@ impl RequestHandler {
 }
 
 /// Map a JSON-RPC error object from the peer to the crate error type.
-fn error_from_response(method: &str, error: ErrorObject) -> Error {
+pub fn error_from_response(method: &str, error: ErrorObject) -> Error {
     let uri = error
         .data
         .as_ref()

@@ -128,6 +128,8 @@ mod request_handler;
 mod server;
 /// Subscriptions to change notifications.
 mod subscriptions;
+/// The in-memory store of the Tasks extension.
+mod tasks;
 /// Test utilities for building tmcp integration tests.
 pub mod testutils;
 /// Tool registration and progressive discovery support.
@@ -154,6 +156,7 @@ pub use server::{
 pub use subscriptions::Subscription;
 #[doc(hidden)]
 pub use subscriptions::{SubscriptionSink, notification_message};
+pub use tasks::{TaskHandle, TaskStore};
 pub use tmcp_core::{
     Arguments, Error, McpApi, McpApiOptions, McpApiRefreshSnapshot, McpApiRefreshState,
     McpApiRenderOptions, RequestStateCodec, Result, StateBinding, TOOL_ERROR_INTERNAL,
@@ -180,16 +183,12 @@ pub trait ToolGroup {
     /// Builds the MCP schemas for this group's tools.
     fn schemas() -> Vec<schema::Tool>;
 
-    /// Returns true when any group tool supports task-augmented calls.
-    fn supports_tasks() -> bool;
-
     /// Dispatches one group-owned tool call.
     fn call<'a>(
         state: Self::State,
         context: &'a ServerCtx,
         name: &str,
         arguments: Option<Arguments>,
-        task: Option<schema::TaskMetadata>,
     ) -> ToolCallFuture<'a>;
 }
 #[doc(hidden)]

@@ -9,6 +9,7 @@
 
 use std::{
     collections::HashMap,
+    fmt,
     future::Future,
     pin::Pin,
     sync::{
@@ -25,10 +26,11 @@ use tokio::{runtime::Handle, sync::mpsc};
 use crate::{
     Result,
     jsonrpc::create_jsonrpc_notification,
-    request_handler::{Pending, RequestHandler},
+    request_handler::{Pending, RequestHandler, error_from_response},
     schema::{
         ClientRequest, EmptyResult, JSONRPCMessage, JSONRPCResponse, RequestId, ServerCapabilities,
-        ServerNotification, SubscriptionFilter, subscription_id, subscription_meta,
+        ServerNotification, SubscriptionFilter, TASKS_EXTENSION, subscription_id,
+        subscription_meta,
     },
 };
 
@@ -72,6 +74,10 @@ pub fn accept(
             .resource_subscriptions
             .clone()
             .filter(|uris| subscribe && !uris.is_empty()),
+        task_ids: requested
+            .task_ids
+            .clone()
+            .filter(|ids| !ids.is_empty() && capabilities.supports_extension(TASKS_EXTENSION)),
         _extra: requested._extra.clone(),
     }
 }
@@ -88,6 +94,10 @@ pub fn matches(filter: &SubscriptionFilter, notification: &ServerNotification) -
             .resource_subscriptions
             .as_ref()
             .is_some_and(|uris| uris.iter().any(|subscribed| subscribed == uri)),
+        ServerNotification::TaskStatus { params } => filter
+            .task_ids
+            .as_ref()
+            .is_some_and(|ids| ids.contains(&params.task.task_id)),
         _ => false,
     }
 }
@@ -100,6 +110,7 @@ fn tagged(notification: &ServerNotification, id: &RequestId) -> ServerNotificati
         | ServerNotification::PromptListChanged { _meta }
         | ServerNotification::ResourceListChanged { _meta }
         | ServerNotification::ResourceUpdated { _meta, .. } => _meta,
+        ServerNotification::TaskStatus { params } => &mut params._meta,
         _ => return notification,
     };
     meta.get_or_insert_with(Map::new)
@@ -312,6 +323,16 @@ pub struct Subscription {
     legacy_resources: Option<(Vec<String>, RequestHandler)>,
 }
 
+impl fmt::Debug for Subscription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Subscription")
+            .field("id", &self.id)
+            .field("accepted", &self.accepted)
+            .field("modern", &self.listen.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Subscription {
     /// Return the ID of the subscription: the ID of its
     /// `subscriptions/listen` request.
@@ -358,9 +379,9 @@ impl Subscription {
             response = &mut listen => {
                 registry.remove(&id);
                 return Err(match response {
-                    Ok(JSONRPCResponse::Error(error)) => crate::Error::Protocol(format!(
-                        "subscriptions/listen failed: {}", error.error.message
-                    )),
+                    Ok(JSONRPCResponse::Error(error)) => {
+                        error_from_response("subscriptions/listen", error.error)
+                    }
                     Ok(JSONRPCResponse::Result(_)) => crate::Error::Protocol(
                         "the server closed the subscription before its acknowledgment".to_owned(),
                     ),

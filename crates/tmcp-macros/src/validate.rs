@@ -204,6 +204,11 @@ pub fn validate_server_forwarders(impl_block: &ItemImpl, args: &ServerMacroArgs)
                         is_option_cursor_type,
                     )?;
                 }
+                ForwarderParam::InputResponses => {
+                    validate_callback_arg_type(param, spec.arg, "InputResponses", |ty| {
+                        type_path_ends_with(ty, "InputResponses")
+                    })?;
+                }
             }
         }
         validate_result_payload(method, spec.arg, spec.payload)?;

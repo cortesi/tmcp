@@ -355,7 +355,6 @@ mod tests {
                     properties: Default::default(),
                     required: None,
                 },
-                task: None,
                 _meta: None,
             },
         )))

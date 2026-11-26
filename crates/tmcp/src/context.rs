@@ -229,6 +229,25 @@ pub struct ServerCtx {
     input_responses: Option<Arc<schema::InputResponses>>,
     /// The request state that a retry of the current request carries.
     request_state: Option<Arc<str>>,
+    /// Where server-wide notifications go when the context's own channel
+    /// ends with its request, as on the shared modern endpoint.
+    broadcast: Option<Broadcast>,
+}
+
+/// Delivers a server-wide notification to the subscriptions of a server.
+pub type Broadcast = Arc<dyn Fn(&schema::ServerNotification) + Send + Sync>;
+
+/// Return whether a notification concerns the whole server, not one request:
+/// a list change, a resource update, or a task status.
+fn is_server_wide(notification: &schema::ServerNotification) -> bool {
+    matches!(
+        notification,
+        schema::ServerNotification::ToolListChanged { .. }
+            | schema::ServerNotification::PromptListChanged { .. }
+            | schema::ServerNotification::ResourceListChanged { .. }
+            | schema::ServerNotification::ResourceUpdated { .. }
+            | schema::ServerNotification::TaskStatus { .. }
+    )
 }
 
 /// The client that receives the requests of a server.
@@ -382,11 +401,29 @@ impl ServerCtx {
             held: None,
             input_responses: None,
             request_state: None,
+            broadcast: None,
         }
     }
 
+    /// Send server-wide notifications through `broadcast`, instead of the
+    /// context's own channel.
+    pub(crate) fn with_broadcast(mut self, broadcast: Broadcast) -> Self {
+        self.broadcast = Some(broadcast);
+        self
+    }
+
     /// Send a notification to the client
+    ///
+    /// A server-wide notification, such as a list change or a task status,
+    /// reaches the subscriptions that ask for it, even from a context that
+    /// outlives its request.
     pub fn notify(&self, notification: schema::ServerNotification) -> Result<()> {
+        if let Some(broadcast) = &self.broadcast
+            && is_server_wide(&notification)
+        {
+            broadcast(&notification);
+            return Ok(());
+        }
         self.notification_tx
             .try_send(notification)
             .map_err(|err| notification_send_error(&err))?;
@@ -521,6 +558,13 @@ impl ServerCtx {
     pub fn client_supports_extension(&self, id: &str) -> bool {
         self.client_capabilities()
             .is_some_and(|capabilities| capabilities.supports_extension(id))
+    }
+
+    /// Return whether the current request may be answered with a task: a
+    /// modern request whose client declared the Tasks extension.
+    #[must_use]
+    pub fn accepts_tasks(&self) -> bool {
+        self.era() == schema::Era::Modern && self.client_supports_extension(schema::TASKS_EXTENSION)
     }
 
     /// Check that the client declared `required` for the current request.
@@ -979,41 +1023,6 @@ impl ServerCtx {
         timeout: Duration,
     ) -> Result<schema::ElicitResult> {
         self.request_with_timeout(schema::ServerRequest::elicit(params), Some(timeout))
-            .await
-    }
-
-    /// Retrieve the state of a task from the client
-    pub async fn get_task(
-        &self,
-        task_id: impl Into<String> + Send,
-    ) -> Result<schema::GetTaskResult> {
-        self.request(schema::ServerRequest::get_task(task_id)).await
-    }
-
-    /// Retrieve the result of a completed task from the client
-    pub async fn get_task_payload(
-        &self,
-        task_id: impl Into<String> + Send,
-    ) -> Result<schema::GetTaskPayloadResult> {
-        self.request(schema::ServerRequest::get_task_payload(task_id))
-            .await
-    }
-
-    /// List tasks with optional pagination from the client
-    pub async fn list_tasks(
-        &self,
-        cursor: impl Into<Option<schema::Cursor>> + Send,
-    ) -> Result<schema::ListTasksResult> {
-        self.request(schema::ServerRequest::list_tasks(cursor.into()))
-            .await
-    }
-
-    /// Cancel a task by ID on the client
-    pub async fn cancel_task(
-        &self,
-        task_id: impl Into<String> + Send,
-    ) -> Result<schema::CancelTaskResult> {
-        self.request(schema::ServerRequest::cancel_task(task_id))
             .await
     }
 }

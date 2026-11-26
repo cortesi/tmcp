@@ -134,7 +134,7 @@ impl NotificationTrait for schema::ServerNotification {
             Self::SubscriptionsAcknowledged { .. } => {
                 "notifications/subscriptions/acknowledged".to_string()
             }
-            Self::TaskStatus { .. } => "notifications/tasks/status".to_string(),
+            Self::TaskStatus { .. } => "notifications/tasks".to_string(),
             Self::ResourceUpdated { .. } => "notifications/resources/updated".to_string(),
             Self::LoggingMessage { .. } => "notifications/message".to_string(),
             Self::Progress { .. } => "notifications/progress".to_string(),
@@ -149,7 +149,6 @@ impl NotificationTrait for schema::ClientNotification {
         match self {
             Self::Initialized { .. } => "notifications/initialized".to_string(),
             Self::RootsListChanged { .. } => "notifications/roots/list_changed".to_string(),
-            Self::TaskStatus { .. } => "notifications/tasks/status".to_string(),
             Self::Cancelled { .. } => "notifications/cancelled".to_string(),
             Self::Progress { .. } => "notifications/progress".to_string(),
         }

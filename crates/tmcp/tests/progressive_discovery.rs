@@ -83,12 +83,12 @@ mod tests {
         assert!(!tools.tools.iter().any(|t| t.name == "file_ops.read_file"));
 
         let result = server
-            .call_tool(ctx.ctx(), "file_ops.read_file".to_string(), None, None)
+            .call_tool(ctx.ctx(), "file_ops.read_file".to_string(), None)
             .await;
         assert!(matches!(result, Err(Error::ToolNotFound(_))));
 
         server
-            .call_tool(ctx.ctx(), "file_ops.activate".to_string(), None, None)
+            .call_tool(ctx.ctx(), "file_ops.activate".to_string(), None)
             .await
             .unwrap();
 
@@ -185,13 +185,13 @@ mod tests {
         let ctx = TestServerContext::new();
 
         server
-            .call_tool(ctx.ctx(), "file_ops.activate".to_string(), None, None)
+            .call_tool(ctx.ctx(), "file_ops.activate".to_string(), None)
             .await
             .unwrap();
         assert!(server.tools.is_group_active("file_ops"));
 
         server
-            .call_tool(ctx.ctx(), "file_ops.deactivate".to_string(), None, None)
+            .call_tool(ctx.ctx(), "file_ops.deactivate".to_string(), None)
             .await
             .unwrap();
         assert!(!server.tools.is_group_active("file_ops"));
@@ -316,7 +316,7 @@ mod tests {
         let mut ctx = TestServerContext::new();
 
         server
-            .call_tool(ctx.ctx(), "file_ops.activate".to_string(), None, None)
+            .call_tool(ctx.ctx(), "file_ops.activate".to_string(), None)
             .await
             .unwrap();
 

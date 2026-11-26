@@ -38,7 +38,7 @@ mod tests {
         // This should use the default implementation which returns ToolNotFound
         let context = create_test_context();
         let result = conn
-            .call_tool(&context, "non_existent".to_string(), None, None)
+            .call_tool(&context, "non_existent".to_string(), None)
             .await;
 
         assert!(result.is_err());
@@ -90,7 +90,6 @@ mod tests {
                 _context: &ServerCtx,
                 name: String,
                 arguments: Option<Arguments>,
-                _task: Option<schema::TaskMetadata>,
             ) -> Result<schema::CallToolResponse> {
                 if name != "test_tool" {
                     return Err(Error::ToolNotFound(name));
@@ -120,7 +119,7 @@ mod tests {
         // Test 1: Call with missing arguments
         let context = create_test_context();
         let result = conn
-            .call_tool(&context, "test_tool".to_string(), None, None)
+            .call_tool(&context, "test_tool".to_string(), None)
             .await
             .unwrap()
             .into_result()
@@ -142,7 +141,6 @@ mod tests {
                 &context,
                 "test_tool".to_string(),
                 Some(HashMap::<String, serde_json::Value>::new().into()),
-                None,
             )
             .await
             .unwrap()
@@ -164,7 +162,7 @@ mod tests {
         let mut args = HashMap::new();
         args.insert("required_param".to_string(), serde_json::json!("test"));
         let result = conn
-            .call_tool(&context, "test_tool".to_string(), Some(args.into()), None)
+            .call_tool(&context, "test_tool".to_string(), Some(args.into()))
             .await;
         assert!(result.is_ok());
     }

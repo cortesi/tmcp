@@ -520,6 +520,9 @@ pub mod schema {
     /// use [`INVALID_PARAMS`] with the URI in `data`; clients accept both.
     pub const RESOURCE_NOT_FOUND: i32 = -32002;
 
+    /// The identifier of the Tasks extension, for capability declarations.
+    pub const TASKS_EXTENSION: &str = "io.modelcontextprotocol/tasks";
+
     /// MCP error code: the server does not support the protocol version of the
     /// request.
     pub const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
@@ -713,10 +716,8 @@ pub mod schema {
         pub fn as_str(self) -> &'static str;
     }
 
-    /// The response to a `tools/call` request.
-///
-/// Task-augmented tool calls may create a task instead of returning an
-/// immediate tool result.
+    /// The response to a `tools/call` request: a result, or the handle of a
+/// task of the Tasks extension (`resultType: "task"`).
 #[derive(Clone, Debug, Deserialize<'de>, Serialize)]
 #[serde(untagged)]
     pub enum CallToolResponse {
@@ -882,46 +883,6 @@ pub mod schema {
 
     impl From<ToolError> for CallToolResult {}
 
-    /// The response to a tasks/cancel request.
-#[derive(Clone, Debug, Deserialize<'de>, Serialize)]
-    pub struct CancelTaskResult {
-        /// The state of the task after cancellation.
-        #[serde(flatten)]
-        pub task: Task,
-        /// Optional metadata field for extensions.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub _meta: Option<Map<String, Value>>,
-        /// Unknown protocol fields preserved for forward compatibility on open MCP objects.
-        #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
-        pub _extra: Map<String, Value>,
-    }
-
-    impl CancelTaskResult {
-        /// Set the preserved extra-field map.
-        ///
-        /// Only use this for MCP objects whose schema inherits `Result` or is otherwise
-        /// explicitly open to top-level extension fields.
-        pub fn with_extra(self, extra: Map<String, Value>) -> Self;
-
-        /// Add a single preserved extra-field entry.
-        ///
-        /// Only use this for MCP objects whose schema inherits `Result` or is otherwise
-        /// explicitly open to top-level extension fields.
-        pub fn with_extra_entry(self, key: impl Into<String>, value: Value) -> Self;
-
-        /// Set the MCP `_meta` map.
-        ///
-        /// Third-party extension keys should be namespaced, such as with reverse-DNS keys,
-        /// and must not use MCP-reserved prefixes.
-        pub fn with_meta(self, meta: Map<String, Value>) -> Self;
-
-        /// Add a single MCP `_meta` entry.
-        ///
-        /// Third-party extension keys should be namespaced, such as with reverse-DNS keys,
-        /// and must not use MCP-reserved prefixes.
-        pub fn with_meta_entry(self, key: impl Into<String>, value: Value) -> Self;
-    }
-
     /// Capabilities a client may support. Known capabilities are defined here,
 /// in this schema, but this is not a closed set: any client can define its own,
 /// additional capabilities.
@@ -939,9 +900,6 @@ pub mod schema {
         /// Present if the client supports elicitation from the server.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub elicitation: Option<ElicitationCapability>,
-        /// Present if the client supports task-augmented requests. Legacy only.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub tasks: Option<ClientTasksCapability>,
         /// The extensions that the client supports, keyed by identifier, each
         /// with its settings. An empty object means support with no settings.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -995,18 +953,6 @@ pub mod schema {
 
         /// Enable sampling capability
         pub fn with_sampling(self) -> Self;
-
-        /// Enable task-augmented elicitation/create capability.
-        pub fn with_task_elicitation_create(self) -> Self;
-
-        /// Enable task-augmented sampling/createMessage capability.
-        pub fn with_task_sampling_create_message(self) -> Self;
-
-        /// Enable task cancellation capability.
-        pub fn with_tasks_cancel(self) -> Self;
-
-        /// Enable task listing capability.
-        pub fn with_tasks_list(self) -> Self;
     }
 
     /// Notifications sent from the client to the server
@@ -1072,13 +1018,6 @@ pub mod schema {
             #[serde(skip_serializing_if = "Option::is_none")]
             _meta: Option<Map<String, Value>>,
         },
-        /// An optional notification informing that a task's status has changed.
-        #[serde(rename = "notifications/tasks/status")]
-        TaskStatus {
-            /// The task whose status changed.
-            #[serde(flatten)]
-            params: TaskStatusNotificationParams,
-        },
     }
 
     impl ClientNotification {
@@ -1098,9 +1037,6 @@ pub mod schema {
 
         /// Create a new RootsListChanged notification
         pub fn roots_list_changed() -> Self;
-
-        /// Create a new TaskStatus notification
-        pub fn task_status(params: TaskStatusNotificationParams) -> Self;
     }
 
     /// Requests issued by the client.
@@ -1266,9 +1202,6 @@ pub mod schema {
             /// Arguments for the tool call.
             #[serde(skip_serializing_if = "Option::is_none")]
             arguments: Option<Arguments>,
-            /// Task augmentation metadata for the tool call.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            task: Option<TaskMetadata>,
             /// The answers to an earlier input-required result, on a retry.
             #[serde(rename = "inputResponses", skip_serializing_if = "Option::is_none")]
             input_responses: Option<InputResponses>,
@@ -1301,24 +1234,15 @@ pub mod schema {
             #[serde(skip_serializing_if = "Option::is_none")]
             _meta: Option<RequestMeta>,
         },
-        /// Retrieve the result of a completed task.
-        #[serde(rename = "tasks/result")]
-        GetTaskPayload {
-            /// The task identifier to retrieve results for.
+        /// Answer the input requests of a task.
+        #[serde(rename = "tasks/update")]
+        UpdateTask {
+            /// The task identifier to answer.
             #[serde(rename = "taskId")]
             task_id: String,
-            /// Request metadata reserved by the protocol.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            _meta: Option<RequestMeta>,
-        },
-        /// List tasks.
-        #[serde(rename = "tasks/list")]
-        ListTasks {
-            /// An opaque token representing the current pagination position.
-            /// If provided, the server should return results starting after this
-            /// cursor.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            cursor: Option<Cursor>,
+            /// The answers, keyed by the input request keys of the task.
+            #[serde(rename = "inputResponses")]
+            input_responses: InputResponses,
             /// Request metadata reserved by the protocol.
             #[serde(skip_serializing_if = "Option::is_none")]
             _meta: Option<RequestMeta>,
@@ -1337,11 +1261,7 @@ pub mod schema {
 
     impl ClientRequest {
         /// Create a new CallTool request
-        pub fn call_tool(
-            name: impl Into<String>,
-            arguments: Option<Arguments>,
-            task: Option<TaskMetadata>,
-        ) -> Self;
+        pub fn call_tool(name: impl Into<String>, arguments: Option<Arguments>) -> Self;
 
         /// Create a new CallTool request carrying extension `_meta` fields.
         ///
@@ -1350,7 +1270,6 @@ pub mod schema {
         pub fn call_tool_with_meta(
             name: impl Into<String>,
             arguments: Option<Arguments>,
-            task: Option<TaskMetadata>,
             meta: Map<String, Value>,
         ) -> Self;
 
@@ -1376,9 +1295,6 @@ pub mod schema {
         /// Create a new GetTask request
         pub fn get_task(task_id: impl Into<String>) -> Self;
 
-        /// Create a new GetTaskPayload request
-        pub fn get_task_payload(task_id: impl Into<String>) -> Self;
-
         /// Create a new Initialize request
         pub fn initialize(
             protocol_version: ProtocolVersion,
@@ -1398,9 +1314,6 @@ pub mod schema {
 
         /// Create a new ListResources request
         pub fn list_resources(cursor: Option<Cursor>) -> Self;
-
-        /// Create a new ListTasks request
-        pub fn list_tasks(cursor: Option<Cursor>) -> Self;
 
         /// Create a new ListTools request
         pub fn list_tools(cursor: Option<Cursor>) -> Self;
@@ -1435,59 +1348,9 @@ pub mod schema {
 
         /// Create a new Unsubscribe request
         pub fn unsubscribe(uri: impl Into<String>) -> Self;
-    }
 
-    /// Task augmentation support for elicitation requests.
-#[derive(Clone, Debug, Default, Deserialize<'de>, Serialize)]
-    pub struct ClientTaskElicitationCapability {
-        /// Present if elicitation/create may be task-augmented.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub create: Option<HashMap<String, Value>>,
-        /// Unknown or extension fields preserved from the wire.
-        #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
-        pub _extra: HashMap<String, Value>,
-    }
-
-    /// Request types the client accepts task augmentation for.
-#[derive(Clone, Debug, Default, Deserialize<'de>, Serialize)]
-    pub struct ClientTaskRequestsCapability {
-        /// Task augmentation support for sampling requests.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub sampling: Option<ClientTaskSamplingCapability>,
-        /// Task augmentation support for elicitation requests.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub elicitation: Option<ClientTaskElicitationCapability>,
-        /// Unknown or extension fields preserved from the wire.
-        #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
-        pub _extra: HashMap<String, Value>,
-    }
-
-    /// Task augmentation support for sampling requests.
-#[derive(Clone, Debug, Default, Deserialize<'de>, Serialize)]
-    pub struct ClientTaskSamplingCapability {
-        /// Present if sampling/createMessage may be task-augmented.
-        #[serde(rename = "createMessage", skip_serializing_if = "Option::is_none")]
-        pub create_message: Option<HashMap<String, Value>>,
-        /// Unknown or extension fields preserved from the wire.
-        #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
-        pub _extra: HashMap<String, Value>,
-    }
-
-    /// Capability describing the client's support for task-augmented requests.
-#[derive(Clone, Debug, Default, Deserialize<'de>, Serialize)]
-    pub struct ClientTasksCapability {
-        /// Present if the client supports tasks/list.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub list: Option<HashMap<String, Value>>,
-        /// Present if the client supports tasks/cancel.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub cancel: Option<HashMap<String, Value>>,
-        /// Request types the client accepts task augmentation for.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub requests: Option<ClientTaskRequestsCapability>,
-        /// Unknown or extension fields preserved from the wire.
-        #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
-        pub _extra: HashMap<String, Value>,
+        /// Create a new UpdateTask request
+        pub fn update_task(task_id: impl Into<String>, input_responses: InputResponses) -> Self;
     }
 
     /// Additional, optional context for a completion request.
@@ -1624,9 +1487,6 @@ pub mod schema {
         /// Configuration for tool choice strategy.
         #[serde(rename = "toolChoice", skip_serializing_if = "Option::is_none")]
         pub tool_choice: Option<ToolChoice>,
-        /// Task metadata associated with this sampling request.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub task: Option<TaskMetadata>,
         /// Request metadata reserved by the protocol.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub _meta: Option<RequestMeta>,
@@ -1670,10 +1530,14 @@ pub mod schema {
         pub stop_reason: Option<StopReason>,
     }
 
-    /// A response to a task-augmented request.
+    /// The result that answers a request with a task handle.
 #[derive(Clone, Debug, Deserialize<'de>, Serialize)]
     pub struct CreateTaskResult {
-        /// The task created for the request.
+        /// Always `task`.
+        #[serde(rename = "resultType", default = "task_result_type")]
+        pub result_type: ResultType,
+        /// The state of the new task.
+        #[serde(flatten)]
         pub task: Task,
         /// Optional metadata field for extensions.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1681,6 +1545,11 @@ pub mod schema {
         /// Unknown protocol fields preserved for forward compatibility on open MCP objects.
         #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
         pub _extra: Map<String, Value>,
+    }
+
+    impl CreateTaskResult {
+        /// Return the handle of `task`.
+        pub fn new(task: Task) -> Self;
     }
 
     impl CreateTaskResult {
@@ -1719,6 +1588,67 @@ pub mod schema {
     impl From<&str> for Cursor {}
 
     impl From<String> for Cursor {}
+
+    /// A task with the details of its status: the outstanding input requests of
+/// an `input_required` task, the result of a `completed` task, or the error
+/// of a `failed` task.
+///
+/// It is the result of `tasks/get` and the params of `notifications/tasks`,
+/// which carries the full state of a task whose status changed.
+#[derive(Clone, Debug, Deserialize<'de>, Serialize)]
+    pub struct DetailedTask {
+        /// The state of the task.
+        #[serde(flatten)]
+        pub task: Task,
+        /// The requests that the client must answer through `tasks/update`,
+        /// when the task is `input_required`.
+        #[serde(rename = "inputRequests", skip_serializing_if = "Option::is_none")]
+        pub input_requests: Option<InputRequests>,
+        /// The result that the request would have returned, when the task is
+        /// `completed`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub result: Option<Map<String, Value>>,
+        /// The JSON-RPC error of the request, when the task is `failed`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub error: Option<ErrorObject>,
+        /// Optional metadata field for extensions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub _meta: Option<Map<String, Value>>,
+        /// Unknown protocol fields preserved for forward compatibility on open MCP objects.
+        #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+        pub _extra: Map<String, Value>,
+    }
+
+    impl DetailedTask {
+        /// Return a task with no details beyond its state.
+        pub fn new(task: Task) -> Self;
+    }
+
+    impl DetailedTask {
+        /// Set the preserved extra-field map.
+        ///
+        /// Only use this for MCP objects whose schema inherits `Result` or is otherwise
+        /// explicitly open to top-level extension fields.
+        pub fn with_extra(self, extra: Map<String, Value>) -> Self;
+
+        /// Add a single preserved extra-field entry.
+        ///
+        /// Only use this for MCP objects whose schema inherits `Result` or is otherwise
+        /// explicitly open to top-level extension fields.
+        pub fn with_extra_entry(self, key: impl Into<String>, value: Value) -> Self;
+
+        /// Set the MCP `_meta` map.
+        ///
+        /// Third-party extension keys should be namespaced, such as with reverse-DNS keys,
+        /// and must not use MCP-reserved prefixes.
+        pub fn with_meta(self, meta: Map<String, Value>) -> Self;
+
+        /// Add a single MCP `_meta` entry.
+        ///
+        /// Third-party extension keys should be namespaced, such as with reverse-DNS keys,
+        /// and must not use MCP-reserved prefixes.
+        pub fn with_meta_entry(self, key: impl Into<String>, value: Value) -> Self;
+    }
 
     /// The result of a `server/discover` request.
 #[derive(Clone, Debug, Deserialize<'de>, Serialize)]
@@ -1810,9 +1740,6 @@ pub mod schema {
         /// A restricted subset of JSON Schema.
         #[serde(rename = "requestedSchema")]
         pub requested_schema: ElicitSchema,
-        /// Task augmentation metadata for the elicitation.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub task: Option<TaskMetadata>,
         /// Request metadata reserved by the protocol.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub _meta: Option<RequestMeta>,
@@ -1842,9 +1769,6 @@ pub mod schema {
         pub elicitation_id: Option<String>,
         /// The URL that the user should navigate to.
         pub url: String,
-        /// Task augmentation metadata for the elicitation.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub task: Option<TaskMetadata>,
         /// Request metadata reserved by the protocol.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub _meta: Option<RequestMeta>,
@@ -2056,49 +1980,6 @@ pub mod schema {
     }
 
     impl GetPromptResult {
-        /// Set the preserved extra-field map.
-        ///
-        /// Only use this for MCP objects whose schema inherits `Result` or is otherwise
-        /// explicitly open to top-level extension fields.
-        pub fn with_extra(self, extra: Map<String, Value>) -> Self;
-
-        /// Add a single preserved extra-field entry.
-        ///
-        /// Only use this for MCP objects whose schema inherits `Result` or is otherwise
-        /// explicitly open to top-level extension fields.
-        pub fn with_extra_entry(self, key: impl Into<String>, value: Value) -> Self;
-
-        /// Set the MCP `_meta` map.
-        ///
-        /// Third-party extension keys should be namespaced, such as with reverse-DNS keys,
-        /// and must not use MCP-reserved prefixes.
-        pub fn with_meta(self, meta: Map<String, Value>) -> Self;
-
-        /// Add a single MCP `_meta` entry.
-        ///
-        /// Third-party extension keys should be namespaced, such as with reverse-DNS keys,
-        /// and must not use MCP-reserved prefixes.
-        pub fn with_meta_entry(self, key: impl Into<String>, value: Value) -> Self;
-    }
-
-    /// The response to a tasks/result request.
-    pub type GetTaskPayloadResult = JSONRPCResult;
-
-    /// The response to a tasks/get request.
-#[derive(Clone, Debug, Deserialize<'de>, Serialize)]
-    pub struct GetTaskResult {
-        /// The current state of the task.
-        #[serde(flatten)]
-        pub task: Task,
-        /// Optional metadata field for extensions.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub _meta: Option<Map<String, Value>>,
-        /// Unknown protocol fields preserved for forward compatibility on open MCP objects.
-        #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
-        pub _extra: Map<String, Value>,
-    }
-
-    impl GetTaskResult {
         /// Set the preserved extra-field map.
         ///
         /// Only use this for MCP objects whose schema inherits `Result` or is otherwise
@@ -2354,15 +2235,6 @@ pub mod schema {
         /// Enable resources capability with optional subscribe and list change
         /// support.
         pub fn with_resources(self, subscribe: Option<bool>, list_changed: Option<bool>) -> Self;
-
-        /// Enable task-augmented tools/call capability
-        pub fn with_task_tools_call(self) -> Self;
-
-        /// Enable task cancellation capability
-        pub fn with_tasks_cancel(self) -> Self;
-
-        /// Enable task listing capability
-        pub fn with_tasks_list(self) -> Self;
 
         /// Enable tools capability with optional list change notifications.
         pub fn with_tools(self, list_changed: Option<bool>) -> Self;
@@ -2910,30 +2782,6 @@ pub mod schema {
         /// Third-party extension keys should be namespaced, such as with reverse-DNS keys,
         /// and must not use MCP-reserved prefixes.
         pub fn with_meta_entry(self, key: impl Into<String>, value: Value) -> Self;
-    }
-
-    /// The response to a tasks/list request.
-#[derive(Clone, Debug, Default, Deserialize<'de>, Serialize)]
-    pub struct ListTasksResult {
-        /// Pagination state for the listing.
-        #[serde(flatten)]
-        pub page: PaginatedResult,
-        /// Tasks returned in this page.
-        pub tasks: Vec<Task>,
-    }
-
-    impl ListTasksResult {
-        /// Create an empty task list.
-        pub fn new() -> Self;
-
-        /// Set the pagination cursor for the next page.
-        pub fn with_cursor(self, cursor: impl Into<Cursor>) -> Self;
-
-        /// Add a task to the result list.
-        pub fn with_task(self, task: Task) -> Self;
-
-        /// Add multiple tasks to the result list.
-        pub fn with_tasks(self, tasks: impl IntoIterator<Item = Task>) -> Self;
     }
 
     /// The server's response to a tools/list request from the client.
@@ -4042,9 +3890,6 @@ pub mod schema {
         /// Present if the server offers any tools to call.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub tools: Option<ToolsCapability>,
-        /// Present if the server supports task-augmented requests. Legacy only.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub tasks: Option<ServerTasksCapability>,
         /// The extensions that the server supports, keyed by identifier, each
         /// with its settings. An empty object means support with no settings.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -4079,15 +3924,6 @@ pub mod schema {
         /// Enable resources capability with optional subscribe and list_changed
         /// support
         pub fn with_resources(self, subscribe: Option<bool>, list_changed: Option<bool>) -> Self;
-
-        /// Enable task-augmented tools/call capability.
-        pub fn with_task_tools_call(self) -> Self;
-
-        /// Enable task cancellation capability.
-        pub fn with_tasks_cancel(self) -> Self;
-
-        /// Enable task listing capability.
-        pub fn with_tasks_list(self) -> Self;
 
         /// Enable tools capability with optional list_changed support
         pub fn with_tools(self, list_changed: Option<bool>) -> Self;
@@ -4173,15 +4009,6 @@ pub mod schema {
 
         /// Set the server software.
         pub fn with_server_info(self, server_info: Implementation) -> Self;
-
-        /// Enable the legacy task-augmented `tools/call` capability.
-        pub fn with_task_tools_call(self) -> Self;
-
-        /// Enable the legacy task cancellation capability.
-        pub fn with_tasks_cancel(self) -> Self;
-
-        /// Enable the legacy task listing capability.
-        pub fn with_tasks_list(self) -> Self;
 
         /// Enable the tools capability, with optional list change notifications.
         pub fn with_tools(self, list_changed: Option<bool>) -> Self;
@@ -4308,12 +4135,13 @@ pub mod schema {
             #[serde(rename = "elicitationId")]
             elicitation_id: String,
         },
-        /// An optional notification informing that a task's status has changed.
-        #[serde(rename = "notifications/tasks/status")]
+        /// The full state of a task whose status changed, sent to the
+        /// subscriptions that follow the task. Tasks extension only.
+        #[serde(rename = "notifications/tasks")]
         TaskStatus {
-            /// The task whose status changed.
+            /// The task, with the details of its status.
             #[serde(flatten)]
-            params: TaskStatusNotificationParams,
+            params: DetailedTask,
         },
     }
 
@@ -4345,7 +4173,7 @@ pub mod schema {
         pub fn resource_updated(uri: impl Into<String>) -> Self;
 
         /// Create a new TaskStatus notification
-        pub fn task_status(params: TaskStatusNotificationParams) -> Self;
+        pub fn task_status(task: DetailedTask) -> Self;
 
         /// Create a new ToolListChanged notification
         pub fn tool_list_changed() -> Self;
@@ -4380,116 +4208,23 @@ pub mod schema {
         /// client. This allows servers to ask for user input during execution.
         #[serde(rename = "elicitation/create")]
         Elicit(Box<ElicitRequestParams>),
-        /// Retrieve the state of a task.
-        #[serde(rename = "tasks/get")]
-        GetTask {
-            /// The task identifier to query.
-            #[serde(rename = "taskId")]
-            task_id: String,
-            /// Request metadata reserved by the protocol.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            _meta: Option<RequestMeta>,
-        },
-        /// Retrieve the result of a completed task.
-        #[serde(rename = "tasks/result")]
-        GetTaskPayload {
-            /// The task identifier to retrieve results for.
-            #[serde(rename = "taskId")]
-            task_id: String,
-            /// Request metadata reserved by the protocol.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            _meta: Option<RequestMeta>,
-        },
-        /// List tasks.
-        #[serde(rename = "tasks/list")]
-        ListTasks {
-            /// An opaque token representing the current pagination position.
-            /// If provided, the server should return results starting after this
-            /// cursor.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            cursor: Option<Cursor>,
-            /// Request metadata reserved by the protocol.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            _meta: Option<RequestMeta>,
-        },
-        /// Cancel a task.
-        #[serde(rename = "tasks/cancel")]
-        CancelTask {
-            /// The task identifier to cancel.
-            #[serde(rename = "taskId")]
-            task_id: String,
-            /// Request metadata reserved by the protocol.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            _meta: Option<RequestMeta>,
-        },
     }
 
     impl ServerRequest {
-        /// Create a new CancelTask request
-        pub fn cancel_task(task_id: impl Into<String>) -> Self;
-
         /// Create a new CreateMessage request
         pub fn create_message(params: CreateMessageParams) -> Self;
 
         /// Create a new Elicit request
         pub fn elicit(params: ElicitRequestParams) -> Self;
 
-        /// Create a new GetTask request
-        pub fn get_task(task_id: impl Into<String>) -> Self;
-
-        /// Create a new GetTaskPayload request
-        pub fn get_task_payload(task_id: impl Into<String>) -> Self;
-
         /// Create a new ListRoots request
         pub fn list_roots() -> Self;
-
-        /// Create a new ListTasks request
-        pub fn list_tasks(cursor: Option<Cursor>) -> Self;
 
         /// Get the method name for this request
         pub fn method(&self) -> &'static str;
 
         /// Create a new Ping request
         pub fn ping() -> Self;
-    }
-
-    /// Request types the server accepts task augmentation for.
-#[derive(Clone, Debug, Default, Deserialize<'de>, Serialize)]
-    pub struct ServerTaskRequestsCapability {
-        /// Task augmentation support for tool requests.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub tools: Option<ServerTaskToolsCapability>,
-        /// Unknown or extension fields preserved from the wire.
-        #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
-        pub _extra: HashMap<String, Value>,
-    }
-
-    /// Task augmentation support for tool requests.
-#[derive(Clone, Debug, Default, Deserialize<'de>, Serialize)]
-    pub struct ServerTaskToolsCapability {
-        /// Present if tools/call may be task-augmented.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub call: Option<HashMap<String, Value>>,
-        /// Unknown or extension fields preserved from the wire.
-        #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
-        pub _extra: HashMap<String, Value>,
-    }
-
-    /// Capability describing the server's support for task-augmented requests.
-#[derive(Clone, Debug, Default, Deserialize<'de>, Serialize)]
-    pub struct ServerTasksCapability {
-        /// Present if the server supports tasks/list.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub list: Option<HashMap<String, Value>>,
-        /// Present if the server supports tasks/cancel.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub cancel: Option<HashMap<String, Value>>,
-        /// Request types the server accepts task augmentation for.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub requests: Option<ServerTaskRequestsCapability>,
-        /// Unknown or extension fields preserved from the wire.
-        #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
-        pub _extra: HashMap<String, Value>,
     }
 
     /// Schema for a single-select enum form field.
@@ -4590,7 +4325,11 @@ pub mod schema {
             skip_serializing_if = "Option::is_none"
         )]
         pub resource_subscriptions: Option<Vec<String>>,
-        /// Extension fields, such as the `taskIds` of the Tasks extension.
+        /// Receive `notifications/tasks` for these task IDs. Tasks extension
+        /// only.
+        #[serde(rename = "taskIds", skip_serializing_if = "Option::is_none")]
+        pub task_ids: Option<Vec<String>>,
+        /// The fields of other extensions.
         #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
         pub _extra: HashMap<String, Value>,
     }
@@ -4607,6 +4346,9 @@ pub mod schema {
 
         /// Subscribe to the resource list.
         pub fn with_resources_list_changed(self) -> Self;
+
+        /// Subscribe to the status of one task. Tasks extension only.
+        pub fn with_task(self, task_id: impl Into<String>) -> Self;
 
         /// Subscribe to the tool list.
         pub fn with_tools_list_changed(self) -> Self;
@@ -4665,82 +4407,52 @@ pub mod schema {
         Duplicate(ProtocolVersion),
     }
 
-    /// Data associated with a task.
+    /// The state that every task carries.
 #[derive(Clone, Debug, Deserialize<'de>, Serialize)]
     pub struct Task {
-        /// The task identifier.
+        /// The identifier of the task. It is unguessable: a server may treat it
+        /// as a bearer token for the task's state.
         #[serde(rename = "taskId")]
         pub task_id: String,
-        /// Current task state.
+        /// The current status.
         pub status: TaskStatus,
-        /// Optional human-readable message describing the current task state.
+        /// A human-readable message about the current status.
         #[serde(rename = "statusMessage", skip_serializing_if = "Option::is_none")]
         pub status_message: Option<String>,
-        /// ISO 8601 timestamp when the task was created.
+        /// When the task was created, in ISO 8601.
         #[serde(rename = "createdAt")]
         pub created_at: String,
-        /// ISO 8601 timestamp when the task was last updated.
+        /// When the task last changed, in ISO 8601.
         #[serde(rename = "lastUpdatedAt")]
         pub last_updated_at: String,
-        /// Actual retention duration from creation in milliseconds, null for
-        /// unlimited.
-        pub ttl: Option<u64>,
-        /// Suggested polling interval in milliseconds.
-        #[serde(rename = "pollInterval", skip_serializing_if = "Option::is_none")]
-        pub poll_interval: Option<u64>,
-    }
-
-    impl JsonSchema for Task {}
-
-    /// Metadata for augmenting a request with task execution.
-#[derive(Clone, Debug, Default, Deserialize<'de>, Serialize)]
-    pub struct TaskMetadata {
-        /// Requested duration in milliseconds to retain task from creation.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub ttl: Option<u64>,
+        /// How long after its creation the server keeps the task, in
+        /// milliseconds; `None` for no limit.
+        #[serde(rename = "ttlMs")]
+        pub ttl_ms: Option<u64>,
+        /// The suggested interval between polls, in milliseconds.
+        #[serde(rename = "pollIntervalMs", skip_serializing_if = "Option::is_none")]
+        pub poll_interval_ms: Option<u64>,
     }
 
     /// The status of a task.
-#[derive(Clone, Debug, Deserialize<'de>, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize<'de>, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
     pub enum TaskStatus {
-        /// The task is executing.
+        /// The request is in progress.
         Working,
-        /// The task is waiting for additional input.
+        /// The task waits for the client to answer its input requests.
         InputRequired,
-        /// The task finished successfully.
+        /// The request finished, and the task holds its result.
         Completed,
-        /// The task finished with an error.
+        /// The request failed with a JSON-RPC error, which the task holds.
         Failed,
-        /// The task was cancelled before completion.
+        /// The task was cancelled before it finished.
         Cancelled,
     }
 
-    impl JsonSchema for TaskStatus {}
-
-    /// Parameters for a `notifications/tasks/status` notification.
-#[derive(Clone, Debug, Deserialize<'de>, Serialize)]
-    pub struct TaskStatusNotificationParams {
-        /// The task whose status changed.
-        #[serde(flatten)]
-        pub task: Task,
-        /// Optional metadata field for extensions.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub _meta: Option<Map<String, Value>>,
-    }
-
-    impl TaskStatusNotificationParams {
-        /// Set the MCP `_meta` map.
-        ///
-        /// Third-party extension keys should be namespaced, such as with reverse-DNS keys,
-        /// and must not use MCP-reserved prefixes.
-        pub fn with_meta(self, meta: Map<String, Value>) -> Self;
-
-        /// Add a single MCP `_meta` entry.
-        ///
-        /// Third-party extension keys should be namespaced, such as with reverse-DNS keys,
-        /// and must not use MCP-reserved prefixes.
-        pub fn with_meta_entry(self, key: impl Into<String>, value: Value) -> Self;
+    impl TaskStatus {
+        /// Return whether the status is final: completed, failed, or cancelled.
+        pub fn is_terminal(self) -> bool;
     }
 
     /// Text provided to or from an LLM.
@@ -4878,9 +4590,6 @@ pub mod schema {
         /// Optional tool description.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub description: Option<String>,
-        /// Execution-related properties for the tool.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub execution: Option<ToolExecution>,
         /// JSON Schema describing tool output.
         #[serde(rename = "outputSchema", skip_serializing_if = "Option::is_none")]
         pub output_schema: Option<ToolSchema>,
@@ -4950,9 +4659,6 @@ pub mod schema {
         /// Set the destructive hint.
         pub fn with_destructive_hint(self, destructive: bool) -> Self;
 
-        /// Set execution metadata for the tool.
-        pub fn with_execution(self, execution: ToolExecution) -> Self;
-
         /// Set the icons for the tool.
         pub fn with_icons(self, icons: impl IntoIterator<Item = Icon>) -> Self;
 
@@ -4974,9 +4680,6 @@ pub mod schema {
         /// This is useful when you want to set the schema after construction,
         /// or when combining with other builder methods.
         pub fn with_schema<T: JsonSchema>(self) -> Self;
-
-        /// Set task support for the tool.
-        pub fn with_task_support(self, support: ToolTaskSupport) -> Self;
     }
 
     impl Tool {
@@ -5047,14 +4750,6 @@ pub mod schema {
         Required,
         /// Disable tool use.
         None,
-    }
-
-    /// Execution-related properties for a tool.
-#[derive(Clone, Debug, Deserialize<'de>, Serialize)]
-    pub struct ToolExecution {
-        /// Whether the tool supports task-augmented invocation.
-        #[serde(rename = "taskSupport", skip_serializing_if = "Option::is_none")]
-        pub task_support: Option<ToolTaskSupport>,
     }
 
     /// A tool whose `x-mcp-header` annotations break the rules.
@@ -5285,18 +4980,6 @@ pub mod schema {
         pub fn validate(&self, value: &Value) -> Result<(), ToolSchemaValidationError>;
     }
 
-    /// Task support options for tool execution.
-#[derive(Clone, Debug, Deserialize<'de>, Serialize)]
-#[serde(rename_all = "lowercase")]
-    pub enum ToolTaskSupport {
-        /// The tool must not be invoked as a task.
-        Forbidden,
-        /// The tool may be invoked directly or as a task.
-        Optional,
-        /// The tool must be invoked as a task.
-        Required,
-    }
-
     /// A request from the assistant to call a tool.
 #[derive(Clone, Debug, Deserialize<'de>, Serialize)]
     pub struct ToolUseContent {
@@ -5434,7 +5117,7 @@ pub mod schema {
     /// The projection adds `resultType: "complete"` when the result has no type,
     /// the cache hints of a cacheable complete result that has none, and the
     /// server software under `_meta` when `server_info` is given and the result
-    /// has none. It removes the fields that only legacy revisions define.
+    /// has none.
     pub fn project_modern_result(
         method: &str,
         result: &mut Value,

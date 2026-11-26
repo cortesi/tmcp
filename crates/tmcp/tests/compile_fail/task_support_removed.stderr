@@ -1,0 +1,5 @@
+error: task_support was removed: a tool answers with a task by returning CreateTaskResult or CallToolResponse::Task when ServerCtx::accepts_tasks holds
+ --> tests/compile_fail/task_support_removed.rs:9:12
+  |
+9 |     #[tool(task_support = "required")]
+  |            ^^^^^^^^^^^^

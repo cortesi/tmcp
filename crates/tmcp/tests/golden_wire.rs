@@ -64,7 +64,6 @@ mod tests {
             _ctx: &ServerCtx,
             name: String,
             arguments: Option<Arguments>,
-            _task: Option<schema::TaskMetadata>,
         ) -> Result<schema::CallToolResponse> {
             if name != "echo" {
                 return Err(Error::ToolNotFound(name));

@@ -129,7 +129,6 @@ mod tests {
             context: &ServerCtx,
             name: String,
             _arguments: Option<Arguments>,
-            _task: Option<TaskMetadata>,
         ) -> Result<CallToolResponse> {
             self.track_call(&format!("tool_{name}"));
 

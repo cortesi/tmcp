@@ -17,10 +17,7 @@ use quote::{format_ident, quote};
 use syn::{Result, ext::IdentExt, spanned::Spanned};
 
 use crate::{
-    model::{
-        ParamsKind, ServerInfo, ServerMacroArgs, TaskParamKind, ToolMethod, ToolReturnKind,
-        ToolTaskSupport,
-    },
+    model::{ParamsKind, ServerInfo, ServerMacroArgs, ToolMethod, ToolReturnKind},
     parse::{
         is_call_tool_result_type, parse_free_tool_function, parse_impl_block,
         strip_free_tool_function,
@@ -68,32 +65,8 @@ pub fn expand_free_tool(attr: &TokenStream, input: &TokenStream) -> Result<Token
     let name_expr = quote! { Self::NAME };
     let schema = tool_schema_expr(tool, &tool.name);
     let tool_expr = build_tool_expr(tool, &name_expr, &schema);
-    let supports_tasks = matches!(
-        tool.attrs.task_support,
-        Some(ToolTaskSupport::Optional | ToolTaskSupport::Required)
-    );
     let defaults = tool.attrs.defaults;
     let ctx_arg = tool.has_ctx.then(|| quote! { context, });
-    let task_prelude = match tool.task_param {
-        TaskParamKind::None => {
-            let message = format!("tool '{name}' does not accept task-augmented calls");
-            quote! {
-                if task.is_some() {
-                    return Err(::tmcp::Error::InvalidParams(#message.to_string()));
-                }
-            }
-        }
-        TaskParamKind::Required => quote! {
-            let task = task.ok_or_else(|| {
-                ::tmcp::Error::InvalidParams("tool requires task metadata".to_string())
-            })?;
-        },
-        TaskParamKind::Optional => quote! {},
-    };
-    let task_arg = match tool.task_param {
-        TaskParamKind::None => quote! {},
-        TaskParamKind::Required | TaskParamKind::Optional => quote! { task, },
-    };
     let flat_struct = match &tool.params_kind {
         ParamsKind::Flat(params) => {
             let struct_ident = flat_args_struct_ident(&tool.name, &tool.name);
@@ -167,28 +140,23 @@ pub fn expand_free_tool(attr: &TokenStream, input: &TokenStream) -> Result<Token
         #function_name(
             ::std::borrow::Borrow::borrow(&state),
             #ctx_arg
-            #task_arg
             #params_arg
         ).await
     };
     let call = match &tool.return_kind {
         ToolReturnKind::CallResult => quote! {
-            #task_prelude
             #args_prelude
             #call_expr.map(::tmcp::schema::CallToolResponse::Result)
         },
         ToolReturnKind::TaskResult => quote! {
-            #task_prelude
             #args_prelude
             #call_expr.map(::tmcp::schema::CallToolResponse::Task)
         },
         ToolReturnKind::CallResponse => quote! {
-            #task_prelude
             #args_prelude
             #call_expr
         },
         ToolReturnKind::ToolResult { .. } => quote! {
-            #task_prelude
             #args_prelude
             let result = #call_expr;
             Ok(match result {
@@ -216,8 +184,6 @@ pub fn expand_free_tool(attr: &TokenStream, input: &TokenStream) -> Result<Token
         impl #descriptor_name {
             #[doc(hidden)]
             pub const NAME: &str = #name;
-            #[doc(hidden)]
-            pub const SUPPORTS_TASKS: bool = #supports_tasks;
 
             #[doc(hidden)]
             pub fn schema() -> ::tmcp::schema::Tool {
@@ -229,7 +195,6 @@ pub fn expand_free_tool(attr: &TokenStream, input: &TokenStream) -> Result<Token
                 state: S,
                 context: &'a ::tmcp::ServerCtx,
                 arguments: Option<::tmcp::Arguments>,
-                task: Option<::tmcp::schema::TaskMetadata>,
             ) -> ::tmcp::ToolCallFuture<'a>
             where
                 S: ::std::borrow::Borrow<#state_ty> + Send + 'a,
@@ -262,34 +227,14 @@ fn generate_tool_call_arm(
     } else {
         quote! {}
     };
-    let task_prelude = match tool.task_param {
-        TaskParamKind::None => {
-            let message = format!("tool '{name}' does not accept task-augmented calls");
-            quote! {
-                if task.is_some() {
-                    return Err(::tmcp::Error::InvalidParams(#message.to_string()));
-                }
-            }
-        }
-        TaskParamKind::Required => quote! {
-            let task = task.ok_or_else(|| {
-                ::tmcp::Error::InvalidParams("tool requires task metadata".to_string())
-            })?;
-        },
-        TaskParamKind::Optional => quote! {},
-    };
-    let task_arg = match tool.task_param {
-        TaskParamKind::None => quote! {},
-        TaskParamKind::Required | TaskParamKind::Optional => quote! { task, },
-    };
     let (args_prelude, call_expr) = match &tool.params_kind {
         ParamsKind::None => (
             quote! { let _ = arguments; },
-            quote! { #receiver.#method(#ctx_arg #task_arg).await },
+            quote! { #receiver.#method(#ctx_arg).await },
         ),
         ParamsKind::Unit => (
             quote! { let _ = arguments; },
-            quote! { #receiver.#method(#ctx_arg #task_arg ()).await },
+            quote! { #receiver.#method(#ctx_arg ()).await },
         ),
         ParamsKind::Typed(params_type) => {
             let params_type = params_type.as_ref();
@@ -306,7 +251,7 @@ fn generate_tool_call_arm(
                         }
                     };
                 },
-                quote! { #receiver.#method(#ctx_arg #task_arg params).await },
+                quote! { #receiver.#method(#ctx_arg params).await },
             )
         }
         ParamsKind::Flat(params) => {
@@ -327,29 +272,25 @@ fn generate_tool_call_arm(
                     };
                     let #struct_ident { #(#param_idents),* } = params;
                 },
-                quote! { #receiver.#method(#ctx_arg #task_arg #(#param_idents),*).await },
+                quote! { #receiver.#method(#ctx_arg #(#param_idents),*).await },
             )
         }
     };
 
     let call = match &tool.return_kind {
         ToolReturnKind::CallResult => quote! {
-            #task_prelude
             #args_prelude
             #call_expr.map(::tmcp::schema::CallToolResponse::Result)
         },
         ToolReturnKind::TaskResult => quote! {
-            #task_prelude
             #args_prelude
             #call_expr.map(::tmcp::schema::CallToolResponse::Task)
         },
         ToolReturnKind::CallResponse => quote! {
-            #task_prelude
             #args_prelude
             #call_expr
         },
         ToolReturnKind::ToolResult { .. } => quote! {
-            #task_prelude
             #args_prelude
             let result = #call_expr;
             Ok(match result {
@@ -436,25 +377,6 @@ fn build_tool_expr(
         .map(|value| quote! { tool = tool.with_open_world_hint(#value); })
         .unwrap_or_default();
 
-    let task_support_setter = tool
-        .attrs
-        .task_support
-        .map(|support| {
-            let support_expr = match support {
-                ToolTaskSupport::Forbidden => {
-                    quote! { ::tmcp::schema::ToolTaskSupport::Forbidden }
-                }
-                ToolTaskSupport::Optional => {
-                    quote! { ::tmcp::schema::ToolTaskSupport::Optional }
-                }
-                ToolTaskSupport::Required => {
-                    quote! { ::tmcp::schema::ToolTaskSupport::Required }
-                }
-            };
-            quote! { tool = tool.with_task_support(#support_expr); }
-        })
-        .unwrap_or_default();
-
     let output_schema = tool
         .attrs
         .output_schema
@@ -493,7 +415,6 @@ fn build_tool_expr(
             #destructive_setter
             #idempotent_setter
             #open_world_setter
-            #task_support_setter
             #output_schema_setter
             #icons_setter
             tool

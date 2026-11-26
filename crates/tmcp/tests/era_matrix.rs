@@ -47,7 +47,6 @@ mod tests {
             ctx: &ServerCtx,
             _name: String,
             _arguments: Option<Arguments>,
-            _task: Option<schema::TaskMetadata>,
         ) -> Result<CallToolResponse> {
             ctx.send_log(
                 LoggingLevel::Warning,

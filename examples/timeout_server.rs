@@ -94,7 +94,6 @@ impl ServerHandler for TimeoutTestConnection {
         _context: &ServerCtx,
         name: String,
         _arguments: Option<tmcp::Arguments>,
-        _task: Option<schema::TaskMetadata>,
     ) -> Result<schema::CallToolResponse> {
         let result = match name.as_str() {
             "flakey_operation" => {

@@ -32,7 +32,7 @@ pub fn generate_group_dispatch_chain(
                 let segment = #segment_expr;
                 if let Some(rest) = name.strip_prefix(segment.as_str()) {
                     if let Some(rest) = rest.strip_prefix('.') {
-                        return ::tmcp::GroupDispatch::call_tool(&group, context, rest, arguments, task)
+                        return ::tmcp::GroupDispatch::call_tool(&group, context, rest, arguments)
                             .await;
                     }
                 }
@@ -110,7 +110,6 @@ fn generate_group_dispatch_impl(info: &ServerInfo) -> TokenStream {
                 context: &'a ::tmcp::ServerCtx,
                 name: &'a str,
                 arguments: Option<::tmcp::Arguments>,
-                task: Option<::tmcp::schema::TaskMetadata>,
             ) -> ::tmcp::ToolCallFuture<'a> {
                 Box::pin(async move {
                     match name {

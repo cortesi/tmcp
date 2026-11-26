@@ -8,7 +8,7 @@ mod tests {
         Arguments, Result, Server, ServerCtx, ServerHandler,
         schema::{
             CallToolResponse, CallToolResult, Cursor, ListToolsResult, ServerCapabilities,
-            ServerDescription, TaskMetadata, Tool, ToolSchema,
+            ServerDescription, Tool, ToolSchema,
         },
         testutils::make_duplex_pair,
     };
@@ -40,7 +40,6 @@ mod tests {
             context: &ServerCtx,
             name: String,
             _arguments: Option<Arguments>,
-            _task: Option<TaskMetadata>,
         ) -> Result<CallToolResponse> {
             match name.as_str() {
                 "slow_echo" => sleep(Duration::from_millis(50)).await,

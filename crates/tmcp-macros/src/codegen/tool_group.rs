@@ -93,12 +93,9 @@ pub fn expand_tool_group(attr: &TokenStream, input: &TokenStream) -> Result<Toke
     let schemas = entries.iter().map(|(_, descriptor)| {
         quote! { #descriptor::schema() }
     });
-    let task_support = entries.iter().map(|(_, descriptor)| {
-        quote! { #descriptor::SUPPORTS_TASKS }
-    });
     let dispatch = entries.iter().map(|(name, descriptor)| {
         quote! {
-            #name => #descriptor::call(state, context, arguments, task),
+            #name => #descriptor::call(state, context, arguments),
         }
     });
 
@@ -114,16 +111,11 @@ pub fn expand_tool_group(attr: &TokenStream, input: &TokenStream) -> Result<Toke
                 vec![#(#schemas),*]
             }
 
-            fn supports_tasks() -> bool {
-                false #( || #task_support )*
-            }
-
             fn call<'a>(
                 state: Self::State,
                 context: &'a ::tmcp::ServerCtx,
                 name: &str,
                 arguments: Option<::tmcp::Arguments>,
-                task: Option<::tmcp::schema::TaskMetadata>,
             ) -> ::tmcp::ToolCallFuture<'a> {
                 match name {
                     #(#dispatch)*

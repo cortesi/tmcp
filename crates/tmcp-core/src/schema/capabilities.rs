@@ -20,9 +20,6 @@ pub struct ClientCapabilities {
     /// Present if the client supports elicitation from the server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elicitation: Option<ElicitationCapability>,
-    /// Present if the client supports task-augmented requests. Legacy only.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tasks: Option<ClientTasksCapability>,
     /// The extensions that the client supports, keyed by identifier, each
     /// with its settings. An empty object means support with no settings.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -171,46 +168,6 @@ impl ClientCapabilities {
             .url = Some(HashMap::new());
         self
     }
-
-    /// Enable task listing capability.
-    pub fn with_tasks_list(mut self) -> Self {
-        self.tasks
-            .get_or_insert_with(ClientTasksCapability::default)
-            .list = Some(HashMap::new());
-        self
-    }
-
-    /// Enable task cancellation capability.
-    pub fn with_tasks_cancel(mut self) -> Self {
-        self.tasks
-            .get_or_insert_with(ClientTasksCapability::default)
-            .cancel = Some(HashMap::new());
-        self
-    }
-
-    /// Enable task-augmented sampling/createMessage capability.
-    pub fn with_task_sampling_create_message(mut self) -> Self {
-        self.tasks
-            .get_or_insert_with(ClientTasksCapability::default)
-            .requests
-            .get_or_insert_with(ClientTaskRequestsCapability::default)
-            .sampling
-            .get_or_insert_with(ClientTaskSamplingCapability::default)
-            .create_message = Some(HashMap::new());
-        self
-    }
-
-    /// Enable task-augmented elicitation/create capability.
-    pub fn with_task_elicitation_create(mut self) -> Self {
-        self.tasks
-            .get_or_insert_with(ClientTasksCapability::default)
-            .requests
-            .get_or_insert_with(ClientTaskRequestsCapability::default)
-            .elicitation
-            .get_or_insert_with(ClientTaskElicitationCapability::default)
-            .create = Some(HashMap::new());
-        self
-    }
 }
 
 /// Capability describing the client's support for filesystem roots.
@@ -247,9 +204,6 @@ pub struct ServerCapabilities {
     /// Present if the server offers any tools to call.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<ToolsCapability>,
-    /// Present if the server supports task-augmented requests. Legacy only.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tasks: Option<ServerTasksCapability>,
     /// The extensions that the server supports, keyed by identifier, each
     /// with its settings. An empty object means support with no settings.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -324,34 +278,6 @@ impl ServerCapabilities {
         });
         self
     }
-
-    /// Enable task listing capability.
-    pub fn with_tasks_list(mut self) -> Self {
-        self.tasks
-            .get_or_insert_with(ServerTasksCapability::default)
-            .list = Some(HashMap::new());
-        self
-    }
-
-    /// Enable task cancellation capability.
-    pub fn with_tasks_cancel(mut self) -> Self {
-        self.tasks
-            .get_or_insert_with(ServerTasksCapability::default)
-            .cancel = Some(HashMap::new());
-        self
-    }
-
-    /// Enable task-augmented tools/call capability.
-    pub fn with_task_tools_call(mut self) -> Self {
-        self.tasks
-            .get_or_insert_with(ServerTasksCapability::default)
-            .requests
-            .get_or_insert_with(ServerTaskRequestsCapability::default)
-            .tools
-            .get_or_insert_with(ServerTaskToolsCapability::default)
-            .call = Some(HashMap::new());
-        self
-    }
 }
 
 /// Capability describing the client's support for LLM sampling.
@@ -379,98 +305,6 @@ pub struct ElicitationCapability {
     /// Support for URL-based elicitation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<HashMap<String, Value>>,
-    /// Unknown or extension fields preserved from the wire.
-    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
-    pub _extra: HashMap<String, Value>,
-}
-
-/// Capability describing the client's support for task-augmented requests.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ClientTasksCapability {
-    /// Present if the client supports tasks/list.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub list: Option<HashMap<String, Value>>,
-    /// Present if the client supports tasks/cancel.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cancel: Option<HashMap<String, Value>>,
-    /// Request types the client accepts task augmentation for.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub requests: Option<ClientTaskRequestsCapability>,
-    /// Unknown or extension fields preserved from the wire.
-    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
-    pub _extra: HashMap<String, Value>,
-}
-
-/// Request types the client accepts task augmentation for.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ClientTaskRequestsCapability {
-    /// Task augmentation support for sampling requests.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sampling: Option<ClientTaskSamplingCapability>,
-    /// Task augmentation support for elicitation requests.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub elicitation: Option<ClientTaskElicitationCapability>,
-    /// Unknown or extension fields preserved from the wire.
-    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
-    pub _extra: HashMap<String, Value>,
-}
-
-/// Task augmentation support for sampling requests.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ClientTaskSamplingCapability {
-    /// Present if sampling/createMessage may be task-augmented.
-    #[serde(rename = "createMessage", skip_serializing_if = "Option::is_none")]
-    pub create_message: Option<HashMap<String, Value>>,
-    /// Unknown or extension fields preserved from the wire.
-    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
-    pub _extra: HashMap<String, Value>,
-}
-
-/// Task augmentation support for elicitation requests.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ClientTaskElicitationCapability {
-    /// Present if elicitation/create may be task-augmented.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub create: Option<HashMap<String, Value>>,
-    /// Unknown or extension fields preserved from the wire.
-    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
-    pub _extra: HashMap<String, Value>,
-}
-
-/// Capability describing the server's support for task-augmented requests.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ServerTasksCapability {
-    /// Present if the server supports tasks/list.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub list: Option<HashMap<String, Value>>,
-    /// Present if the server supports tasks/cancel.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cancel: Option<HashMap<String, Value>>,
-    /// Request types the server accepts task augmentation for.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub requests: Option<ServerTaskRequestsCapability>,
-    /// Unknown or extension fields preserved from the wire.
-    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
-    pub _extra: HashMap<String, Value>,
-}
-
-/// Request types the server accepts task augmentation for.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ServerTaskRequestsCapability {
-    /// Task augmentation support for tool requests.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tools: Option<ServerTaskToolsCapability>,
-    /// Unknown or extension fields preserved from the wire.
-    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
-    pub _extra: HashMap<String, Value>,
-}
-
-/// Task augmentation support for tool requests.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ServerTaskToolsCapability {
-    /// Present if tools/call may be task-augmented.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub call: Option<HashMap<String, Value>>,
     /// Unknown or extension fields preserved from the wire.
     #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
     pub _extra: HashMap<String, Value>,
@@ -551,13 +385,8 @@ mod tests {
                 "listChanged": false,
                 "x-roots": true
             },
-            "tasks": {
-                "requests": {
-                    "sampling": {
-                        "createMessage": {},
-                        "x-sampling": 42
-                    }
-                }
+            "sampling": {
+                "x-sampling": 42
             }
         }))
         .expect("capabilities");
@@ -566,9 +395,7 @@ mod tests {
         assert_eq!(roots.list_changed, Some(false));
         assert_eq!(roots._extra["x-roots"], json!(true));
 
-        let tasks = capabilities.tasks.expect("tasks capability");
-        let requests = tasks.requests.expect("task requests");
-        let sampling = requests.sampling.expect("task sampling");
+        let sampling = capabilities.sampling.expect("sampling capability");
         assert_eq!(sampling._extra["x-sampling"], json!(42));
     }
 }

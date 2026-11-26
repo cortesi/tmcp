@@ -38,7 +38,6 @@ mod tests {
     async fn delegated_echo(
         state: &DelegatedState,
         _ctx: &ServerCtx,
-        _task: Option<TaskMetadata>,
         params: EchoParams,
     ) -> ToolResult<PingResponse> {
         Ok(PingResponse {
@@ -158,14 +157,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delegated_tools_preserve_schema_tasks_and_dispatch() {
+    async fn delegated_tools_preserve_schema_and_dispatch() {
         let server = DelegatingServer {
             prefix: "state:".to_string(),
         };
         let ctx = TestServerContext::new();
-
-        let init = server.describe(ctx.ctx()).await.unwrap();
-        assert!(init.capabilities.tasks.is_some());
 
         let tools = server.list_tools(ctx.ctx(), None).await.unwrap();
         assert_eq!(tools.tools.len(), 1);
@@ -180,19 +176,12 @@ mod tests {
             serde_json::json!(["message"])
         );
         assert!(tool.output_schema.is_some());
-        assert!(matches!(
-            tool.execution
-                .as_ref()
-                .and_then(|execution| execution.task_support.as_ref()),
-            Some(ToolTaskSupport::Optional)
-        ));
 
         let result = server
             .call_tool(
                 ctx.ctx(),
                 "delegated_echo".to_string(),
                 Some(tmcp::Arguments::new().insert("message", "hello")),
-                None,
             )
             .await
             .unwrap()
@@ -208,7 +197,6 @@ mod tests {
                 ctx.ctx(),
                 "delegated_echo".to_string(),
                 Some(tmcp::Arguments::new().insert("message", "blocked")),
-                None,
             )
             .await
             .unwrap()
@@ -228,8 +216,6 @@ mod tests {
             <DelegatedTools as ToolGroup>::NAMES,
             ["delegated_echo", "delegated_upper"]
         );
-        let init = server.describe(ctx.ctx()).await.unwrap();
-        assert!(init.capabilities.tasks.is_some());
         let tools = server.list_tools(ctx.ctx(), None).await.unwrap();
         assert_eq!(tools.tools.len(), 2);
         assert!(tools.tools.iter().all(|tool| {
@@ -254,7 +240,6 @@ mod tests {
                         .insert("message", "hello")
                         .insert("tenant_id", "acme"),
                 ),
-                None,
             )
             .await
             .unwrap()
@@ -304,7 +289,6 @@ mod tests {
                         .insert("message", "hello")
                         .insert("tenant_id", "acme"),
                 ),
-                None,
             )
             .await
             .unwrap()
@@ -445,7 +429,7 @@ mod tests {
         args.insert("message".to_string(), serde_json::json!("hello"));
 
         let result = server
-            .call_tool(ctx.ctx(), "echo".to_string(), Some(args.into()), None)
+            .call_tool(ctx.ctx(), "echo".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -461,7 +445,7 @@ mod tests {
         args.insert("b".to_string(), serde_json::json!(2.5));
 
         let result = server
-            .call_tool(ctx.ctx(), "add".to_string(), Some(args.into()), None)
+            .call_tool(ctx.ctx(), "add".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -477,7 +461,7 @@ mod tests {
         args.insert("b".to_string(), serde_json::json!(4.0));
 
         let result = server
-            .call_tool(ctx.ctx(), "multiply".to_string(), Some(args.into()), None)
+            .call_tool(ctx.ctx(), "multiply".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -488,7 +472,7 @@ mod tests {
         }
 
         let result = server
-            .call_tool(ctx.ctx(), "ping".to_string(), None, None)
+            .call_tool(ctx.ctx(), "ping".to_string(), None)
             .await
             .unwrap()
             .into_result()
@@ -506,14 +490,14 @@ mod tests {
 
         // Unknown tool
         let err = server
-            .call_tool(ctx.ctx(), "unknown".to_string(), None, None)
+            .call_tool(ctx.ctx(), "unknown".to_string(), None)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::ToolNotFound(_)));
 
         // Missing arguments
         let result = server
-            .call_tool(ctx.ctx(), "echo".to_string(), None, None)
+            .call_tool(ctx.ctx(), "echo".to_string(), None)
             .await
             .unwrap()
             .into_result()
@@ -526,7 +510,7 @@ mod tests {
         args.insert("b".to_string(), serde_json::json!(2.0));
 
         let result = server
-            .call_tool(ctx.ctx(), "add".to_string(), Some(args.into()), None)
+            .call_tool(ctx.ctx(), "add".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -593,7 +577,7 @@ mod tests {
         args.insert("message".to_string(), serde_json::json!("test"));
 
         let result = server
-            .call_tool(ctx.ctx(), "test_tool".to_string(), Some(args.into()), None)
+            .call_tool(ctx.ctx(), "test_tool".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -817,7 +801,7 @@ mod tests {
         args.insert("text".to_string(), serde_json::json!("x"));
 
         let result = server
-            .call_tool(ctx.ctx(), "label".to_string(), Some(args.into()), None)
+            .call_tool(ctx.ctx(), "label".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -826,24 +810,6 @@ mod tests {
             ContentBlock::Text(text) => assert_eq!(text.text, "x:0"),
             _ => panic!("Expected text content"),
         }
-    }
-
-    #[tokio::test]
-    async fn test_task_rejected_for_non_task_tool() {
-        let server = TestServer;
-        let ctx = TestServerContext::new();
-
-        let err = server
-            .call_tool(
-                ctx.ctx(),
-                "ping".to_string(),
-                None,
-                Some(TaskMetadata { ttl: None }),
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::InvalidParams(_)));
-        assert!(err.to_string().contains("task-augmented"));
     }
 
     mod inner {
@@ -881,7 +847,7 @@ mod tests {
         assert!(tools.tools.iter().any(|t| t.name == "move"));
 
         let result = server
-            .call_tool(ctx.ctx(), "move".to_string(), None, None)
+            .call_tool(ctx.ctx(), "move".to_string(), None)
             .await
             .unwrap()
             .into_result()
@@ -974,7 +940,7 @@ mod tests {
         args.insert("message".to_string(), serde_json::json!("hi"));
 
         let result = server
-            .call_tool(ctx.ctx(), "echo".to_string(), Some(args.into()), None)
+            .call_tool(ctx.ctx(), "echo".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -1068,7 +1034,6 @@ mod tests {
                 ctx.ctx(),
                 "external_echo".to_string(),
                 Some(tmcp::Arguments::new().insert("message", "hello")),
-                None,
             )
             .await
             .unwrap()

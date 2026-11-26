@@ -25,7 +25,7 @@ mod tests {
         schema::{
             CallToolResponse, CallToolResult, ClientCapabilities, ClientRequest, GetPromptResult,
             Implementation, InitializeResult, ListRootsResult, LoggingLevel, RequestId, Root,
-            ServerDescription, ServerNotification, TaskMetadata,
+            ServerDescription, ServerNotification,
         },
         testutils::{connected_client_and_server_with_conn, make_duplex_pair},
     };
@@ -85,7 +85,6 @@ mod tests {
             context: &ServerCtx,
             name: String,
             arguments: Option<Arguments>,
-            _task: Option<TaskMetadata>,
         ) -> Result<CallToolResponse> {
             let outcome = match name.as_str() {
                 "relay" => {
@@ -315,7 +314,7 @@ mod tests {
         /// Call one tool and return its result.
         async fn call(&self, name: &str, args: Value) -> CallToolResult {
             let arguments = Arguments::from_struct(args).expect("arguments");
-            self.request(ClientRequest::call_tool(name, Some(arguments), None))
+            self.request(ClientRequest::call_tool(name, Some(arguments)))
                 .await
                 .unwrap_or_else(|error| panic!("{name} failed: {error}"))
         }
@@ -598,7 +597,6 @@ mod tests {
             context: &ServerCtx,
             name: String,
             _arguments: Option<Arguments>,
-            _task: Option<TaskMetadata>,
         ) -> Result<CallToolResponse> {
             match name.as_str() {
                 "hold" => {
@@ -755,7 +753,6 @@ mod tests {
             context: &ServerCtx,
             name: String,
             arguments: Option<Arguments>,
-            _task: Option<TaskMetadata>,
         ) -> Result<CallToolResponse> {
             match name.as_str() {
                 "strict" => {
@@ -830,11 +827,7 @@ mod tests {
     #[tokio::test]
     async fn handle_request_matches_a_transport_with_middleware_and_invalid_params() {
         let tool = |name: &str, args: Value| {
-            ClientRequest::call_tool(
-                name,
-                Some(Arguments::from_struct(args).expect("arguments")),
-                None,
-            )
+            ClientRequest::call_tool(name, Some(Arguments::from_struct(args).expect("arguments")))
         };
         let requests = || {
             vec![
@@ -895,7 +888,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let context = connection.for_request(RequestId::Number(1), cancel.clone());
 
-        let request = ClientRequest::call_tool("wait", None, None);
+        let request = ClientRequest::call_tool("wait", None);
         let call = handle_request::<_, Value>(&Tools, &context, request);
         let cancel_later = async {
             sleep(Duration::from_millis(20)).await;

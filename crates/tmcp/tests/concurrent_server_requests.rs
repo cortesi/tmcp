@@ -13,7 +13,7 @@ mod tests {
         Arguments, ClientCtx, ClientHandler, Result, ServerCtx, ServerHandler,
         schema::{
             CallToolResponse, CallToolResult, ElicitAction, ElicitRequestFormParams,
-            ElicitRequestParams, ElicitResult, ElicitSchema, ServerDescription, TaskMetadata,
+            ElicitRequestParams, ElicitResult, ElicitSchema, ServerDescription,
         },
         testutils::connected_client_and_server_with_conn,
     };
@@ -37,7 +37,6 @@ mod tests {
             context: &ServerCtx,
             _name: String,
             _arguments: Option<Arguments>,
-            _task: Option<TaskMetadata>,
         ) -> Result<CallToolResponse> {
             let params = ElicitRequestParams::Form(ElicitRequestFormParams {
                 mode: None,
@@ -48,7 +47,6 @@ mod tests {
                     properties: HashMap::new(),
                     required: None,
                 },
-                task: None,
                 _meta: None,
             });
             let result = context.elicit(params).await?;

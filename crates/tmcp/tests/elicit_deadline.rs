@@ -10,7 +10,7 @@ mod tests {
         Arguments, ClientCtx, ClientHandler, Error, Result, ServerCtx, ServerHandler,
         schema::{
             CallToolResponse, CallToolResult, ElicitAction, ElicitRequestFormParams,
-            ElicitRequestParams, ElicitResult, ElicitSchema, ServerDescription, TaskMetadata,
+            ElicitRequestParams, ElicitResult, ElicitSchema, ServerDescription,
         },
         testutils::connected_client_and_server_with_conn,
     };
@@ -30,7 +30,6 @@ mod tests {
                 properties: HashMap::new(),
                 required: None,
             },
-            task: None,
             _meta: None,
         })
     }
@@ -55,7 +54,6 @@ mod tests {
             context: &ServerCtx,
             name: String,
             _arguments: Option<Arguments>,
-            _task: Option<TaskMetadata>,
         ) -> Result<CallToolResponse> {
             let result = match deadline(&name) {
                 Some(deadline) => context.elicit_with_timeout(params(), deadline).await,

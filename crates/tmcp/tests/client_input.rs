@@ -11,7 +11,7 @@ mod tests {
         Arguments, Client, ClientCtx, ClientHandler, Error, Result, Server, ServerCtx,
         ServerHandle, ServerHandler,
         schema::{
-            self, CallToolResponse, CallToolResult, ClientCapabilities, CreateMessageParams,
+            CallToolResponse, CallToolResult, ClientCapabilities, CreateMessageParams,
             CreateMessageResult, ElicitRequestFormParams, ElicitRequestParams, ElicitResult,
             ElicitSchema, ElicitValue, InputRequiredResult, ListRootsResult, ProtocolVersion,
             ServerDescription, SupportedProtocolVersions,
@@ -31,7 +31,6 @@ mod tests {
                 properties: HashMap::new(),
                 required: None,
             },
-            task: None,
             _meta: None,
         })
     }
@@ -65,7 +64,6 @@ mod tests {
             ctx: &ServerCtx,
             name: String,
             _arguments: Option<Arguments>,
-            _task: Option<schema::TaskMetadata>,
         ) -> Result<CallToolResponse> {
             let text = match name.as_str() {
                 // Held handler: the ask waits for the answer.

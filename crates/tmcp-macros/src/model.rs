@@ -21,8 +21,6 @@ pub struct ToolMethod {
     pub docs: String,
     /// Whether the tool expects a ServerCtx parameter.
     pub has_ctx: bool,
-    /// Whether the tool expects task metadata.
-    pub task_param: TaskParamKind,
     /// Parameter type metadata for the tool method.
     pub params_kind: ParamsKind,
     /// Tool return type kind for call routing.
@@ -80,7 +78,8 @@ pub enum ParamsKind {
 pub enum ToolReturnKind {
     /// Tool returns `Result<CallToolResult>` (tmcp::Result).
     CallResult,
-    /// Tool returns `Result<CreateTaskResult>` (tmcp::Result).
+    /// Tool returns `Result<CreateTaskResult>` (tmcp::Result): it always
+    /// answers with a task, and needs a client that accepts tasks.
     TaskResult,
     /// Tool returns `Result<CallToolResponse>` (tmcp::Result).
     CallResponse,
@@ -89,17 +88,6 @@ pub enum ToolReturnKind {
         /// Optional output type for `ToolResult<T>`.
         output: Box<Option<syn::Type>>,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// Task metadata parameter shape for a tool method.
-pub enum TaskParamKind {
-    /// The method does not receive task metadata.
-    None,
-    /// The method receives `TaskMetadata` and requires task metadata.
-    Required,
-    /// The method receives `Option<TaskMetadata>`.
-    Optional,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -115,8 +103,6 @@ pub struct ToolAttrs {
     pub idempotent: Option<bool>,
     /// Whether the tool can access open-world resources.
     pub open_world: Option<bool>,
-    /// Task support requirements for the tool.
-    pub task_support: Option<ToolTaskSupport>,
     /// Optional output schema override.
     pub output_schema: Option<syn::Type>,
     /// Optional expression that supplies the description in place of the doc
@@ -150,17 +136,6 @@ pub struct GroupMeta {
     pub on_deactivate: Option<syn::Ident>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// Whether task support is forbidden, optional, or required.
-pub enum ToolTaskSupport {
-    /// Task metadata must not be provided.
-    Forbidden,
-    /// Task metadata may be provided.
-    Optional,
-    /// Task metadata must be provided.
-    Required,
-}
-
 #[derive(Debug)]
 /// Summary of the server impl block and its tool methods.
 pub struct ServerInfo {
@@ -188,6 +163,8 @@ pub enum ForwarderParam {
     Str(&'static str),
     /// An `Option<Cursor>` pagination cursor.
     Cursor,
+    /// The `InputResponses` of a `tasks/update`.
+    InputResponses,
 }
 
 /// Capability advertisement implied by configuring a forwarder.
@@ -201,10 +178,8 @@ pub enum ForwarderCap {
         /// notifications.
         list_changed: bool,
     },
-    /// The forwarder implies the `tasks/list` capability.
-    TasksList,
-    /// The forwarder implies the `tasks/cancel` capability.
-    TasksCancel,
+    /// The forwarder implies the Tasks extension.
+    Tasks,
 }
 
 /// Specification of one `*_fn` forwarder argument of `#[mcp_server]`.
@@ -261,29 +236,26 @@ pub const FORWARDERS: &[ForwarderSpec] = &[
         arg: "get_task_fn",
         trait_method: "get_task",
         params: &[ForwarderParam::Ctx, ForwarderParam::Str("task_id")],
-        payload: Some("GetTaskResult"),
-        cap: ForwarderCap::None,
+        payload: Some("DetailedTask"),
+        cap: ForwarderCap::Tasks,
     },
     ForwarderSpec {
-        arg: "get_task_payload_fn",
-        trait_method: "get_task_payload",
-        params: &[ForwarderParam::Ctx, ForwarderParam::Str("task_id")],
-        payload: Some("GetTaskPayloadResult"),
-        cap: ForwarderCap::None,
-    },
-    ForwarderSpec {
-        arg: "list_tasks_fn",
-        trait_method: "list_tasks",
-        params: &[ForwarderParam::Ctx, ForwarderParam::Cursor],
-        payload: Some("ListTasksResult"),
-        cap: ForwarderCap::TasksList,
+        arg: "update_task_fn",
+        trait_method: "update_task",
+        params: &[
+            ForwarderParam::Ctx,
+            ForwarderParam::Str("task_id"),
+            ForwarderParam::InputResponses,
+        ],
+        payload: None,
+        cap: ForwarderCap::Tasks,
     },
     ForwarderSpec {
         arg: "cancel_task_fn",
         trait_method: "cancel_task",
         params: &[ForwarderParam::Ctx, ForwarderParam::Str("task_id")],
-        payload: Some("CancelTaskResult"),
-        cap: ForwarderCap::TasksCancel,
+        payload: None,
+        cap: ForwarderCap::Tasks,
     },
 ];
 
@@ -478,17 +450,10 @@ impl ServerMacroArgs {
         })
     }
 
-    /// Return true if the `tasks/list` capability should be advertised.
-    pub fn tasks_list(&self) -> bool {
+    /// Return true if the Tasks extension should be declared.
+    pub fn tasks(&self) -> bool {
         self.forwarders
             .iter()
-            .any(|binding| binding.spec.cap == ForwarderCap::TasksList)
-    }
-
-    /// Return true if the `tasks/cancel` capability should be advertised.
-    pub fn tasks_cancel(&self) -> bool {
-        self.forwarders
-            .iter()
-            .any(|binding| binding.spec.cap == ForwarderCap::TasksCancel)
+            .any(|binding| binding.spec.cap == ForwarderCap::Tasks)
     }
 }

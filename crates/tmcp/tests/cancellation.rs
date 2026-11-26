@@ -38,7 +38,7 @@ mod tests {
 
         let result = client
             .request_with_timeout::<schema::CallToolResponse>(
-                schema::ClientRequest::call_tool("wait_for_cancel", None, None),
+                schema::ClientRequest::call_tool("wait_for_cancel", None),
                 Duration::from_secs(1),
             )
             .await;
@@ -72,7 +72,6 @@ mod tests {
             ctx: &ServerCtx,
             _name: String,
             _arguments: Option<tmcp::Arguments>,
-            _task: Option<schema::TaskMetadata>,
         ) -> Result<schema::CallToolResponse> {
             ctx.cancelled().await;
             self.observed.notify_one();

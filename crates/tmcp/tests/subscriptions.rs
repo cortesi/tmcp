@@ -33,7 +33,6 @@ mod tests {
             ctx: &ServerCtx,
             _name: String,
             _arguments: Option<Arguments>,
-            _task: Option<schema::TaskMetadata>,
         ) -> Result<CallToolResponse> {
             ctx.notify(ServerNotification::prompt_list_changed())?;
             ctx.notify(ServerNotification::resource_updated("file:///b"))?;

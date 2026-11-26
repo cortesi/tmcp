@@ -108,7 +108,6 @@ impl ServerHandler for ClientCallsServer {
         context: &ServerCtx,
         name: String,
         arguments: Option<Arguments>,
-        _task: Option<schema::TaskMetadata>,
     ) -> Result<schema::CallToolResponse> {
         let result = match name.as_str() {
             "ping_client" => {

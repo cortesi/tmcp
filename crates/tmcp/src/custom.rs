@@ -122,14 +122,7 @@ impl CustomRequest {
 pub fn is_server_request_method(method: &str) -> bool {
     matches!(
         method,
-        "ping"
-            | "sampling/createMessage"
-            | "roots/list"
-            | "elicitation/create"
-            | "tasks/get"
-            | "tasks/result"
-            | "tasks/list"
-            | "tasks/cancel"
+        "ping" | "sampling/createMessage" | "roots/list" | "elicitation/create"
     )
 }
 
@@ -154,10 +147,8 @@ pub fn is_client_request_method(method: &str) -> bool {
             | "tools/call"
             | "tools/list"
             | "tasks/get"
-            | "tasks/result"
-            | "tasks/list"
-            | "tasks/cancel"
             | "tasks/update"
+            | "tasks/cancel"
     )
 }
 
@@ -214,10 +205,6 @@ mod tests {
             ServerRequest::create_message(CreateMessageParams::user_message("hi")),
             ServerRequest::list_roots(),
             ServerRequest::elicit(elicit),
-            ServerRequest::get_task("t"),
-            ServerRequest::get_task_payload("t"),
-            ServerRequest::list_tasks(None),
-            ServerRequest::cancel_task("t"),
         ];
         for request in requests {
             assert!(is_server_request_method(request.method()));

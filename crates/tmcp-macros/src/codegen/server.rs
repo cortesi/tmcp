@@ -10,7 +10,7 @@ use crate::{
         build_tool_expr, delegated_descriptor_path, generate_tool_call_arm, tool_schema_expr,
         with_tool_state_param,
     },
-    model::{ForwarderParam, ServerInfo, ServerMacroArgs, ToolTaskSupport},
+    model::{ForwarderParam, ServerInfo, ServerMacroArgs},
     parse::{generic_param_idents, tokens_mention_ident},
 };
 
@@ -40,7 +40,7 @@ pub fn generate_call_tool(info: &ServerInfo, args: &ServerMacroArgs) -> TokenStr
                         return Ok(::tmcp::schema::CallToolResponse::Result(result));
                     }
                 };
-                #descriptor::call(state, context, arguments, task).await
+                #descriptor::call(state, context, arguments).await
             }
         }
     });
@@ -59,7 +59,6 @@ pub fn generate_call_tool(info: &ServerInfo, args: &ServerMacroArgs) -> TokenStr
                     context,
                     &name,
                     arguments,
-                    task,
                 )
                 .await;
             }
@@ -72,9 +71,7 @@ pub fn generate_call_tool(info: &ServerInfo, args: &ServerMacroArgs) -> TokenStr
             context: &::tmcp::ServerCtx,
             name: String,
             arguments: Option<::tmcp::Arguments>,
-            task: Option<::tmcp::schema::TaskMetadata>,
         ) -> ::tmcp::Result<::tmcp::schema::CallToolResponse> {
-            let _ = &task;
             match name.as_str() {
                 #(#tool_matches)*
                 #(#delegated_matches)*
@@ -170,16 +167,6 @@ pub fn generate_list_tools(info: &ServerInfo, args: &ServerMacroArgs) -> TokenSt
     }
 }
 
-/// Determine if task-augmented tool calls should be advertised.
-fn local_tools_support_tasks(info: &ServerInfo) -> bool {
-    info.tools.iter().any(|tool| {
-        matches!(
-            tool.attrs.task_support,
-            Some(ToolTaskSupport::Optional | ToolTaskSupport::Required)
-        )
-    })
-}
-
 /// How the generated initializer should advertise tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToolCapability {
@@ -268,36 +255,13 @@ fn generate_default_describe(
         quote! {}
     };
 
-    let delegated_task_support = args.tools.iter().map(|path| {
-        let descriptor = delegated_descriptor_path(path);
-        quote! { #descriptor::SUPPORTS_TASKS }
-    });
-    let group_task_support = args.tool_groups.iter().map(|group| {
-        quote! { <#group as ::tmcp::ToolGroup>::supports_tasks() }
-    });
-    let local_task_support = local_tools_support_tasks(info);
-    let task_tools_call_setter = if args.tools.is_empty() && args.tool_groups.is_empty() {
-        if local_task_support {
-            quote! { init = init.with_task_tools_call(); }
-        } else {
-            quote! {}
-        }
-    } else {
+    let tasks_setter = if args.tasks() {
         quote! {
-            if #local_task_support #( || #delegated_task_support )* #( || #group_task_support )* {
-                init = init.with_task_tools_call();
-            }
+            init = init.with_extension(
+                ::tmcp::schema::TASKS_EXTENSION,
+                ::tmcp::__private::serde_json::json!({}),
+            );
         }
-    };
-
-    let task_list_setter = if args.tasks_list() {
-        quote! { init = init.with_tasks_list(); }
-    } else {
-        quote! {}
-    };
-
-    let task_cancel_setter = if args.tasks_cancel() {
-        quote! { init = init.with_tasks_cancel(); }
     } else {
         quote! {}
     };
@@ -312,9 +276,7 @@ fn generate_default_describe(
                 .with_version(#version_expr);
             #tools_capability_setter
             #resources_capability_setter
-            #task_tools_call_setter
-            #task_list_setter
-            #task_cancel_setter
+            #tasks_setter
             #instructions_setter
             Ok(init)
         }
@@ -347,6 +309,10 @@ pub fn generate_server_forwarders(args: &ServerMacroArgs) -> TokenStream {
                 ForwarderParam::Cursor => {
                     param_decls.push(quote! { cursor: Option<::tmcp::schema::Cursor> });
                     forwarded.push(quote! { cursor });
+                }
+                ForwarderParam::InputResponses => {
+                    param_decls.push(quote! { input_responses: ::tmcp::schema::InputResponses });
+                    forwarded.push(quote! { input_responses });
                 }
             }
         }

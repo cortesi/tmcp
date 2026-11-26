@@ -132,7 +132,7 @@ pub fn is_cacheable_method(method: &str) -> bool {
 /// The projection adds `resultType: "complete"` when the result has no type,
 /// the cache hints of a cacheable complete result that has none, and the
 /// server software under `_meta` when `server_info` is given and the result
-/// has none. It removes the fields that only legacy revisions define.
+/// has none.
 pub fn project_modern_result(
     method: &str,
     result: &mut Value,
@@ -165,13 +165,6 @@ pub fn project_modern_result(
             .or_insert_with(|| Value::Object(Map::new()));
         if let Some(meta) = meta.as_object_mut() {
             meta.entry(META_SERVER_INFO).or_insert(info);
-        }
-    }
-    if method == "tools/list"
-        && let Some(tools) = object.get_mut("tools").and_then(Value::as_array_mut)
-    {
-        for tool in tools.iter_mut().filter_map(Value::as_object_mut) {
-            tool.remove("execution");
         }
     }
 }
@@ -238,8 +231,7 @@ mod tests {
 
     #[test]
     fn modern_projection_adds_type_cache_hints_and_server_info() {
-        let mut result =
-            json!({"tools": [{"name": "a", "execution": {"taskSupport": "optional"}}]});
+        let mut result = json!({"tools": [{"name": "a"}]});
         let info = Implementation::new("srv", "1.0");
         project_modern_result(
             "tools/list",

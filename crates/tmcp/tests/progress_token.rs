@@ -102,7 +102,6 @@ impl ServerHandler for ProgressTokenRecorder {
         ctx: &ServerCtx,
         _name: String,
         _arguments: Option<tmcp::Arguments>,
-        _task: Option<schema::TaskMetadata>,
     ) -> Result<schema::CallToolResponse> {
         if let Some(token) = ctx.progress_token().cloned()
             && let Some(tx) = self.tx.lock().expect("token recorder lock").take()

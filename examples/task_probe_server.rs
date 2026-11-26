@@ -1,25 +1,31 @@
-//! Stdio MCP server for probing task-augmented tool support.
+//! Stdio MCP server for probing support of the Tasks extension.
 //!
-//! This example is intentionally small and deterministic so MCP hosts can be
-//! checked for the complete task flow: task-augmented `tools/call`,
-//! `tasks/get`, `tasks/result`, `tasks/list`, and `tasks/cancel`.
+//! The server is small and deterministic, so that an MCP host can be checked
+//! for the whole task flow: a `tools/call` answered with a task handle, then
+//! `tasks/get` polls, an `input_required` round through `tasks/update`, and
+//! `tasks/cancel`. A client that does not declare the extension, or a legacy
+//! connection, gets the result at once instead.
+//!
+//! Run with:
+//!   cargo run --example task_probe_server -- --log /tmp/task-probe.jsonl
 
 use std::{
-    collections::BTreeMap,
-    fs::OpenOptions,
+    collections::HashMap,
+    fs::{File, OpenOptions},
     io::Write,
     path::PathBuf,
-    sync::{Mutex, MutexGuard},
+    sync::Mutex,
+    time::Duration,
 };
 
-use chrono::{SecondsFormat, Utc};
 use clap::Parser;
 use serde_json::{Value, json};
 use tmcp::{
-    Error, Result, Server, ServerCtx, mcp_server,
+    Error, Result, Server, ServerCtx, TaskHandle, TaskStore, mcp_server,
     schema::{
-        self, CallToolResult, CancelTaskResult, CreateTaskResult, GetTaskResult, ListTasksResult,
-        Task, TaskMetadata, TaskStatus,
+        CallToolResponse, CallToolResult, DetailedTask, ElicitRequestFormParams,
+        ElicitRequestParams, ElicitSchema, InputRequest, InputRequests, InputResponses,
+        ProtocolVersion, SupportedProtocolVersions,
     },
     tool_params,
 };
@@ -30,213 +36,137 @@ use tmcp::{
 struct ProbeParams {
     /// Token echoed in the final task result.
     token: String,
+    /// Ask the client to confirm before the task completes.
+    #[serde(default)]
+    confirm: bool,
 }
 
-#[derive(Debug, Clone)]
-/// Stored probe task and its final response token.
-struct TaskEntry {
-    /// Task record returned by task lifecycle methods.
-    task: Task,
-    /// Token echoed by `tasks/result`.
-    token: String,
-}
-
-#[derive(Debug, Default)]
-/// Mutable state for issued probe tasks.
-struct ProbeState {
-    /// Monotonic task id counter.
-    next_task_id: u64,
-    /// Task entries keyed by task id.
-    tasks: BTreeMap<String, TaskEntry>,
-}
-
-#[derive(Debug)]
 /// Task probe server state.
 struct TaskProbeServer {
-    /// Shared task store.
-    state: Mutex<ProbeState>,
-    /// Optional JSONL request log path.
-    log: Option<PathBuf>,
+    /// The tasks of the server.
+    tasks: TaskStore,
+    /// Optional JSONL request log.
+    log: Option<Mutex<File>>,
 }
 
 #[mcp_server(
     name = "task_probe_server",
     get_task_fn = get_task,
-    get_task_payload_fn = get_task_payload,
-    list_tasks_fn = list_tasks,
+    update_task_fn = update_task,
     cancel_task_fn = cancel_task
 )]
-/// MCP server exposing a required task probe tool.
+/// MCP server exposing a task probe tool.
 impl TaskProbeServer {
-    /// Create a task probe server.
-    fn new(log: Option<PathBuf>) -> Self {
-        Self {
-            state: Mutex::new(ProbeState::default()),
+    /// Create a task probe server that logs to `log`.
+    fn new(log: Option<&PathBuf>) -> Result<Self> {
+        let log = log
+            .map(|path| OpenOptions::new().create(true).append(true).open(path))
+            .transpose()?
+            .map(Mutex::new);
+        Ok(Self {
+            tasks: TaskStore::new().with_poll_interval(Duration::from_millis(250)),
             log,
-        }
-    }
-
-    /// Lock the task store.
-    fn lock_state(&self) -> Result<MutexGuard<'_, ProbeState>> {
-        self.state
-            .lock()
-            .map_err(|err| Error::InternalError(format!("task state lock poisoned: {err}")))
+        })
     }
 
     /// Append a JSONL event when logging is enabled.
     fn record(&self, event: &str, payload: &Value) -> Result<()> {
-        let Some(path) = &self.log else {
+        let Some(log) = &self.log else {
             return Ok(());
         };
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        serde_json::to_writer(
-            &mut file,
-            &json!({
-                "event": event,
-                "payload": payload,
-            }),
-        )?;
+        let mut file = log
+            .lock()
+            .map_err(|_| Error::InternalError("the log lock is poisoned".to_owned()))?;
+        serde_json::to_writer(&mut *file, &json!({ "event": event, "payload": payload }))?;
         writeln!(file)?;
         Ok(())
     }
 
-    /// Convert a task entry into a task result payload.
-    fn task_result_payload(entry: &TaskEntry) -> Result<schema::GetTaskPayloadResult> {
-        let result =
-            CallToolResult::new().with_text_content(format!("task-probe-ok:{}", entry.token));
-        let serde_json::Value::Object(object) = serde_json::to_value(result)? else {
-            return Err(Error::Protocol(
-                "task result payload was not an object".to_string(),
-            ));
-        };
-        Ok(schema::JSONRPCResult {
-            _meta: Some(serde_json::Map::from_iter([(
-                "io.modelcontextprotocol/related-task".to_string(),
-                json!({ "taskId": entry.task.task_id }),
-            )])),
-            other: object,
-        })
-    }
-
-    #[tool(task_support = "required")]
-    /// Creates a probe task.
-    async fn required_task_probe(
+    #[tool]
+    /// Run a probe, as a task when the client accepts tasks.
+    async fn task_probe(
         &self,
-        _context: &ServerCtx,
-        task: TaskMetadata,
+        context: &ServerCtx,
         params: ProbeParams,
-    ) -> Result<CreateTaskResult> {
+    ) -> Result<CallToolResponse> {
         self.record(
             "tools/call",
             &json!({
-                "tool": "required_task_probe",
-                "task": task,
                 "token": params.token,
+                "accepts_tasks": context.accepts_tasks(),
             }),
         )?;
-
-        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-        let mut state = self.lock_state()?;
-        state.next_task_id += 1;
-        let task_id = format!("task-probe-{}", state.next_task_id);
-        let task = Task {
-            task_id: task_id.clone(),
-            status: TaskStatus::Working,
-            status_message: Some("Probe task accepted".to_string()),
-            created_at: now.clone(),
-            last_updated_at: now,
-            ttl: task.ttl,
-            poll_interval: None,
-        };
-        let completed_task = Task {
-            status: TaskStatus::Completed,
-            status_message: Some("Probe task completed".to_string()),
-            ..task.clone()
-        };
-        state.tasks.insert(
-            task_id,
-            TaskEntry {
-                task: completed_task,
-                token: params.token,
-            },
-        );
-        Ok(CreateTaskResult {
-            task,
-            _meta: None,
-            _extra: Default::default(),
-        })
+        if !context.accepts_tasks() {
+            return Ok(CallToolResponse::result(probe_result(&params.token)));
+        }
+        let task = self
+            .tasks
+            .spawn(context, move |task| run_probe(task, params))?;
+        Ok(CallToolResponse::task(task))
     }
 
-    /// Return current task status.
-    async fn get_task(&self, _context: &ServerCtx, task_id: String) -> Result<GetTaskResult> {
+    /// Return the state of a task.
+    async fn get_task(&self, context: &ServerCtx, task_id: String) -> Result<DetailedTask> {
         self.record("tasks/get", &json!({ "taskId": task_id }))?;
-        let state = self.lock_state()?;
-        let entry = state
-            .tasks
-            .get(&task_id)
-            .ok_or_else(|| Error::InvalidParams(format!("unknown task id: {task_id}")))?;
-        Ok(GetTaskResult {
-            task: entry.task.clone(),
-            _meta: None,
-            _extra: Default::default(),
-        })
+        self.tasks.get(context, &task_id)
     }
 
-    /// Return the final task payload.
-    async fn get_task_payload(
+    /// Answer the input requests of a task.
+    async fn update_task(
         &self,
-        _context: &ServerCtx,
+        context: &ServerCtx,
         task_id: String,
-    ) -> Result<schema::GetTaskPayloadResult> {
-        self.record("tasks/result", &json!({ "taskId": task_id }))?;
-        let state = self.lock_state()?;
-        let entry = state
-            .tasks
-            .get(&task_id)
-            .ok_or_else(|| Error::InvalidParams(format!("unknown task id: {task_id}")))?;
-        Self::task_result_payload(entry)
+        input_responses: InputResponses,
+    ) -> Result<()> {
+        self.record(
+            "tasks/update",
+            &json!({ "taskId": task_id, "inputResponses": input_responses }),
+        )?;
+        self.tasks.update(context, &task_id, input_responses)
     }
 
-    /// List all known probe tasks.
-    async fn list_tasks(
-        &self,
-        _context: &ServerCtx,
-        _cursor: Option<schema::Cursor>,
-    ) -> Result<ListTasksResult> {
-        self.record("tasks/list", &json!({}))?;
-        let state = self.lock_state()?;
-        Ok(ListTasksResult::new().with_tasks(
-            state
-                .tasks
-                .values()
-                .map(|entry| entry.task.clone())
-                .collect::<Vec<_>>(),
-        ))
-    }
-
-    /// Mark a probe task as cancelled.
-    async fn cancel_task(&self, _context: &ServerCtx, task_id: String) -> Result<CancelTaskResult> {
+    /// Cancel a task.
+    async fn cancel_task(&self, context: &ServerCtx, task_id: String) -> Result<()> {
         self.record("tasks/cancel", &json!({ "taskId": task_id }))?;
-        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-        let mut state = self.lock_state()?;
-        let entry = state
-            .tasks
-            .get_mut(&task_id)
-            .ok_or_else(|| Error::InvalidParams(format!("unknown task id: {task_id}")))?;
-        entry.task.status = TaskStatus::Cancelled;
-        entry.task.status_message = Some("Probe task cancelled".to_string());
-        entry.task.last_updated_at = now;
-        Ok(CancelTaskResult {
-            task: entry.task.clone(),
-            _meta: None,
-            _extra: Default::default(),
-        })
+        self.tasks.cancel(context, &task_id)
     }
+}
+
+/// Run the work of one probe task.
+async fn run_probe(task: TaskHandle, params: ProbeParams) -> Result<CallToolResult> {
+    task.set_status_message("Probe task accepted");
+    if params.confirm {
+        let confirm = ElicitRequestParams::Form(ElicitRequestFormParams {
+            mode: None,
+            message: format!("Complete probe {}?", params.token),
+            requested_schema: ElicitSchema {
+                schema: None,
+                schema_type: "object".to_owned(),
+                properties: HashMap::new(),
+                required: None,
+            },
+            _meta: None,
+        });
+        let mut requests = InputRequests::default();
+        requests.insert("confirm", InputRequest::Elicit(Box::new(confirm)));
+        let answers = task.ask(requests).await?;
+        if answers.get::<Value>("confirm").is_none() {
+            return Err(Error::InvalidParams(
+                "the probe was not confirmed".to_owned(),
+            ));
+        }
+    }
+    Ok(probe_result(&params.token))
+}
+
+/// Return the final result of a probe.
+fn probe_result(token: &str) -> CallToolResult {
+    CallToolResult::new().with_text_content(format!("task-probe-ok:{token}"))
 }
 
 #[derive(Parser)]
 #[command(name = "task_probe_server")]
-#[command(about = "Stdio MCP server for probing task-augmented tool support")]
+#[command(about = "Stdio MCP server for probing support of the Tasks extension")]
 /// CLI options for the task probe server.
 struct Cli {
     /// Optional JSONL file recording task-related requests.
@@ -247,7 +177,15 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    Server::new(move || TaskProbeServer::new(cli.log.clone()))
+    // Open the log once, so a bad path fails at start.
+    TaskProbeServer::new(cli.log.as_ref())?;
+    let versions = SupportedProtocolVersions::new([
+        ProtocolVersion::V2026_07_28,
+        ProtocolVersion::V2025_11_25,
+    ])
+    .map_err(|error| Error::InvalidConfiguration(error.to_string()))?;
+    Server::new(move || TaskProbeServer::new(cli.log.as_ref()).expect("the log opened at start"))
+        .with_protocol_versions(versions)
         .serve_stdio()
         .await
 }

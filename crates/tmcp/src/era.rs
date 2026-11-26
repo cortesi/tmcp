@@ -129,14 +129,16 @@ fn legacy_only_method(method: &str) -> bool {
             | "logging/setLevel"
             | "resources/subscribe"
             | "resources/unsubscribe"
-            | "tasks/result"
-            | "tasks/list"
     )
 }
 
-/// Methods that exist only in the modern era.
+/// Methods that exist only in the modern era. The task methods belong to
+/// the Tasks extension, which is modern only.
 fn modern_only_method(method: &str) -> bool {
-    matches!(method, "server/discover" | "subscriptions/listen")
+    matches!(
+        method,
+        "server/discover" | "subscriptions/listen" | "tasks/get" | "tasks/update" | "tasks/cancel"
+    )
 }
 
 /// Route one request of a connection.

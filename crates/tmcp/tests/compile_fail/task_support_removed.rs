@@ -1,4 +1,4 @@
-//! task_support = "optional"/"required" needs a task metadata parameter.
+//! task_support was removed: a tool answers with a task by returning one.
 #![allow(unused_imports)]
 use tmcp::{Result, mcp_server, schema::CallToolResult, tool};
 

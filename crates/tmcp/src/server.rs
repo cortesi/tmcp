@@ -42,6 +42,7 @@ use crate::{
     request_handler::RequestHandler,
     schema::*,
     subscriptions::{self, SubscriptionHub, SubscriptionSink},
+    tasks::missing_tasks_extension,
     transport::{GenericDuplex, StdioTransport, StreamTransport, Transport},
 };
 
@@ -868,7 +869,8 @@ fn notification_permitted(
             .and_then(|c| c.list_changed)
             .unwrap_or(false),
         ServerNotification::ElicitationComplete { .. } => true,
-        ServerNotification::TaskStatus { .. } => caps.tasks.is_some(),
+        // The Tasks extension is modern only.
+        ServerNotification::TaskStatus { .. } => false,
         ServerNotification::SubscriptionsAcknowledged { .. } => false,
         ServerNotification::Progress { .. } | ServerNotification::Cancelled { .. } => true,
     }
@@ -947,9 +949,6 @@ pub struct ModernEndpoint {
     handler: Arc<dyn ServerHandler>,
     /// The dispatch state that the requests share.
     dispatch: Arc<Dispatch>,
-    /// The header parameters of each tool that a call has looked up. A
-    /// change of the tool list clears it.
-    header_params: StdMutex<HashMap<String, Arc<[HeaderParam]>>>,
 }
 
 impl ModernEndpoint {
@@ -958,7 +957,6 @@ impl ModernEndpoint {
         Self {
             handler: Arc::from((server.connection_factory)()),
             dispatch: Arc::new(Dispatch::new(server)),
-            header_params: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -993,7 +991,13 @@ impl ModernEndpoint {
         cancel: CancellationToken,
         notifications: mpsc::Sender<ServerNotification>,
     ) -> JSONRPCResponse {
+        // A context of this endpoint outlives its POST when a handler keeps
+        // it, as a task does: server-wide notifications go to the hub.
+        let dispatch = Arc::clone(&self.dispatch);
         let context = ServerCtx::notification_only(notifications)
+            .with_broadcast(Arc::new(move |notification| {
+                dispatch.route(notification);
+            }))
             .with_extensions(extensions)
             .for_request(request.id.clone(), cancel)
             .with_request_context(request_context);
@@ -1053,6 +1057,7 @@ impl ModernEndpoint {
         context: &ServerCtx,
     ) -> Result<Option<Arc<[HeaderParam]>>> {
         if let Some(params) = self
+            .dispatch
             .header_params
             .lock()
             .expect("the header parameter cache is not poisoned")
@@ -1071,7 +1076,8 @@ impl ModernEndpoint {
                         Arc::from([])
                     }
                 };
-                self.header_params
+                self.dispatch
+                    .header_params
                     .lock()
                     .expect("the header parameter cache is not poisoned")
                     .insert(name.to_owned(), Arc::clone(&params));
@@ -1089,13 +1095,7 @@ impl ModernEndpoint {
     /// for the stream that carries it: an acknowledgment opens its
     /// subscription and goes to its own stream.
     pub fn route_notification(&self, notification: &ServerNotification) -> Vec<ServerNotification> {
-        if matches!(notification, ServerNotification::ToolListChanged { .. }) {
-            self.header_params
-                .lock()
-                .expect("the header parameter cache is not poisoned")
-                .clear();
-        }
-        self.dispatch.hub.route(notification)
+        self.dispatch.route(notification)
     }
 }
 
@@ -1121,6 +1121,9 @@ struct Dispatch {
     held: HeldTable,
     /// The open subscriptions of modern clients.
     hub: SubscriptionHub,
+    /// The header parameters of each tool that a modern HTTP call has looked
+    /// up. A change of the tool list clears it.
+    header_params: StdMutex<HashMap<String, Arc<[HeaderParam]>>>,
 }
 
 impl Dispatch {
@@ -1132,7 +1135,20 @@ impl Dispatch {
             server_info: OnceCell::new(),
             held: HeldTable::new(),
             hub: SubscriptionHub::default(),
+            header_params: StdMutex::new(HashMap::new()),
         }
+    }
+
+    /// Route a server-wide notification to the open subscriptions, and
+    /// return the copies for the stream that carries it.
+    fn route(&self, notification: &ServerNotification) -> Vec<ServerNotification> {
+        if matches!(notification, ServerNotification::ToolListChanged { .. }) {
+            self.header_params
+                .lock()
+                .expect("the header parameter cache is not poisoned")
+                .clear();
+        }
+        self.hub.route(notification)
     }
 
     /// Return the server software for modern results, from `describe` on
@@ -1405,6 +1421,14 @@ async fn dispatch_request(
             }
             Era::Legacy => legacy_rounds(connection.as_ref(), client_request, context).await,
         },
+        Ok(
+            client_request @ (ClientRequest::GetTask { .. }
+            | ClientRequest::UpdateTask { .. }
+            | ClientRequest::CancelTask { .. }),
+        ) => match require_tasks_extension(context) {
+            Ok(()) => connection.handle_request(context, client_request).await,
+            Err(error) => Err(error),
+        },
         Ok(client_request) => connection.handle_request(context, client_request).await,
         Err(Error::MethodNotFound(_)) if !custom::is_client_request_method(&method) => {
             custom_request(connection.as_ref(), context, &method, params_map).await
@@ -1415,8 +1439,29 @@ async fn dispatch_request(
         Era::Modern => dispatch.server_info(connection.as_ref(), context).await,
         Era::Legacy => None,
     };
+    let result = result.and_then(|value| refuse_unwanted_task(context, value));
     let result = finish_result(era, &method, result, server_info, dispatch.cache);
     jsonrpc_response_in(era, id, result)
+}
+
+/// Check that the client of the current request declared the Tasks
+/// extension.
+fn require_tasks_extension(context: &ServerCtx) -> Result<()> {
+    if context.client_supports_extension(TASKS_EXTENSION) {
+        Ok(())
+    } else {
+        Err(missing_tasks_extension())
+    }
+}
+
+/// Refuse a task handle for a request that cannot receive one: a legacy
+/// request, or a modern one whose client did not declare the Tasks
+/// extension. A server must never send a task to such a client.
+fn refuse_unwanted_task(context: &ServerCtx, result: Value) -> Result<Value> {
+    if ResultType::of(&result) == ResultType::Task && !context.accepts_tasks() {
+        return Err(missing_tasks_extension());
+    }
+    Ok(result)
 }
 
 /// Serve one `subscriptions/listen` request.
@@ -1435,6 +1480,13 @@ async fn listen<H: ServerHandler + ?Sized>(
         .request_id()
         .cloned()
         .expect("a dispatched request has an ID");
+    if requested
+        .task_ids
+        .as_ref()
+        .is_some_and(|ids| !ids.is_empty())
+    {
+        require_tasks_extension(context)?;
+    }
     let description = connection.describe(context).await?;
     let accepted = subscriptions::accept(requested, &description.capabilities);
     let follows_resources = accepted.resource_subscriptions.is_some();

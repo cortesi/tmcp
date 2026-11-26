@@ -1,142 +1,136 @@
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+//! The types of the Tasks extension (`io.modelcontextprotocol/tasks`).
+//!
+//! A server that runs a request for a long time answers it with a task
+//! handle instead of a result, when the client declared the extension on the
+//! request. The client then polls `tasks/get`, answers input requests through
+//! `tasks/update`, and may cancel the task with `tasks/cancel`. The extension
+//! is modern only: a legacy connection never receives a task.
 
-use super::{JSONRPCResult, PaginatedResult};
-use crate::macros::{with_meta, with_open_meta};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use super::{ErrorObject, InputRequests, ResultType};
+use crate::macros::with_open_meta;
+
+/// The identifier of the Tasks extension, for capability declarations.
+pub const TASKS_EXTENSION: &str = "io.modelcontextprotocol/tasks";
 
 /// The status of a task.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
-    /// The task is executing.
+    /// The request is in progress.
     Working,
-    /// The task is waiting for additional input.
+    /// The task waits for the client to answer its input requests.
     InputRequired,
-    /// The task finished successfully.
+    /// The request finished, and the task holds its result.
     Completed,
-    /// The task finished with an error.
+    /// The request failed with a JSON-RPC error, which the task holds.
     Failed,
-    /// The task was cancelled before completion.
+    /// The task was cancelled before it finished.
     Cancelled,
 }
 
-/// Metadata for augmenting a request with task execution.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct TaskMetadata {
-    /// Requested duration in milliseconds to retain task from creation.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ttl: Option<u64>,
+impl TaskStatus {
+    /// Return whether the status is final: completed, failed, or cancelled.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
 }
 
-/// Data associated with a task.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+/// The state that every task carries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
-    /// The task identifier.
+    /// The identifier of the task. It is unguessable: a server may treat it
+    /// as a bearer token for the task's state.
     #[serde(rename = "taskId")]
     pub task_id: String,
-    /// Current task state.
+    /// The current status.
     pub status: TaskStatus,
-    /// Optional human-readable message describing the current task state.
+    /// A human-readable message about the current status.
     #[serde(rename = "statusMessage", skip_serializing_if = "Option::is_none")]
     pub status_message: Option<String>,
-    /// ISO 8601 timestamp when the task was created.
+    /// When the task was created, in ISO 8601.
     #[serde(rename = "createdAt")]
     pub created_at: String,
-    /// ISO 8601 timestamp when the task was last updated.
+    /// When the task last changed, in ISO 8601.
     #[serde(rename = "lastUpdatedAt")]
     pub last_updated_at: String,
-    /// Actual retention duration from creation in milliseconds, null for
-    /// unlimited.
-    pub ttl: Option<u64>,
-    /// Suggested polling interval in milliseconds.
-    #[serde(rename = "pollInterval", skip_serializing_if = "Option::is_none")]
-    pub poll_interval: Option<u64>,
+    /// How long after its creation the server keeps the task, in
+    /// milliseconds; `None` for no limit.
+    #[serde(rename = "ttlMs")]
+    pub ttl_ms: Option<u64>,
+    /// The suggested interval between polls, in milliseconds.
+    #[serde(rename = "pollIntervalMs", skip_serializing_if = "Option::is_none")]
+    pub poll_interval_ms: Option<u64>,
 }
 
-/// A response to a task-augmented request.
+/// A task with the details of its status: the outstanding input requests of
+/// an `input_required` task, the result of a `completed` task, or the error
+/// of a `failed` task.
+///
+/// It is the result of `tasks/get` and the params of `notifications/tasks`,
+/// which carries the full state of a task whose status changed.
+#[with_open_meta]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetailedTask {
+    /// The state of the task.
+    #[serde(flatten)]
+    pub task: Task,
+    /// The requests that the client must answer through `tasks/update`,
+    /// when the task is `input_required`.
+    #[serde(rename = "inputRequests", skip_serializing_if = "Option::is_none")]
+    pub input_requests: Option<InputRequests>,
+    /// The result that the request would have returned, when the task is
+    /// `completed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Map<String, Value>>,
+    /// The JSON-RPC error of the request, when the task is `failed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorObject>,
+}
+
+impl DetailedTask {
+    /// Return a task with no details beyond its state.
+    pub fn new(task: Task) -> Self {
+        Self {
+            task,
+            input_requests: None,
+            result: None,
+            error: None,
+            _meta: None,
+            _extra: Default::default(),
+        }
+    }
+}
+
+/// The result that answers a request with a task handle.
 #[with_open_meta]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateTaskResult {
-    /// The task created for the request.
-    pub task: Task,
-}
-
-/// The response to a tasks/get request.
-#[with_open_meta]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GetTaskResult {
-    /// The current state of the task.
+    /// Always `task`.
+    #[serde(rename = "resultType", default = "task_result_type")]
+    pub result_type: ResultType,
+    /// The state of the new task.
     #[serde(flatten)]
     pub task: Task,
 }
 
-/// The response to a tasks/result request.
-pub type GetTaskPayloadResult = JSONRPCResult;
-
-/// The response to a tasks/cancel request.
-#[with_open_meta]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CancelTaskResult {
-    /// The state of the task after cancellation.
-    #[serde(flatten)]
-    pub task: Task,
+/// The result type of a task handle.
+fn task_result_type() -> ResultType {
+    ResultType::Task
 }
 
-/// The response to a tasks/list request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ListTasksResult {
-    /// Pagination state for the listing.
-    #[serde(flatten)]
-    pub page: PaginatedResult,
-    /// Tasks returned in this page.
-    pub tasks: Vec<Task>,
-}
-
-impl ListTasksResult {
-    /// Create an empty task list.
-    pub fn new() -> Self {
+impl CreateTaskResult {
+    /// Return the handle of `task`.
+    pub fn new(task: Task) -> Self {
         Self {
-            page: PaginatedResult {
-                next_cursor: None,
-                _meta: None,
-                _extra: Default::default(),
-            },
-            tasks: Vec::new(),
+            result_type: ResultType::Task,
+            task,
+            _meta: None,
+            _extra: Default::default(),
         }
     }
-
-    /// Add a task to the result list.
-    pub fn with_task(mut self, task: Task) -> Self {
-        self.tasks.push(task);
-        self
-    }
-
-    /// Add multiple tasks to the result list.
-    pub fn with_tasks(mut self, tasks: impl IntoIterator<Item = Task>) -> Self {
-        self.tasks.extend(tasks);
-        self
-    }
-
-    /// Set the pagination cursor for the next page.
-    pub fn with_cursor(mut self, cursor: impl Into<super::Cursor>) -> Self {
-        self.page.next_cursor = Some(cursor.into());
-        self
-    }
-}
-
-impl Default for ListTasksResult {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Parameters for a `notifications/tasks/status` notification.
-#[with_meta]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TaskStatusNotificationParams {
-    /// The task whose status changed.
-    #[serde(flatten)]
-    pub task: Task,
 }
 
 #[cfg(test)]
@@ -146,28 +140,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn task_status_notification_params_round_trip_without_duplicate_keys() {
+    fn task_shapes_match_the_extension() {
         let wire = json!({
-            "taskId": "task-1",
+            "resultType": "task",
+            "taskId": "t1",
             "status": "working",
-            "createdAt": "2025-01-01T00:00:00Z",
-            "lastUpdatedAt": "2025-01-01T00:00:01Z",
-            "ttl": null,
-            "_meta": {"k": "v"},
+            "createdAt": "2026-01-01T00:00:00Z",
+            "lastUpdatedAt": "2026-01-01T00:00:00Z",
+            "ttlMs": null,
+            "pollIntervalMs": 500
         });
-        let params: TaskStatusNotificationParams = serde_json::from_value(wire.clone()).unwrap();
-        assert_eq!(params.task.task_id, "task-1");
-        assert!(matches!(params.task.status, TaskStatus::Working));
+        let created: CreateTaskResult = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(created.result_type, ResultType::Task);
+        assert_eq!(serde_json::to_value(&created).unwrap(), wire);
 
-        let out = serde_json::to_string(&params).unwrap();
-        for key in ["taskId", "status", "createdAt", "lastUpdatedAt", "ttl"] {
-            assert_eq!(
-                out.matches(&format!("\"{key}\"")).count(),
-                1,
-                "key {key} must appear exactly once in {out}"
-            );
-        }
-        let reparsed: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(reparsed, wire);
+        let completed = json!({
+            "taskId": "t1",
+            "status": "completed",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "lastUpdatedAt": "2026-01-01T00:00:01Z",
+            "ttlMs": 60000,
+            "result": {"content": []}
+        });
+        let task: DetailedTask = serde_json::from_value(completed.clone()).unwrap();
+        assert_eq!(task.task.status, TaskStatus::Completed);
+        assert!(task.task.status.is_terminal());
+        assert_eq!(serde_json::to_value(&task).unwrap(), completed);
     }
 }

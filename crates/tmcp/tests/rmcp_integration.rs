@@ -56,7 +56,6 @@ mod tests {
             _context: &ServerCtx,
             name: String,
             arguments: Option<Arguments>,
-            _task: Option<TaskMetadata>,
         ) -> Result<CallToolResponse> {
             if name != "echo" {
                 return Err(Error::ToolNotFound(name));

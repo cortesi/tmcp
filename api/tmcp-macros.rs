@@ -35,16 +35,18 @@
 //!   method
 //! - `shutdown_fn`: Forward shutdown handling to an async method
 //! - `get_task_fn`: Forward `tasks/get` to an async method
-//! - `get_task_payload_fn`: Forward `tasks/result` to an async method
-//! - `list_tasks_fn`: Forward `tasks/list` to an async method
+//! - `update_task_fn`: Forward `tasks/update` to an async method
 //! - `cancel_task_fn`: Forward `tasks/cancel` to an async method
+//!
+//! A task forwarder also declares the Tasks extension
+//! (`io.modelcontextprotocol/tasks`) in the generated description.
 //!
 //! All tool methods must be async and have one of the following signatures:
 //!
 //! ```ignore
 //! async fn tool_name(&self, context: &ServerCtx, params: ToolParams) -> Result<schema::CallToolResult>
-//! async fn task_tool(&self, context: &ServerCtx, task: schema::TaskMetadata, params: ToolParams) -> Result<schema::CreateTaskResult>
-//! async fn maybe_task_tool(&self, context: &ServerCtx, task: Option<schema::TaskMetadata>, params: ToolParams) -> Result<schema::CallToolResponse>
+//! async fn task_tool(&self, context: &ServerCtx, params: ToolParams) -> Result<schema::CreateTaskResult>
+//! async fn maybe_task_tool(&self, context: &ServerCtx, params: ToolParams) -> Result<schema::CallToolResponse>
 //! async fn tool_name(&self, context: &ServerCtx, params: ToolParams) -> ToolResult<T>
 //! async fn tool_name(&self, context: &ServerCtx) -> ToolResult<T>
 //! async fn tool_name(&self, params: ToolParams) -> ToolResult<T>
@@ -59,8 +61,12 @@
 //! Single-argument tools still default to struct-style parameters; use
 //! `#[tool(flat)]` to force flat argument handling for one-argument tools.
 //!
-//! A delegated function uses the same optional context, task, parameter, and
-//! return shapes. Its first parameter is a shared state reference. The server
+//! A tool answers with a task by returning `CreateTaskResult`, or
+//! `CallToolResponse::Task`, and only when `ServerCtx::accepts_tasks` holds;
+//! `tmcp::TaskStore::spawn` makes the task.
+//!
+//! A delegated function uses the same optional context, parameter, and return
+//! shapes. Its first parameter is a shared state reference. The server
 //! resolver receives unchanged `Option<&Arguments>` before typed decoding and
 //! returns `ToolResult<State>`. `tool_state_param = (name: Type,
 //! "Description.")` adds one required argument to each delegated tool schema.
@@ -97,7 +103,6 @@
 //! - `read_only`, `destructive`, `idempotent`, `open_world` (or `read_only =
 //!   true/false`, etc.)
 //! - `title = "..."` (tool display title)
-//! - `task_support = "forbidden" | "optional" | "required"`
 //! - `output_schema = TypeName` (explicit output schema)
 //! - `description = expr` (a description from an expression, in place of the
 //!   doc comment)
