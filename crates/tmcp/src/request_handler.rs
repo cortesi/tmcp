@@ -450,6 +450,35 @@ impl RequestHandler {
         .await
     }
 
+    /// Send a request of a client that stays open, without a deadline, and
+    /// call `before_send` with its ID before the send. Dropping the pending
+    /// response cancels the request.
+    pub(crate) async fn request_open<B>(
+        &self,
+        request: &ClientRequest,
+        before_send: B,
+    ) -> Result<(RequestId, Pending<JSONRPCResponse>)>
+    where
+        B: FnOnce(&RequestId),
+    {
+        let mut request = request_body(request)?;
+        self.apply_modern(&mut request);
+        let cancellations = self
+            .inner
+            .cancellations
+            .lock()
+            .ok()
+            .and_then(|sender| sender.clone());
+        self.send_pending_with(
+            request,
+            Some(Duration::ZERO),
+            cancellations,
+            Ok,
+            before_send,
+        )
+        .await
+    }
+
     /// Send a custom request body of a client, with the protocol fields of a
     /// modern connection, and return its id plus a future of the raw
     /// response.
@@ -501,12 +530,33 @@ impl RequestHandler {
         Res: Send + 'static,
         F: FnOnce(JSONRPCResponse) -> Result<Res> + Send + 'static,
     {
+        self.send_pending_with(request, timeout_override, cancel, finish, |_| {})
+            .await
+    }
+
+    /// Send a request body as [`Self::send_pending`] does, and call
+    /// `before_send` with its ID before the send, so that the caller can route
+    /// the messages that answer it.
+    async fn send_pending_with<Res, F, B>(
+        &self,
+        request: Request,
+        timeout_override: Option<Duration>,
+        cancel: Option<CancelSender>,
+        finish: F,
+        before_send: B,
+    ) -> Result<(RequestId, Pending<Res>)>
+    where
+        Res: Send + 'static,
+        F: FnOnce(JSONRPCResponse) -> Result<Res> + Send + 'static,
+        B: FnOnce(&RequestId),
+    {
         let timeout_ms = timeout_override.map_or_else(
             || self.inner.timeout_ms.load(Ordering::Relaxed),
             timeout_millis,
         );
         let (mut outbound, response_rx) = OutboundRequest::start(self, timeout_ms, cancel);
         let id = outbound.id.clone();
+        before_send(&id);
         outbound.send(request).await?;
         let inner = Box::pin(async move { finish(outbound.response(response_rx).await?) });
         Ok((id, Pending { inner }))

@@ -134,7 +134,7 @@ use tmcp_core::schema::{
     JSONRPCMessage, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
     ListRootsResult, ListTasksResult, ListToolsResult, LoggingLevel, ProgressToken, Prompt,
     ProtocolVersion, ReadResourceResult, Reference, RequestId, RequestMeta, Resource,
-    ResourceTemplate, ServerDescription, ServerNotification, ServerRequest,
+    ResourceTemplate, ServerDescription, ServerNotification, ServerRequest, SubscriptionFilter,
     SupportedProtocolVersions, TaskMetadata, Tool,
 };
 pub use tmcp_core::{
@@ -588,13 +588,29 @@ pub trait ServerHandler: Send + Sync {
     ) -> crate::Result<ReadResourceResult> {
     }
 
+    /// Called when the resources that the subscriptions of a modern client
+    /// follow change, with all of them.
+    ///
+    /// A server that watches its resources only while someone follows them
+    /// uses it to start and stop watching. A legacy connection calls
+    /// [`Self::subscribe_resource`] and [`Self::unsubscribe_resource`]
+    /// instead.
+    async fn resource_subscriptions_changed(
+        &self,
+        _context: &ServerCtx,
+        _uris: &[String],
+    ) -> crate::Result<()> {
+    }
+
     /// Set logging level
     async fn set_level(&self, _context: &ServerCtx, _level: LoggingLevel) -> crate::Result<()> {}
 
-    /// Subscribe to resource updates
+    /// Subscribe to resource updates. Legacy only: a modern client
+    /// subscribes with `subscriptions/listen` (see
+    /// [`Self::resource_subscriptions_changed`]).
     async fn subscribe_resource(&self, _context: &ServerCtx, _uri: String) -> crate::Result<()> {}
 
-    /// Unsubscribe from resource updates
+    /// Unsubscribe from resource updates. Legacy only.
     async fn unsubscribe_resource(&self, _context: &ServerCtx, _uri: String) -> crate::Result<()> {}
 }
 
@@ -796,6 +812,22 @@ where
         &self,
         cursor: impl Into<Option<Cursor>> + Send,
     ) -> crate::Result<ListToolsResult>;
+
+    /// Subscribe to the change notifications that `filter` selects.
+    ///
+    /// A modern connection opens a `subscriptions/listen` request and waits
+    /// for its acknowledgment, which names the types that the server agreed to
+    /// send. A legacy connection has no subscriptions: the client follows the
+    /// filter among the notifications of the connection, subscribes to its
+    /// resources, and accepts the types that the server capabilities
+    /// advertise. Change notifications also reach
+    /// [`ClientHandler::notification`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the client has not run [`Self::init`], or the
+    /// server refuses the subscription.
+    pub async fn listen(&self, filter: SubscriptionFilter) -> crate::Result<Subscription>;
 
     /// Check that the server answers.
     ///
@@ -1724,6 +1756,36 @@ pub struct SpawnedServer {
     /// version, and capabilities.
     pub server_info: ServerDescription,
 }
+
+/// An open subscription of a client, from
+/// [`Client::listen`](crate::Client::listen).
+///
+/// It yields the change notifications that the server agreed to send, and
+/// ends when the server closes the subscription or the connection ends.
+/// Dropping it ends the subscription: a modern client cancels its
+/// `subscriptions/listen` request, and an emulated legacy subscription stops
+/// following its resources.
+pub struct Subscription {/* private fields */}
+
+impl Subscription {
+    /// Return the notification types that the server agreed to send.
+    pub fn accepted(&self) -> &SubscriptionFilter;
+
+    /// Return the ID of the subscription: the ID of its
+    /// `subscriptions/listen` request.
+    pub fn id(&self) -> &RequestId;
+
+    /// Wait for the next notification, or `None` when the subscription ends.
+    pub async fn next(&mut self) -> Option<ServerNotification>;
+}
+
+impl Drop for Subscription {}
+
+impl Stream for Subscription {
+    type Item = ServerNotification;
+}
+
+impl !Sync for Subscription {}
 
 /// Handle for controlling a running TCP MCP server
 ///

@@ -318,5 +318,30 @@ fn methods(delegate: &Expr) -> Vec<(&'static str, TokenStream)> {
                 }
             },
         ),
+        (
+            "resource_subscriptions_changed",
+            quote! {
+                async fn resource_subscriptions_changed(
+                    &self,
+                    context: &::tmcp::ServerCtx,
+                    uris: &[String],
+                ) -> ::tmcp::Result<()> {
+                    (#delegate).resource_subscriptions_changed(context, uris).await
+                }
+            },
+        ),
+        (
+            "custom_request",
+            quote! {
+                async fn custom_request(
+                    &self,
+                    context: &::tmcp::ServerCtx,
+                    method: &str,
+                    params: Option<::tmcp::__private::serde_json::Value>,
+                ) -> ::tmcp::Result<::tmcp::__private::serde_json::Value> {
+                    (#delegate).custom_request(context, method, params).await
+                }
+            },
+        ),
     ]
 }

@@ -126,6 +126,8 @@ mod mcp_api_inspect;
 mod request_handler;
 /// Server implementation and handle types.
 mod server;
+/// Subscriptions to change notifications.
+mod subscriptions;
 /// Test utilities for building tmcp integration tests.
 pub mod testutils;
 /// Tool registration and progressive discovery support.
@@ -147,6 +149,7 @@ pub use server::UnixServerHandle;
 #[doc(hidden)]
 pub use server::{HandlerFactory, NotificationFanout};
 pub use server::{Server, ServerHandle, TcpServerHandle, handle_custom_request, handle_request};
+pub use subscriptions::Subscription;
 pub use tmcp_core::{
     Arguments, Error, McpApi, McpApiOptions, McpApiRefreshSnapshot, McpApiRefreshState,
     McpApiRenderOptions, RequestStateCodec, Result, StateBinding, TOOL_ERROR_INTERNAL,

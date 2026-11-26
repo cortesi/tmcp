@@ -39,6 +39,7 @@ use crate::{
     },
     request_handler::RequestHandler,
     schema::*,
+    subscriptions::{self, SubscriptionHub},
     transport::{GenericDuplex, StdioTransport, StreamTransport, Transport},
 };
 
@@ -546,13 +547,19 @@ impl ServerHandle {
 
                     // Forward each permitted notification as it arrives.
                     Some(notification) = notification_rx.recv() => {
-                        if let Some(message) = gated_notification(legacy.as_deref(), &notification) {
-                            let mut sink = sink_tx.lock().await;
+                        let messages = route_notification(legacy.as_deref(), &dispatch.hub, &notification);
+                        let mut sink = sink_tx.lock().await;
+                        let mut failed = false;
+                        for message in messages {
                             if let Err(e) = sink.send(message).await {
                                 error!("Error sending notification to client: {}", e);
-                                server_ctx.shutdown_requests();
+                                failed = true;
                                 break;
                             }
+                        }
+                        if failed {
+                            server_ctx.shutdown_requests();
+                            break;
                         }
                     }
 
@@ -563,13 +570,13 @@ impl ServerHandle {
                     Some(item) = outbound_rx.recv() => {
                         let mut sink = sink_tx.lock().await;
                         let mut failed = false;
-                        while let Ok(notification) = notification_rx.try_recv() {
-                            if let Some(message) = gated_notification(legacy.as_deref(), &notification)
-                                && let Err(e) = sink.send(message).await
-                            {
-                                error!("Error sending notification to client: {}", e);
-                                failed = true;
-                                break;
+                        'drain: while let Ok(notification) = notification_rx.try_recv() {
+                            for message in route_notification(legacy.as_deref(), &dispatch.hub, &notification) {
+                                if let Err(e) = sink.send(message).await {
+                                    error!("Error sending notification to client: {}", e);
+                                    failed = true;
+                                    break 'drain;
+                                }
                             }
                         }
                         if !failed && let Some(message) = item
@@ -903,6 +910,29 @@ fn gated_notification(
     }
 }
 
+/// Return the wire messages of one notification: the copies for the open
+/// subscriptions, and, unless it is an acknowledgment, the notification
+/// itself when the connection sends it.
+fn route_notification(
+    legacy: Option<&LegacySession>,
+    hub: &SubscriptionHub,
+    notification: &ServerNotification,
+) -> Vec<JSONRPCMessage> {
+    let mut messages: Vec<_> = hub
+        .route(notification)
+        .iter()
+        .map(subscriptions::wire)
+        .collect();
+    if !matches!(
+        notification,
+        ServerNotification::SubscriptionsAcknowledged { .. }
+    ) && let Some(message) = gated_notification(legacy, notification)
+    {
+        messages.push(message);
+    }
+    messages
+}
+
 /// The request dispatch state that the requests of a connection share.
 struct Dispatch {
     /// The protocol versions of the server.
@@ -915,6 +945,8 @@ struct Dispatch {
     /// The handlers that wait for the retry of a request that asked for
     /// client input.
     held: HeldTable,
+    /// The open subscriptions of modern clients.
+    hub: SubscriptionHub,
 }
 
 impl Dispatch {
@@ -925,6 +957,7 @@ impl Dispatch {
             cache: CacheHints::default(),
             server_info: OnceCell::new(),
             held: HeldTable::new(),
+            hub: SubscriptionHub::default(),
         }
     }
 
@@ -1177,6 +1210,9 @@ async fn dispatch_request(
         Ok(ClientRequest::Discover { .. }) => {
             discover(connection.as_ref(), context, &dispatch.versions).await
         }
+        Ok(ClientRequest::SubscriptionsListen { notifications, .. }) => {
+            listen(connection.as_ref(), context, &dispatch.hub, &notifications).await
+        }
         Ok(client_request) if era::accepts_input_required(&method) => match era {
             Era::Modern => {
                 let binding = StateBinding::new(&method, params_map.as_ref(), None);
@@ -1203,6 +1239,53 @@ async fn dispatch_request(
     };
     let result = finish_result(era, &method, result, server_info, dispatch.cache);
     jsonrpc_response_in(era, id, result)
+}
+
+/// Serve one `subscriptions/listen` request.
+///
+/// The subscription takes the types of the filter that the server supports,
+/// sends its acknowledgment first, and stays open until the client cancels it
+/// or the connection closes. A closed connection ends it with an empty result
+/// that names the subscription.
+async fn listen<H: ServerHandler + ?Sized>(
+    connection: &H,
+    context: &ServerCtx,
+    hub: &SubscriptionHub,
+    requested: &SubscriptionFilter,
+) -> Result<serde_json::Value> {
+    let id = context
+        .request_id()
+        .cloned()
+        .expect("a dispatched request has an ID");
+    let description = connection.describe(context).await?;
+    let accepted = subscriptions::accept(requested, &description.capabilities);
+    let follows_resources = accepted.resource_subscriptions.is_some();
+    hub.open(id.clone(), accepted.clone());
+    if follows_resources {
+        connection
+            .resource_subscriptions_changed(context, &hub.resource_uris())
+            .await?;
+    }
+    context.notify(ServerNotification::SubscriptionsAcknowledged {
+        notifications: accepted,
+        _meta: Some(subscription_meta(&id)),
+    })?;
+    let cancelled = tokio::select! {
+        () = context.cancelled() => true,
+        () = context.connection_closed() => false,
+    };
+    hub.close(&id);
+    if follows_resources {
+        connection
+            .resource_subscriptions_changed(context, &hub.resource_uris())
+            .await?;
+    }
+    if cancelled {
+        return Err(Error::Cancelled {
+            request_id: id.to_string(),
+        });
+    }
+    Ok(serde_json::json!({ "_meta": subscription_meta(&id) }))
 }
 
 /// Answer a request with a method outside the MCP schema with

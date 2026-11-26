@@ -26,6 +26,7 @@ use crate::{
     },
     request_handler::{ModernMeta, Pending, RequestHandler, timeout_millis},
     schema::*,
+    subscriptions::{self, Subscription, SubscriptionRegistry},
     transport::{
         GenericDuplex, StdioTransport, StreamTransport, TcpClientTransport, Transport,
         TransportStream,
@@ -78,6 +79,8 @@ where
     server: Option<ServerDescription>,
     /// How long the `server/discover` probe of `init` waits for an answer.
     discovery_timeout: Duration,
+    /// The subscriptions of the client.
+    subscriptions: Arc<SubscriptionRegistry>,
 }
 
 /// Aborts the wrapped tokio task when dropped, ensuring background message
@@ -169,6 +172,7 @@ impl Client<()> {
             message_handler: None,
             server: None,
             discovery_timeout: DEFAULT_DISCOVERY_TIMEOUT,
+            subscriptions: Arc::default(),
         }
     }
 
@@ -204,6 +208,7 @@ impl Client<()> {
             message_handler: self.message_handler,
             server: self.server,
             discovery_timeout: self.discovery_timeout,
+            subscriptions: self.subscriptions,
         }
     }
 
@@ -822,6 +827,7 @@ where
 
         // Clone sink for notification handler
         let notification_sink = tx.clone();
+        let subscriptions = Arc::clone(&self.subscriptions);
 
         // Spawn a task to handle incoming messages
         let handle = tokio::spawn(async move {
@@ -843,7 +849,7 @@ where
                                     JSONRPCMessage::Notification(notification) => {
                                         // Convert the JSON-RPC notification into a typed
                                         // ServerNotification and pass it to the connection handler.
-                                        if let Err(err) = handle_server_notification(connection.as_ref(), &context, notification).await {
+                                        if let Err(err) = handle_server_notification(connection.as_ref(), &context, &subscriptions, notification).await {
                                             error!("Failed to handle server notification: {}", err);
                                         }
                                     }
@@ -1282,6 +1288,45 @@ where
         Ok(())
     }
 
+    /// Subscribe to the change notifications that `filter` selects.
+    ///
+    /// A modern connection opens a `subscriptions/listen` request and waits
+    /// for its acknowledgment, which names the types that the server agreed to
+    /// send. A legacy connection has no subscriptions: the client follows the
+    /// filter among the notifications of the connection, subscribes to its
+    /// resources, and accepts the types that the server capabilities
+    /// advertise. Change notifications also reach
+    /// [`ClientHandler::notification`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the client has not run [`Self::init`], or the
+    /// server refuses the subscription.
+    pub async fn listen(&self, filter: SubscriptionFilter) -> Result<Subscription> {
+        let server = self
+            .server
+            .as_ref()
+            .ok_or_else(|| Error::InvalidRequest("listen needs an initialized client".into()))?;
+        if self.request_handler.modern().is_some() {
+            return Subscription::open_modern(
+                &self.request_handler,
+                Arc::clone(&self.subscriptions),
+                filter,
+            )
+            .await;
+        }
+        let accepted = subscriptions::accept(&filter, &server.capabilities);
+        for uri in accepted.resource_subscriptions.iter().flatten() {
+            self.subscribe_resource(uri.clone()).await?;
+        }
+        Ok(Subscription::open_legacy(
+            self.subscriptions.next_legacy_id(),
+            Arc::clone(&self.subscriptions),
+            accepted,
+            self.request_handler.clone(),
+        ))
+    }
+
     /// Fail with [`Error::RequiresLegacy`] on a modern connection.
     fn require_legacy(&self, operation: &str) -> Result<()> {
         if self.request_handler.modern().is_some() {
@@ -1377,9 +1422,16 @@ async fn handle_custom_request<C: ClientHandler + ?Sized>(
 async fn handle_server_notification<C: ClientHandler>(
     connection: &C,
     context: &ClientCtx,
+    subscriptions: &SubscriptionRegistry,
     notification: JSONRPCNotification,
 ) -> Result<()> {
+    let meta = notification
+        .notification
+        .params
+        .as_ref()
+        .and_then(|params| params._meta.clone());
     let typed = parse_typed_notification::<ServerNotification>(notification.notification)?;
+    subscriptions.deliver(&typed, meta.as_ref());
     if let ServerNotification::Cancelled {
         request_id: Some(request_id),
         ..

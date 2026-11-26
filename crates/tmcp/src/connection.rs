@@ -317,12 +317,14 @@ pub trait ServerHandler: Send + Sync {
         Err(Error::ResourceNotFound { uri })
     }
 
-    /// Subscribe to resource updates
+    /// Subscribe to resource updates. Legacy only: a modern client
+    /// subscribes with `subscriptions/listen` (see
+    /// [`Self::resource_subscriptions_changed`]).
     async fn subscribe_resource(&self, _context: &ServerCtx, _uri: String) -> Result<()> {
         Ok(())
     }
 
-    /// Unsubscribe from resource updates
+    /// Unsubscribe from resource updates. Legacy only.
     async fn unsubscribe_resource(&self, _context: &ServerCtx, _uri: String) -> Result<()> {
         Ok(())
     }
@@ -435,6 +437,21 @@ pub trait ServerHandler: Send + Sync {
         &self,
         _context: &ServerCtx,
         _notification: schema::ClientNotification,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Called when the resources that the subscriptions of a modern client
+    /// follow change, with all of them.
+    ///
+    /// A server that watches its resources only while someone follows them
+    /// uses it to start and stop watching. A legacy connection calls
+    /// [`Self::subscribe_resource`] and [`Self::unsubscribe_resource`]
+    /// instead.
+    async fn resource_subscriptions_changed(
+        &self,
+        _context: &ServerCtx,
+        _uris: &[String],
     ) -> Result<()> {
         Ok(())
     }
