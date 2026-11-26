@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+- Add the 2026-07-28 revision of MCP beside the legacy revisions, on clients and servers, over
+  stdio, streams, and Streamable HTTP. A dual-era version set serves and reaches peers of both
+  eras. See `docs/protocol-eras.md`. The default version set stays legacy-only for now.
+- Breaking: `ServerHandler::initialize` is replaced by `ServerHandler::describe`, which returns a
+  `ServerDescription` for both eras. `Client::init` and the HTTP connects return a
+  `ServerDescription`, whose `server_info` is optional.
+- Breaking: server-to-client requests are legacy only: `ServerCtx::send_request` and `ping_client`
+  move behind `ServerCtx::legacy()`. Custom methods from client to server use
+  `ServerHandler::custom_request` and `Client::send_request` in both eras.
+- Add `Client::listen` for subscriptions to change notifications in both eras, and
+  `ServerHandler::resource_subscriptions_changed`.
+- Add client input in both eras: `ServerCtx::elicit`, `create_message`, and `list_roots` hold the
+  handler across retries in modern requests. Add the explicit `InputRequiredResult` API and
+  `RequestStateCodec`.
+- Breaking: the legacy tasks of 2025-11-25 are removed: the task requests, the task capabilities,
+  `Tool.execution`, the `task` parameter of `call_tool`, and `#[tool(task_support)]`. Add the Tasks
+  extension in its place, for modern requests: `TaskStore`, `ServerHandler::get_task`,
+  `update_task`, and `cancel_task`, `Client::await_task`, and `Client::call_tool_response`.
+- Add cache hints to modern results: `Server::with_cache_hints` and the `with_cache` builders.
+- Add `x-mcp-header` support: `Tool::header_params`, `#[mcp(header = "...")]` on tool parameters
+  and `#[tool_params]` fields, header mirroring in the HTTP client, and checks in the HTTP server.
+- Breaking: `ToolSet::list_tools` takes the `ServerCtx`, and `ToolSetView::context` gives it to
+  visibility predicates. Modern requests see no group activation tools.
+- `ToolSchema::compile` bounds the depth and size of a schema. Add
+  `ToolSchema::output_from_json_schema`, which keeps the generated root of an output schema.
+- Breaking: `McpApi` captures a `ServerDescription` in `server` instead of an `InitializeResult` in
+  `initialize`, so `surface_digest` changes for every server.
+- Breaking: OAuth checks the `iss` of the authorization response (RFC 9207), and binds tokens to
+  their issuer. `OAuth2Config` gains `issuer` and `iss_parameter_supported`,
+  `OAuth2CallbackServer::wait_for_callback` returns an `AuthorizationCallback`, `exchange_code`
+  takes it, and `set_token` returns a `Result`. Dynamic registration sends an `application_type`.
+- Breaking: `AUTHORIZATION_FAILED` is `-32010`, outside the error codes that MCP reserves.
+- Breaking: `Server` is `Clone`, and the hidden `from_factory` and `into_factory` hooks are gone.
 - Transport logs show the kind, ID, method, error code, and size of each message, and never its
   payload. Before, the codec, the client, the server, and the HTTP transport logged whole messages
   at debug and info level. Logged method names and string IDs stop at 64 characters.

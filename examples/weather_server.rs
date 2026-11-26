@@ -60,7 +60,7 @@ struct LogResponse {
 // as MCP tools.
 #[mcp_server(describe_fn = describe)]
 impl WeatherServer {
-    /// Customize initialize to advertise logging support.
+    /// Customize the description to advertise logging support.
     async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
         let init = ServerDescription::new("weather_server")
             .with_version(env!("CARGO_PKG_VERSION"))

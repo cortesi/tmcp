@@ -388,10 +388,24 @@ where
             client_info: Some(Implementation::new(self.name.clone(), self.version.clone())),
             log_level: None,
         }));
-        let result: Result<DiscoverResult> = self
-            .request_handler
-            .request_with_timeout(ClientRequest::discover(), self.discovery_timeout)
-            .await;
+        // A client with a legacy fallback waits for the probe at most the
+        // discovery timeout; one without sends it as any other request.
+        let fallback = self.protocol_versions.supports_era(Era::Legacy);
+        let result: Result<DiscoverResult> = if fallback {
+            let deadline = self
+                .request_handler
+                .timeout()
+                .map_or(self.discovery_timeout, |timeout| {
+                    timeout.min(self.discovery_timeout)
+                });
+            self.request_handler
+                .request_with_timeout(ClientRequest::discover(), deadline)
+                .await
+        } else {
+            self.request_handler
+                .request(ClientRequest::discover())
+                .await
+        };
         let probe = match result {
             Ok(result) => match self.shared_modern_version(&result.supported_versions) {
                 Some(shared) if &shared == version => {
@@ -418,6 +432,8 @@ where
             Err(error @ (Error::TransportDisconnected | Error::ConnectionClosed)) => {
                 Probe::Failed(error)
             }
+            // Without a fallback, a slow server is not a legacy one.
+            Err(error @ Error::Timeout { .. }) if !fallback => Probe::Failed(error),
             Err(error) => Probe::Legacy(error),
         };
         if !matches!(probe, Probe::Modern(_)) {
@@ -2105,6 +2121,22 @@ mod tests {
         // Initialize and test the new connection
         client.init().await.expect("Re-initialize failed");
         client.ping().await.expect("Ping after reconnect failed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_modern_only_probe_times_out_as_a_request() {
+        // Without a legacy fallback, a silent server is a timeout, not a
+        // legacy server.
+        let (client_transport, _server_transport) = TestTransport::create_pair();
+        let mut client = Client::new("test", "1.0")
+            .with_protocol_versions(SupportedProtocolVersions::modern_only())
+            .with_request_timeout(Duration::from_millis(100));
+        client
+            .connect(client_transport)
+            .await
+            .expect("Failed to connect");
+        let result = client.init().await;
+        assert!(matches!(result, Err(Error::Timeout { .. })), "{result:?}");
     }
 
     #[tokio::test]

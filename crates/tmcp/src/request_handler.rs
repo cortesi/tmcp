@@ -367,6 +367,14 @@ impl RequestHandler {
         self.inner.timeout_ms.store(timeout_ms, Ordering::Relaxed);
     }
 
+    /// Return the default request timeout, or `None` for no deadline.
+    pub(crate) fn timeout(&self) -> Option<Duration> {
+        match self.inner.timeout_ms.load(Ordering::Relaxed) {
+            0 => None,
+            millis => Some(Duration::from_millis(millis)),
+        }
+    }
+
     /// Shut down the current transport and wake any pending requests
     /// immediately.
     pub fn shutdown(&self) {
