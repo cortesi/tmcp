@@ -808,6 +808,8 @@ where
             name: name.into(),
             arguments: Some(args),
             task: None,
+            input_responses: None,
+            request_state: None,
             _meta: Some(RequestMeta {
                 progress_token: Some(progress_token),
                 ..RequestMeta::default()

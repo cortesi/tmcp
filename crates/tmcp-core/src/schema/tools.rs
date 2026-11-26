@@ -20,6 +20,12 @@ pub struct ListToolsResult {
     #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
     /// Cursor for the next page of results.
     pub next_cursor: Option<Cursor>,
+    /// How long the client may treat the result as fresh, in milliseconds.
+    #[serde(rename = "ttlMs", skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    /// Who may cache the result.
+    #[serde(rename = "cacheScope", skip_serializing_if = "Option::is_none")]
+    pub cache_scope: Option<CacheScope>,
 }
 
 impl ListToolsResult {
@@ -28,6 +34,8 @@ impl ListToolsResult {
         Self {
             tools: Vec::new(),
             next_cursor: None,
+            ttl_ms: None,
+            cache_scope: None,
             _meta: None,
             _extra: Default::default(),
         }
@@ -48,6 +56,13 @@ impl ListToolsResult {
     /// Set the pagination cursor for the next page.
     pub fn with_cursor(mut self, cursor: impl Into<Cursor>) -> Self {
         self.next_cursor = Some(cursor.into());
+        self
+    }
+    /// Set the cache hints of the result: freshness in milliseconds, and who
+    /// may cache it.
+    pub fn with_cache(mut self, ttl_ms: u64, scope: CacheScope) -> Self {
+        self.ttl_ms = Some(ttl_ms);
+        self.cache_scope = Some(scope);
         self
     }
 }

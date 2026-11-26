@@ -21,6 +21,12 @@ pub struct ListResourcesResult {
     #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
     /// Cursor for the next page of results.
     pub next_cursor: Option<Cursor>,
+    /// How long the client may treat the result as fresh, in milliseconds.
+    #[serde(rename = "ttlMs", skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    /// Who may cache the result.
+    #[serde(rename = "cacheScope", skip_serializing_if = "Option::is_none")]
+    pub cache_scope: Option<CacheScope>,
 }
 
 impl ListResourcesResult {
@@ -29,6 +35,8 @@ impl ListResourcesResult {
         Self {
             resources: Vec::new(),
             next_cursor: None,
+            ttl_ms: None,
+            cache_scope: None,
             _meta: None,
             _extra: Default::default(),
         }
@@ -51,6 +59,13 @@ impl ListResourcesResult {
         self.next_cursor = Some(cursor.into());
         self
     }
+    /// Set the cache hints of the result: freshness in milliseconds, and who
+    /// may cache it.
+    pub fn with_cache(mut self, ttl_ms: u64, scope: CacheScope) -> Self {
+        self.ttl_ms = Some(ttl_ms);
+        self.cache_scope = Some(scope);
+        self
+    }
 }
 
 /// The server's response to a resources/templates/list request from the client.
@@ -63,6 +78,12 @@ pub struct ListResourceTemplatesResult {
     #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
     /// Cursor for the next page of results.
     pub next_cursor: Option<Cursor>,
+    /// How long the client may treat the result as fresh, in milliseconds.
+    #[serde(rename = "ttlMs", skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    /// Who may cache the result.
+    #[serde(rename = "cacheScope", skip_serializing_if = "Option::is_none")]
+    pub cache_scope: Option<CacheScope>,
 }
 
 impl ListResourceTemplatesResult {
@@ -71,6 +92,8 @@ impl ListResourceTemplatesResult {
         Self {
             resource_templates: Vec::new(),
             next_cursor: None,
+            ttl_ms: None,
+            cache_scope: None,
             _meta: None,
             _extra: Default::default(),
         }
@@ -96,6 +119,13 @@ impl ListResourceTemplatesResult {
         self.next_cursor = Some(cursor.into());
         self
     }
+    /// Set the cache hints of the result: freshness in milliseconds, and who
+    /// may cache it.
+    pub fn with_cache(mut self, ttl_ms: u64, scope: CacheScope) -> Self {
+        self.ttl_ms = Some(ttl_ms);
+        self.cache_scope = Some(scope);
+        self
+    }
 }
 
 /// The server's response to a resources/read request from the client.
@@ -104,6 +134,12 @@ impl ListResourceTemplatesResult {
 pub struct ReadResourceResult {
     /// The content of the requested resource(s).
     pub contents: Vec<ResourceContents>,
+    /// How long the client may treat the result as fresh, in milliseconds.
+    #[serde(rename = "ttlMs", skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    /// Who may cache the result.
+    #[serde(rename = "cacheScope", skip_serializing_if = "Option::is_none")]
+    pub cache_scope: Option<CacheScope>,
 }
 
 impl ReadResourceResult {
@@ -111,6 +147,8 @@ impl ReadResourceResult {
     pub fn new() -> Self {
         Self {
             contents: Vec::new(),
+            ttl_ms: None,
+            cache_scope: None,
             _meta: None,
             _extra: Default::default(),
         }
@@ -159,6 +197,13 @@ impl ReadResourceResult {
             self.contents.push(content);
         }
         Ok(self)
+    }
+    /// Set the cache hints of the result: freshness in milliseconds, and who
+    /// may cache it.
+    pub fn with_cache(mut self, ttl_ms: u64, scope: CacheScope) -> Self {
+        self.ttl_ms = Some(ttl_ms);
+        self.cache_scope = Some(scope);
+        self
     }
 }
 

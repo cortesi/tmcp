@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,9 +20,13 @@ pub struct ClientCapabilities {
     /// Present if the client supports elicitation from the server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elicitation: Option<ElicitationCapability>,
-    /// Present if the client supports task-augmented requests.
+    /// Present if the client supports task-augmented requests. Legacy only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tasks: Option<ClientTasksCapability>,
+    /// The extensions that the client supports, keyed by identifier, each
+    /// with its settings. An empty object means support with no settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<BTreeMap<String, Value>>,
     /// Unknown or extension fields preserved from the wire.
     #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
     pub _extra: HashMap<String, Value>,
@@ -47,6 +51,97 @@ impl ClientCapabilities {
             _extra: Default::default(),
         });
         self
+    }
+
+    /// Enable the roots capability, without list change notifications.
+    pub fn with_roots(mut self) -> Self {
+        self.roots = Some(RootsCapability {
+            list_changed: None,
+            _extra: Default::default(),
+        });
+        self
+    }
+
+    /// Declare the extension `id` with its settings.
+    pub fn with_extension(mut self, id: impl Into<String>, settings: Value) -> Self {
+        self.extensions
+            .get_or_insert_with(BTreeMap::new)
+            .insert(id.into(), settings);
+        self
+    }
+
+    /// Return the settings of the extension `id`, if the client declares it.
+    pub fn extension(&self, id: &str) -> Option<&Value> {
+        self.extensions.as_ref()?.get(id)
+    }
+
+    /// Return whether the client declares the extension `id`.
+    pub fn supports_extension(&self, id: &str) -> bool {
+        self.extension(id).is_some()
+    }
+
+    /// Return the capabilities of both sets: each capability that either
+    /// declares.
+    pub fn union(&self, other: &Self) -> Self {
+        let mut caps = self.clone();
+        if caps.roots.is_none() {
+            caps.roots.clone_from(&other.roots);
+        }
+        if caps.sampling.is_none() {
+            caps.sampling.clone_from(&other.sampling);
+        }
+        if let Some(other_elicitation) = &other.elicitation {
+            let elicitation = caps
+                .elicitation
+                .get_or_insert_with(ElicitationCapability::default);
+            if elicitation.form.is_none() {
+                elicitation.form.clone_from(&other_elicitation.form);
+            }
+            if elicitation.url.is_none() {
+                elicitation.url.clone_from(&other_elicitation.url);
+            }
+        }
+        for (id, settings) in other.extensions.iter().flatten() {
+            caps.extensions
+                .get_or_insert_with(BTreeMap::new)
+                .entry(id.clone())
+                .or_insert_with(|| settings.clone());
+        }
+        caps
+    }
+
+    /// Return the capabilities of `required` that this set lacks, or `None`
+    /// when it has them all.
+    ///
+    /// Elicitation counts form mode as declared when the client declares
+    /// elicitation without naming a mode, as the spec says.
+    pub fn missing(&self, required: &Self) -> Option<Self> {
+        let mut missing = Self::default();
+        if required.roots.is_some() && self.roots.is_none() {
+            missing.roots.clone_from(&required.roots);
+        }
+        if required.sampling.is_some() && self.sampling.is_none() {
+            missing.sampling.clone_from(&required.sampling);
+        }
+        if let Some(needed) = &required.elicitation {
+            let has_url = self
+                .elicitation
+                .as_ref()
+                .is_some_and(|elicitation| elicitation.url.is_some());
+            if self.elicitation.is_none() || (needed.url.is_some() && !has_url) {
+                missing.elicitation = Some(needed.clone());
+            }
+        }
+        for (id, settings) in required.extensions.iter().flatten() {
+            if !self.supports_extension(id) {
+                missing = missing.with_extension(id.clone(), settings.clone());
+            }
+        }
+        let none = missing.roots.is_none()
+            && missing.sampling.is_none()
+            && missing.elicitation.is_none()
+            && missing.extensions.is_none();
+        (!none).then_some(missing)
     }
 
     /// Enable sampling capability
@@ -152,15 +247,37 @@ pub struct ServerCapabilities {
     /// Present if the server offers any tools to call.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<ToolsCapability>,
-    /// Present if the server supports task-augmented requests.
+    /// Present if the server supports task-augmented requests. Legacy only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tasks: Option<ServerTasksCapability>,
+    /// The extensions that the server supports, keyed by identifier, each
+    /// with its settings. An empty object means support with no settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<BTreeMap<String, Value>>,
     /// Unknown or extension fields preserved from the wire.
     #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
     pub _extra: HashMap<String, Value>,
 }
 
 impl ServerCapabilities {
+    /// Declare the extension `id` with its settings.
+    pub fn with_extension(mut self, id: impl Into<String>, settings: Value) -> Self {
+        self.extensions
+            .get_or_insert_with(BTreeMap::new)
+            .insert(id.into(), settings);
+        self
+    }
+
+    /// Return the settings of the extension `id`, if the server declares it.
+    pub fn extension(&self, id: &str) -> Option<&Value> {
+        self.extensions.as_ref()?.get(id)
+    }
+
+    /// Return whether the server declares the extension `id`.
+    pub fn supports_extension(&self, id: &str) -> bool {
+        self.extension(id).is_some()
+    }
+
     /// Enable experimental capabilities
     pub fn with_experimental(mut self, experimental: HashMap<String, Value>) -> Self {
         self.experimental = Some(experimental);

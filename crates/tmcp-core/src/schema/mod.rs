@@ -18,6 +18,10 @@ mod capabilities;
 mod completions;
 /// Content payload types.
 mod content;
+/// Server discovery, cache hints, and the era-neutral server description.
+mod discovery;
+/// The two protocol eras and the wire projection for each.
+mod era;
 /// Icon metadata types.
 mod icons;
 /// Implementation metadata.
@@ -26,6 +30,8 @@ mod implementation;
 mod initialization;
 /// Logging types.
 mod logging;
+/// Multi round-trip request types.
+mod mrtr;
 /// Prompt types.
 mod prompts;
 /// Resource types and helpers.
@@ -34,6 +40,8 @@ mod resources;
 mod roots;
 /// Sampling types.
 mod sampling;
+/// Subscription types.
+mod subscriptions;
 /// Task types and helpers.
 mod tasks;
 /// Tool schema types.
@@ -42,15 +50,19 @@ mod tools;
 pub use capabilities::*;
 pub use completions::*;
 pub use content::*;
+pub use discovery::*;
+pub use era::*;
 pub use icons::*;
 pub use implementation::*;
 pub use initialization::*;
 pub use jsonrpc::*;
 pub use logging::*;
+pub use mrtr::*;
 pub use prompts::*;
 pub use requests::*;
 pub use resources::*;
 pub use roots::*;
 pub use sampling::*;
+pub use subscriptions::*;
 pub use tasks::*;
 pub use tools::*;

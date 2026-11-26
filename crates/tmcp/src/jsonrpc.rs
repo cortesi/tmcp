@@ -131,6 +131,9 @@ impl NotificationTrait for schema::ServerNotification {
             Self::ResourceListChanged { .. } => "notifications/resources/list_changed".to_string(),
             Self::PromptListChanged { .. } => "notifications/prompts/list_changed".to_string(),
             Self::ElicitationComplete { .. } => "notifications/elicitation/complete".to_string(),
+            Self::SubscriptionsAcknowledged { .. } => {
+                "notifications/subscriptions/acknowledged".to_string()
+            }
             Self::TaskStatus { .. } => "notifications/tasks/status".to_string(),
             Self::ResourceUpdated { .. } => "notifications/resources/updated".to_string(),
             Self::LoggingMessage { .. } => "notifications/message".to_string(),

@@ -18,7 +18,7 @@
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt::{Debug, Display},
     hash::Hash,
     path::Path,
@@ -234,6 +234,32 @@ pub enum Error {
         /// The payload limit, in bytes.
         limit: usize,
     },
+    /// The server does not support the protocol version of the request.
+    #[error("Unsupported protocol version {requested}; the server supports {supported:?}")]
+    UnsupportedProtocolVersion {
+        /// The versions that the server supports.
+        supported: Vec<String>,
+        /// The version that the request named.
+        requested: String,
+    },
+    /// The request needs client capabilities that it did not declare.
+    #[error("The request needs client capabilities that it did not declare")]
+    MissingClientCapability(Box<ClientCapabilities>),
+    /// The HTTP headers of a request do not match its body, or a required
+    /// header is missing or malformed.
+    #[error("Header mismatch: {0}")]
+    HeaderMismatch(String),
+    /// The operation exists only in the legacy era, and the request or the
+    /// connection is modern.
+    #[error("{0} needs a legacy MCP connection")]
+    RequiresLegacy(String),
+    /// The state of an input-required retry is invalid, expired, or used.
+    #[error("Input state rejected: {0}")]
+    InputExpired(String),
+    /// The handler needs client input before it can finish. The framework
+    /// answers the request with this input-required result.
+    #[error("The request needs client input")]
+    InputRequired(Box<InputRequiredResult>),
 }
 
 impl Error {
@@ -391,6 +417,10 @@ pub mod schema {
     /// Implementation-specific JSON-RPC error code indicating authorization failed.
     pub const AUTHORIZATION_FAILED: i32 = -32041;
 
+    /// MCP error code: the HTTP headers of a request do not match its body, or a
+    /// required header is missing or malformed.
+    pub const HEADER_MISMATCH: i32 = -32020;
+
     /// JSON-RPC internal error code.
     pub const INTERNAL_ERROR: i32 = -32603;
 
@@ -403,18 +433,44 @@ pub mod schema {
     /// JSON-RPC protocol version string.
     pub const JSONRPC_VERSION: &str = "2.0";
 
+    /// The `_meta` key of the client capabilities of a modern request.
+    pub const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+
+    /// The `_meta` key of the client software of a modern request.
+    pub const META_CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
+
+    /// The `_meta` key of the log level of a modern request.
+    pub const META_LOG_LEVEL: &str = "io.modelcontextprotocol/logLevel";
+
+    /// The `_meta` key of the protocol version of a modern request.
+    pub const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+
+    /// The `_meta` key of the server software on a modern result.
+    pub const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+
+    /// The `_meta` key that ties a notification to its subscription.
+    pub const META_SUBSCRIPTION_ID: &str = "io.modelcontextprotocol/subscriptionId";
+
     /// JSON-RPC method not found error code.
     pub const METHOD_NOT_FOUND: i32 = -32601;
+
+    /// MCP error code: the request needs a client capability that it did not
+    /// declare.
+    pub const MISSING_REQUIRED_CLIENT_CAPABILITY: i32 = -32021;
 
     /// JSON-RPC parse error code.
     pub const PARSE_ERROR: i32 = -32700;
 
-    /// MCP-specific JSON-RPC error code indicating a requested resource was not
-    /// found.
+    /// Legacy MCP error code for a resource that does not exist. Modern servers
+    /// use [`INVALID_PARAMS`] with the URI in `data`; clients accept both.
     pub const RESOURCE_NOT_FOUND: i32 = -32002;
 
-    /// Implementation-specific JSON-RPC error code indicating URL elicitation is
-    /// required.
+    /// MCP error code: the server does not support the protocol version of the
+    /// request.
+    pub const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
+
+    /// Legacy MCP error code (2025-11-25 only) for a request that needs a URL
+    /// elicitation. Modern servers ask through an input-required result.
     pub const URL_ELICITATION_REQUIRED: i32 = -32042;
 
     /// Optional annotations for the client describing how to use content.
@@ -573,6 +629,30 @@ pub mod schema {
     pub enum BooleanSchemaType {
         /// The "boolean" type.
         Boolean,
+    }
+
+    /// The cache hints that a server puts on a cacheable result without its own.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct CacheHints {
+        /// How long the client may treat the result as fresh, in milliseconds.
+        pub ttl_ms: u64,
+        /// Who may cache the result.
+        pub scope: CacheScope,
+    }
+
+    /// Who may cache a cacheable result.
+#[derive(Clone, Copy, Debug, Deserialize<'de>, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+    pub enum CacheScope {
+        /// The result holds no user-specific data, and any cache may share it.
+        Public,
+        /// The result may be reused only within the same authorization context.
+        Private,
+    }
+
+    impl CacheScope {
+        /// Return the wire value of the scope.
+        pub fn as_str(self) -> &'static str;
     }
 
     /// The response to a `tools/call` request.
@@ -801,15 +881,36 @@ pub mod schema {
         /// Present if the client supports elicitation from the server.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub elicitation: Option<ElicitationCapability>,
-        /// Present if the client supports task-augmented requests.
+        /// Present if the client supports task-augmented requests. Legacy only.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub tasks: Option<ClientTasksCapability>,
+        /// The extensions that the client supports, keyed by identifier, each
+        /// with its settings. An empty object means support with no settings.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub extensions: Option<BTreeMap<String, Value>>,
         /// Unknown or extension fields preserved from the wire.
         #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
         pub _extra: HashMap<String, Value>,
     }
 
     impl ClientCapabilities {
+        /// Return the settings of the extension `id`, if the client declares it.
+        pub fn extension(&self, id: &str) -> Option<&Value>;
+
+        /// Return the capabilities of `required` that this set lacks, or `None`
+        /// when it has them all.
+        ///
+        /// Elicitation counts form mode as declared when the client declares
+        /// elicitation without naming a mode, as the spec says.
+        pub fn missing(&self, required: &Self) -> Option<Self>;
+
+        /// Return the capabilities of both sets: each capability that either
+        /// declares.
+        pub fn r#union(&self, other: &Self) -> Self;
+
+        /// Return whether the client declares the extension `id`.
+        pub fn supports_extension(&self, id: &str) -> bool;
+
         /// Enable elicitation capability.
         pub fn with_elicitation(self) -> Self;
 
@@ -821,6 +922,12 @@ pub mod schema {
 
         /// Add an experimental capability
         pub fn with_experimental_capability(self, key: impl Into<String>, value: Value) -> Self;
+
+        /// Declare the extension `id` with its settings.
+        pub fn with_extension(self, id: impl Into<String>, settings: Value) -> Self;
+
+        /// Enable the roots capability, without list change notifications.
+        pub fn with_roots(self) -> Self;
 
         /// Enable roots capability.
         ///
@@ -942,14 +1049,30 @@ pub mod schema {
 #[derive(Clone, Debug, Deserialize<'de>, Serialize)]
 #[serde(tag = "method")]
     pub enum ClientRequest {
-        /// Ping the server.
+        /// Ask a modern server for its versions, capabilities, and identity.
+        #[serde(rename = "server/discover")]
+        Discover {
+            /// Request metadata reserved by the protocol.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            _meta: Option<RequestMeta>,
+        },
+        /// Open a stream of the change notifications that the filter selects.
+        #[serde(rename = "subscriptions/listen")]
+        SubscriptionsListen {
+            /// The notification types of the subscription.
+            notifications: SubscriptionFilter,
+            /// Request metadata reserved by the protocol.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            _meta: Option<RequestMeta>,
+        },
+        /// Ping the server. Legacy only.
         #[serde(rename = "ping")]
         Ping {
             /// Request metadata reserved by the protocol.
             #[serde(skip_serializing_if = "Option::is_none")]
             _meta: Option<RequestMeta>,
         },
-        /// Initialize a new session with the server.
+        /// Initialize a new session with the server. Legacy only.
         #[serde(rename = "initialize")]
         Initialize {
             /// The latest version of the Model Context Protocol that the client
@@ -980,7 +1103,7 @@ pub mod schema {
             #[serde(skip_serializing_if = "Option::is_none")]
             _meta: Option<RequestMeta>,
         },
-        /// Set the server logging level.
+        /// Set the server logging level. Legacy only.
         #[serde(rename = "logging/setLevel")]
         SetLevel {
             /// The level of logging that the client wants to receive from the
@@ -998,6 +1121,12 @@ pub mod schema {
             /// Arguments to use for templating the prompt.
             #[serde(skip_serializing_if = "Option::is_none")]
             arguments: Option<HashMap<String, String>>,
+            /// The answers to an earlier input-required result, on a retry.
+            #[serde(rename = "inputResponses", skip_serializing_if = "Option::is_none")]
+            input_responses: Option<InputResponses>,
+            /// The request state of an earlier input-required result, on a retry.
+            #[serde(rename = "requestState", skip_serializing_if = "Option::is_none")]
+            request_state: Option<String>,
             /// Request metadata reserved by the protocol.
             #[serde(skip_serializing_if = "Option::is_none")]
             _meta: Option<RequestMeta>,
@@ -1043,11 +1172,17 @@ pub mod schema {
         ReadResource {
             /// The URI of the resource to read.
             uri: String,
+            /// The answers to an earlier input-required result, on a retry.
+            #[serde(rename = "inputResponses", skip_serializing_if = "Option::is_none")]
+            input_responses: Option<InputResponses>,
+            /// The request state of an earlier input-required result, on a retry.
+            #[serde(rename = "requestState", skip_serializing_if = "Option::is_none")]
+            request_state: Option<String>,
             /// Request metadata reserved by the protocol.
             #[serde(skip_serializing_if = "Option::is_none")]
             _meta: Option<RequestMeta>,
         },
-        /// Subscribe to resource updates.
+        /// Subscribe to resource updates. Legacy only.
         #[serde(rename = "resources/subscribe")]
         Subscribe {
             /// The URI of the resource to subscribe to.
@@ -1056,7 +1191,7 @@ pub mod schema {
             #[serde(skip_serializing_if = "Option::is_none")]
             _meta: Option<RequestMeta>,
         },
-        /// Unsubscribe from resource updates.
+        /// Unsubscribe from resource updates. Legacy only.
         #[serde(rename = "resources/unsubscribe")]
         Unsubscribe {
             /// The URI of the resource to unsubscribe from.
@@ -1076,6 +1211,12 @@ pub mod schema {
             /// Task augmentation metadata for the tool call.
             #[serde(skip_serializing_if = "Option::is_none")]
             task: Option<TaskMetadata>,
+            /// The answers to an earlier input-required result, on a retry.
+            #[serde(rename = "inputResponses", skip_serializing_if = "Option::is_none")]
+            input_responses: Option<InputResponses>,
+            /// The request state of an earlier input-required result, on a retry.
+            #[serde(rename = "requestState", skip_serializing_if = "Option::is_none")]
+            request_state: Option<String>,
             /// Request metadata reserved by the protocol.
             #[serde(skip_serializing_if = "Option::is_none")]
             _meta: Option<RequestMeta>,
@@ -1165,6 +1306,9 @@ pub mod schema {
             context: Option<CompleteContext>,
         ) -> Self;
 
+        /// Create a new Discover request
+        pub fn discover() -> Self;
+
         /// Create a new GetPrompt request
         pub fn get_prompt(
             name: impl Into<String>,
@@ -1199,6 +1343,9 @@ pub mod schema {
         /// Create a new ListTools request
         pub fn list_tools(cursor: Option<Cursor>) -> Self;
 
+        /// Return the request `_meta`, creating it when absent.
+        pub fn meta_mut(&mut self) -> &mut RequestMeta;
+
         /// Get the method name for this request
         pub fn method(&self) -> &'static str;
 
@@ -1213,6 +1360,9 @@ pub mod schema {
 
         /// Create a new Subscribe request
         pub fn subscribe(uri: impl Into<String>) -> Self;
+
+        /// Create a new SubscriptionsListen request
+        pub fn subscriptions_listen(notifications: SubscriptionFilter) -> Self;
 
         /// Create a new Unsubscribe request
         pub fn unsubscribe(uri: impl Into<String>) -> Self;
@@ -1501,6 +1651,62 @@ pub mod schema {
 
     impl From<String> for Cursor {}
 
+    /// The result of a `server/discover` request.
+#[derive(Clone, Debug, Deserialize<'de>, Serialize)]
+    pub struct DiscoverResult {
+        /// The protocol versions that the server supports.
+        #[serde(rename = "supportedVersions")]
+        pub supported_versions: Vec<ProtocolVersion>,
+        /// The capabilities of the server.
+        pub capabilities: ServerCapabilities,
+        /// Guidance for a model on how to use the server.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub instructions: Option<String>,
+        /// How long the client may treat the result as fresh, in milliseconds.
+        #[serde(rename = "ttlMs", skip_serializing_if = "Option::is_none")]
+        pub ttl_ms: Option<u64>,
+        /// Who may cache the result.
+        #[serde(rename = "cacheScope", skip_serializing_if = "Option::is_none")]
+        pub cache_scope: Option<CacheScope>,
+        /// Optional metadata field for extensions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub _meta: Option<Map<String, Value>>,
+        /// Unknown protocol fields preserved for forward compatibility on open MCP objects.
+        #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+        pub _extra: Map<String, Value>,
+    }
+
+    impl DiscoverResult {
+        /// Return the server software from `_meta`, if the server named it.
+        pub fn server_info(&self) -> Option<Implementation>;
+    }
+
+    impl DiscoverResult {
+        /// Set the preserved extra-field map.
+        ///
+        /// Only use this for MCP objects whose schema inherits `Result` or is otherwise
+        /// explicitly open to top-level extension fields.
+        pub fn with_extra(self, extra: Map<String, Value>) -> Self;
+
+        /// Add a single preserved extra-field entry.
+        ///
+        /// Only use this for MCP objects whose schema inherits `Result` or is otherwise
+        /// explicitly open to top-level extension fields.
+        pub fn with_extra_entry(self, key: impl Into<String>, value: Value) -> Self;
+
+        /// Set the MCP `_meta` map.
+        ///
+        /// Third-party extension keys should be namespaced, such as with reverse-DNS keys,
+        /// and must not use MCP-reserved prefixes.
+        pub fn with_meta(self, meta: Map<String, Value>) -> Self;
+
+        /// Add a single MCP `_meta` entry.
+        ///
+        /// Third-party extension keys should be namespaced, such as with reverse-DNS keys,
+        /// and must not use MCP-reserved prefixes.
+        pub fn with_meta_entry(self, key: impl Into<String>, value: Value) -> Self;
+    }
+
     /// The user's action in response to an elicitation request.
 #[derive(Clone, Debug, Deserialize<'de>, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -1562,9 +1768,9 @@ pub mod schema {
         /// needed.
         pub message: String,
         /// The ID of the elicitation, which must be unique within the context of
-        /// the server.
-        #[serde(rename = "elicitationId")]
-        pub elicitation_id: String,
+        /// the server. Legacy revisions require it; modern revisions drop it.
+        #[serde(rename = "elicitationId", skip_serializing_if = "Option::is_none")]
+        pub elicitation_id: Option<String>,
         /// The URL that the user should navigate to.
         pub url: String,
         /// Task augmentation metadata for the elicitation.
@@ -1711,6 +1917,17 @@ pub mod schema {
         Multi(MultiSelectEnumSchema),
         /// Legacy `enumNames` titling.
         Legacy(LegacyTitledEnumSchema),
+    }
+
+    /// The era of an MCP protocol revision.
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub enum Era {
+        /// Revisions that open a connection with `initialize` (2025-11-25 and
+        /// earlier).
+        Legacy,
+        /// Revisions that carry version and capabilities on each request
+        /// (2026-07-28 and later).
+        Modern,
     }
 
     /// The error payload of a JSON-RPC error response.
@@ -2078,6 +2295,137 @@ pub mod schema {
         pub fn with_meta_entry(self, key: impl Into<String>, value: Value) -> Self;
     }
 
+    /// One request for client input inside an input-required result.
+#[derive(Clone, Debug, Deserialize<'de>, Serialize)]
+    pub enum InputRequest {
+        /// Ask the user for input (`elicitation/create`).
+        Elicit(Box<ElicitRequestParams>),
+        /// Ask the client to sample a model (`sampling/createMessage`).
+        CreateMessage(Box<CreateMessageParams>),
+        /// Ask for the client's roots (`roots/list`), with optional `_meta`.
+        ListRoots(Option<Map<String, Value>>),
+    }
+
+    impl InputRequest {
+        /// Return the method of the request.
+        pub fn method(&self) -> &'static str;
+
+        /// Return the client capabilities that the request needs.
+        pub fn required_capabilities(&self) -> ClientCapabilities;
+    }
+
+    /// The requests for client input of one result, keyed by server-assigned IDs.
+#[derive(Clone, Debug, Default, Deserialize<'de>, Serialize)]
+#[serde(transparent)]
+    pub struct InputRequests(pub BTreeMap<String, InputRequest>);
+
+    impl InputRequests {
+        /// Add one request under `key`.
+        pub fn insert(&mut self, key: impl Into<String>, request: InputRequest);
+
+        /// Return whether the map has no requests.
+        pub fn is_empty(&self) -> bool;
+
+        /// Return the requests in key order.
+        pub fn iter(&self) -> impl Iterator<Item = (&String, &InputRequest)>;
+    }
+
+    /// An interim result: the server needs client input before it can finish the
+/// request. The client fulfils the requests and retries the original request
+/// with the answers and the exact request state.
+#[derive(Clone, Debug, Deserialize<'de>, Serialize)]
+    pub struct InputRequiredResult {
+        /// Always `input_required`.
+        #[serde(rename = "resultType", default = "input_required")]
+        pub result_type: ResultType,
+        /// The requests that the client must fulfil before the retry.
+        #[serde(rename = "inputRequests", skip_serializing_if = "Option::is_none")]
+        pub input_requests: Option<InputRequests>,
+        /// Opaque state that the client echoes on the retry.
+        #[serde(rename = "requestState", skip_serializing_if = "Option::is_none")]
+        pub request_state: Option<String>,
+        /// Optional metadata field for extensions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub _meta: Option<Map<String, Value>>,
+        /// Unknown protocol fields preserved for forward compatibility on open MCP objects.
+        #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+        pub _extra: Map<String, Value>,
+    }
+
+    impl InputRequiredResult {
+        /// Create an input-required result with requests and request state.
+        pub fn new(input_requests: Option<InputRequests>, request_state: Option<String>) -> Self;
+
+        /// Return the client capabilities that the requests need together.
+        pub fn required_capabilities(&self) -> ClientCapabilities;
+    }
+
+    impl InputRequiredResult {
+        /// Set the preserved extra-field map.
+        ///
+        /// Only use this for MCP objects whose schema inherits `Result` or is otherwise
+        /// explicitly open to top-level extension fields.
+        pub fn with_extra(self, extra: Map<String, Value>) -> Self;
+
+        /// Add a single preserved extra-field entry.
+        ///
+        /// Only use this for MCP objects whose schema inherits `Result` or is otherwise
+        /// explicitly open to top-level extension fields.
+        pub fn with_extra_entry(self, key: impl Into<String>, value: Value) -> Self;
+
+        /// Set the MCP `_meta` map.
+        ///
+        /// Third-party extension keys should be namespaced, such as with reverse-DNS keys,
+        /// and must not use MCP-reserved prefixes.
+        pub fn with_meta(self, meta: Map<String, Value>) -> Self;
+
+        /// Add a single MCP `_meta` entry.
+        ///
+        /// Third-party extension keys should be namespaced, such as with reverse-DNS keys,
+        /// and must not use MCP-reserved prefixes.
+        pub fn with_meta_entry(self, key: impl Into<String>, value: Value) -> Self;
+    }
+
+    /// The client's answers to the requests of an input-required result, keyed
+/// as the requests were.
+///
+/// An answer does not name its kind, so the getters decode it as the kind
+/// that the server asked for.
+#[derive(Clone, Debug, Default, Deserialize<'de>, Serialize)]
+#[serde(transparent)]
+    pub struct InputResponses(pub BTreeMap<String, Value>);
+
+    impl InputResponses {
+        /// Return whether the map has an answer under `key`.
+        pub fn contains(&self, key: &str) -> bool;
+
+        /// Decode the answer under `key` as a sampling result.
+        pub fn create_message(&self, key: &str) -> Option<serde_json::Result<CreateMessageResult>>;
+
+        /// Decode the answer under `key` as an elicitation result.
+        pub fn elicit(&self, key: &str) -> Option<serde_json::Result<ElicitResult>>;
+
+        /// Decode the answer under `key` as `T`, or return `None` without one.
+        pub fn get<T: DeserializeOwned>(&self, key: &str) -> Option<serde_json::Result<T>>;
+
+        /// Add one answer under `key`.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if `response` cannot be serialized.
+        pub fn insert(
+            &mut self,
+            key: impl Into<String>,
+            response: &impl Serialize,
+        ) -> serde_json::Result<()>;
+
+        /// Return whether the map has no answers.
+        pub fn is_empty(&self) -> bool;
+
+        /// Decode the answer under `key` as a roots result.
+        pub fn list_roots(&self, key: &str) -> Option<serde_json::Result<ListRootsResult>>;
+    }
+
     /// A response to a request that indicates an error occurred.
 #[derive(Clone, Debug, Deserialize<'de>, Serialize)]
     pub struct JSONRPCErrorResponse {
@@ -2209,6 +2557,12 @@ pub mod schema {
         /// Cursor for the next page of results.
         #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
         pub next_cursor: Option<Cursor>,
+        /// How long the client may treat the result as fresh, in milliseconds.
+        #[serde(rename = "ttlMs", skip_serializing_if = "Option::is_none")]
+        pub ttl_ms: Option<u64>,
+        /// Who may cache the result.
+        #[serde(rename = "cacheScope", skip_serializing_if = "Option::is_none")]
+        pub cache_scope: Option<CacheScope>,
         /// Optional metadata field for extensions.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub _meta: Option<Map<String, Value>>,
@@ -2220,6 +2574,10 @@ pub mod schema {
     impl ListPromptsResult {
         /// Create a new empty result.
         pub fn new() -> Self;
+
+        /// Set the cache hints of the result: freshness in milliseconds, and who
+        /// may cache it.
+        pub fn with_cache(self, ttl_ms: u64, scope: CacheScope) -> Self;
 
         /// Set the cursor for the next page of results.
         pub fn with_cursor(self, cursor: impl Into<Cursor>) -> Self;
@@ -2266,6 +2624,12 @@ pub mod schema {
         /// Cursor for the next page of results.
         #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
         pub next_cursor: Option<Cursor>,
+        /// How long the client may treat the result as fresh, in milliseconds.
+        #[serde(rename = "ttlMs", skip_serializing_if = "Option::is_none")]
+        pub ttl_ms: Option<u64>,
+        /// Who may cache the result.
+        #[serde(rename = "cacheScope", skip_serializing_if = "Option::is_none")]
+        pub cache_scope: Option<CacheScope>,
         /// Optional metadata field for extensions.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub _meta: Option<Map<String, Value>>,
@@ -2277,6 +2641,10 @@ pub mod schema {
     impl ListResourceTemplatesResult {
         /// Create a new empty result.
         pub fn new() -> Self;
+
+        /// Set the cache hints of the result: freshness in milliseconds, and who
+        /// may cache it.
+        pub fn with_cache(self, ttl_ms: u64, scope: CacheScope) -> Self;
 
         /// Set the cursor for the next page of results.
         pub fn with_cursor(self, cursor: impl Into<Cursor>) -> Self;
@@ -2325,6 +2693,12 @@ pub mod schema {
         /// Cursor for the next page of results.
         #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
         pub next_cursor: Option<Cursor>,
+        /// How long the client may treat the result as fresh, in milliseconds.
+        #[serde(rename = "ttlMs", skip_serializing_if = "Option::is_none")]
+        pub ttl_ms: Option<u64>,
+        /// Who may cache the result.
+        #[serde(rename = "cacheScope", skip_serializing_if = "Option::is_none")]
+        pub cache_scope: Option<CacheScope>,
         /// Optional metadata field for extensions.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub _meta: Option<Map<String, Value>>,
@@ -2336,6 +2710,10 @@ pub mod schema {
     impl ListResourcesResult {
         /// Create a new empty result.
         pub fn new() -> Self;
+
+        /// Set the cache hints of the result: freshness in milliseconds, and who
+        /// may cache it.
+        pub fn with_cache(self, ttl_ms: u64, scope: CacheScope) -> Self;
 
         /// Set the cursor for the next page of results.
         pub fn with_cursor(self, cursor: impl Into<Cursor>) -> Self;
@@ -2444,6 +2822,12 @@ pub mod schema {
         /// Cursor for the next page of results.
         #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
         pub next_cursor: Option<Cursor>,
+        /// How long the client may treat the result as fresh, in milliseconds.
+        #[serde(rename = "ttlMs", skip_serializing_if = "Option::is_none")]
+        pub ttl_ms: Option<u64>,
+        /// Who may cache the result.
+        #[serde(rename = "cacheScope", skip_serializing_if = "Option::is_none")]
+        pub cache_scope: Option<CacheScope>,
         /// Optional metadata field for extensions.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub _meta: Option<Map<String, Value>>,
@@ -2455,6 +2839,10 @@ pub mod schema {
     impl ListToolsResult {
         /// Create an empty tools list result.
         pub fn new() -> Self;
+
+        /// Set the cache hints of the result: freshness in milliseconds, and who
+        /// may cache it.
+        pub fn with_cache(self, ttl_ms: u64, scope: CacheScope) -> Self;
 
         /// Set the pagination cursor for the next page.
         pub fn with_cursor(self, cursor: impl Into<Cursor>) -> Self;
@@ -2517,6 +2905,14 @@ pub mod schema {
     /// The metadata of one message for a transport log.
     #[derive(Display)]
     pub struct MessageSummary<'a>(_);
+
+    /// The `data` of a missing-required-client-capability error.
+#[derive(Clone, Debug, Deserialize<'de>, Serialize)]
+    pub struct MissingClientCapabilityData {
+        /// The capabilities that the request needs.
+        #[serde(rename = "requiredCapabilities")]
+        pub required_capabilities: ClientCapabilities,
+    }
 
     /// Hint describing a preferred model by name.
 #[derive(Clone, Debug, Deserialize<'de>, Serialize)]
@@ -2914,13 +3310,27 @@ pub mod schema {
     }
 
     /// A released MCP protocol version in `YYYY-MM-DD` form.
+///
+/// Versions order by date, so a later revision compares greater.
 #[derive(Clone, Debug, Deserialize<'de>, Display, Eq, FromStr, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
     pub struct ProtocolVersion(_);
 
     impl ProtocolVersion {
+        /// MCP revision 2025-03-26, a legacy revision.
+        pub const V2025_03_26: Self = _;
+        /// MCP revision 2025-06-18, a legacy revision.
+        pub const V2025_06_18: Self = _;
+        /// MCP revision 2025-11-25, the last of the legacy era.
+        pub const V2025_11_25: Self = _;
+        /// MCP revision 2026-07-28, the first of the modern era.
+        pub const V2026_07_28: Self = _;
         /// Return the protocol version string.
         pub fn as_str(&self) -> &str;
+
+        /// Return the era of this version: modern from 2026-07-28 on, and legacy
+        /// before.
+        pub fn era(&self) -> Era;
     }
 
     /// Failure to parse an MCP protocol release date.
@@ -2938,6 +3348,12 @@ pub mod schema {
     pub struct ReadResourceResult {
         /// The content of the requested resource(s).
         pub contents: Vec<ResourceContents>,
+        /// How long the client may treat the result as fresh, in milliseconds.
+        #[serde(rename = "ttlMs", skip_serializing_if = "Option::is_none")]
+        pub ttl_ms: Option<u64>,
+        /// Who may cache the result.
+        #[serde(rename = "cacheScope", skip_serializing_if = "Option::is_none")]
+        pub cache_scope: Option<CacheScope>,
         /// Optional metadata field for extensions.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub _meta: Option<Map<String, Value>>,
@@ -2949,6 +3365,10 @@ pub mod schema {
     impl ReadResourceResult {
         /// Create a new empty result.
         pub fn new() -> Self;
+
+        /// Set the cache hints of the result: freshness in milliseconds, and who
+        /// may cache it.
+        pub fn with_cache(self, ttl_ms: u64, scope: CacheScope) -> Self;
 
         /// Add a content item to the result.
         pub fn with_content(self, content: ResourceContents) -> Self;
@@ -3051,9 +3471,47 @@ pub mod schema {
         /// not obligated to provide these notifications.
         #[serde(rename = "progressToken", skip_serializing_if = "Option::is_none")]
         pub progress_token: Option<ProgressToken>,
+        /// The protocol version of a modern request. Its presence marks the
+        /// request as modern.
+        #[serde(
+            rename = "io.modelcontextprotocol/protocolVersion",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub protocol_version: Option<ProtocolVersion>,
+        /// The client capabilities of a modern request. Required on a modern
+        /// request.
+        #[serde(
+            rename = "io.modelcontextprotocol/clientCapabilities",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub client_capabilities: Option<Box<ClientCapabilities>>,
+        /// The client software of a modern request, self-reported.
+        #[serde(
+            rename = "io.modelcontextprotocol/clientInfo",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub client_info: Option<Box<Implementation>>,
+        /// The lowest log level that the server may emit for a modern request.
+        /// Without it, the server sends no log messages for the request.
+        #[serde(
+            rename = "io.modelcontextprotocol/logLevel",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub log_level: Option<LoggingLevel>,
         /// Additional metadata fields preserved from the wire.
         #[serde(flatten)]
         pub other: Map<String, Value>,
+    }
+
+    impl RequestMeta {
+        /// Return the W3C `baggage` of the request, if present.
+        pub fn baggage(&self) -> Option<&str>;
+
+        /// Return the W3C `traceparent` of the request, if present.
+        pub fn traceparent(&self) -> Option<&str>;
+
+        /// Return the W3C `tracestate` of the request, if present.
+        pub fn tracestate(&self) -> Option<&str>;
     }
 
     /// Common params for any request.
@@ -3275,6 +3733,31 @@ pub mod schema {
         pub _extra: HashMap<String, Value>,
     }
 
+    /// The kind of a result, from its `resultType` field.
+#[derive(Clone, Debug, Default, Deserialize<'de>, Eq, Hash, PartialEq, Serialize)]
+    pub enum ResultType {
+        /// A final result. A legacy result without `resultType` is complete.
+        #[default]
+        Complete,
+        /// An interim result that asks the client for input before a retry.
+        InputRequired,
+        /// A task handle of the Tasks extension.
+        Task,
+        /// A value that this implementation does not know.
+        Other(String),
+    }
+
+    impl ResultType {
+        /// Return the wire value of the result type.
+        pub fn as_str(&self) -> &str;
+
+        /// Return the result type of a result object. An absent field means a
+        /// complete result.
+        pub fn of(result: &Value) -> Self;
+    }
+
+    impl From<&str> for ResultType {}
+
     /// The sender or intended audience of a message or content block.
 #[derive(Clone, Debug, Deserialize<'de>, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -3429,20 +3912,33 @@ pub mod schema {
         /// Present if the server offers any tools to call.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub tools: Option<ToolsCapability>,
-        /// Present if the server supports task-augmented requests.
+        /// Present if the server supports task-augmented requests. Legacy only.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub tasks: Option<ServerTasksCapability>,
+        /// The extensions that the server supports, keyed by identifier, each
+        /// with its settings. An empty object means support with no settings.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub extensions: Option<BTreeMap<String, Value>>,
         /// Unknown or extension fields preserved from the wire.
         #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
         pub _extra: HashMap<String, Value>,
     }
 
     impl ServerCapabilities {
+        /// Return the settings of the extension `id`, if the server declares it.
+        pub fn extension(&self, id: &str) -> Option<&Value>;
+
+        /// Return whether the server declares the extension `id`.
+        pub fn supports_extension(&self, id: &str) -> bool;
+
         /// Enable completions capability
         pub fn with_completions(self) -> Self;
 
         /// Enable experimental capabilities
         pub fn with_experimental(self, experimental: HashMap<String, Value>) -> Self;
+
+        /// Declare the extension `id` with its settings.
+        pub fn with_extension(self, id: impl Into<String>, settings: Value) -> Self;
 
         /// Enable logging capability
         pub fn with_logging(self) -> Self;
@@ -3465,6 +3961,94 @@ pub mod schema {
 
         /// Enable tools capability with optional list_changed support
         pub fn with_tools(self, list_changed: Option<bool>) -> Self;
+    }
+
+    /// The description of a server, the same in both eras.
+///
+/// A server handler returns it from `describe`: the framework answers both
+/// `server/discover` and the legacy `initialize` from it. A client builds it
+/// from either answer. The framework sets the protocol version and the
+/// supported versions; a handler leaves them as they are.
+#[derive(Clone, Debug, Deserialize<'de>, Serialize)]
+    pub struct ServerDescription {
+        /// The protocol version in use: the negotiated version of a legacy
+        /// connection, or the version of a modern request.
+        #[serde(rename = "protocolVersion")]
+        pub protocol_version: ProtocolVersion,
+        /// The protocol versions that the server supports. A legacy server names
+        /// only its negotiated version.
+        #[serde(rename = "supportedVersions")]
+        pub supported_versions: Vec<ProtocolVersion>,
+        /// The capabilities of the server.
+        pub capabilities: ServerCapabilities,
+        /// The server software, self-reported. A modern server may leave it out.
+        #[serde(rename = "serverInfo", skip_serializing_if = "Option::is_none")]
+        pub server_info: Option<Implementation>,
+        /// Guidance for a model on how to use the server.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub instructions: Option<String>,
+    }
+
+    impl ServerDescription {
+        /// Return the era of the protocol version in use.
+        pub fn era(&self) -> Era;
+
+        /// Build the description of a modern server from its discover result,
+        /// with `protocol_version` as the version in use.
+        pub fn from_discover(result: &DiscoverResult, protocol_version: ProtocolVersion) -> Self;
+
+        /// Build the description of a legacy server from its initialize result.
+        pub fn from_initialize(result: InitializeResult) -> Self;
+
+        /// Create the description of a server named `name`, with server version
+        /// `0.0.1` and no capabilities.
+        pub fn new(name: impl Into<String>) -> Self;
+
+        /// Return whether the server declares the extension `id`.
+        pub fn supports_extension(&self, id: &str) -> bool;
+
+        /// Return the discover result of this description, naming
+        /// `supported_versions`. Cache hints come from the projection.
+        pub fn to_discover_result(
+            &self,
+            supported_versions: Vec<ProtocolVersion>,
+        ) -> DiscoverResult;
+
+        /// Return the legacy initialize result of this description, for
+        /// `protocol_version`.
+        pub fn to_initialize_result(&self, protocol_version: ProtocolVersion) -> InitializeResult;
+
+        /// Set the server capabilities.
+        pub fn with_capabilities(self, capabilities: ServerCapabilities) -> Self;
+
+        /// Enable the completions capability.
+        pub fn with_completions(self) -> Self;
+
+        /// Declare the extension `id` with its settings.
+        pub fn with_extension(self, id: impl Into<String>, settings: Value) -> Self;
+
+        /// Set the instructions for a model.
+        pub fn with_instructions(self, instructions: impl Into<String>) -> Self;
+
+        /// Enable the logging capability.
+        pub fn with_logging(self) -> Self;
+
+        /// Enable the prompts capability, with optional list change
+        /// notifications.
+        pub fn with_prompts(self, list_changed: Option<bool>) -> Self;
+
+        /// Enable the resources capability, with optional subscriptions and list
+        /// change notifications.
+        pub fn with_resources(self, subscribe: Option<bool>, list_changed: Option<bool>) -> Self;
+
+        /// Set the server software.
+        pub fn with_server_info(self, server_info: Implementation) -> Self;
+
+        /// Enable the tools capability, with optional list change notifications.
+        pub fn with_tools(self, list_changed: Option<bool>) -> Self;
+
+        /// Set the version of the server software (not the MCP version).
+        pub fn with_version(self, version: impl Into<String>) -> Self;
     }
 
     /// Notifications sent from the server to the client
@@ -3566,8 +4150,19 @@ pub mod schema {
             #[serde(skip_serializing_if = "Option::is_none")]
             _meta: Option<Map<String, Value>>,
         },
+        /// The first message of a subscription: the notification types that the
+        /// server agreed to send.
+        #[serde(rename = "notifications/subscriptions/acknowledged")]
+        SubscriptionsAcknowledged {
+            /// The subset of the requested types that the server honors.
+            notifications: SubscriptionFilter,
+            /// Notification metadata reserved by the protocol, with the
+            /// subscription ID.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            _meta: Option<Map<String, Value>>,
+        },
         /// An optional notification from the server to the client, informing it of
-        /// completion of an out-of-band elicitation request.
+        /// completion of an out-of-band elicitation request. Legacy only.
         #[serde(rename = "notifications/elicitation/complete")]
         ElicitationComplete {
             /// The ID of the elicitation that completed.
@@ -3834,16 +4429,71 @@ pub mod schema {
         String,
     }
 
+    /// The notification types of one subscription. Each type is opt-in: the
+/// server sends no type that the filter leaves out.
+#[derive(Clone, Debug, Default, Deserialize<'de>, PartialEq, Serialize)]
+    pub struct SubscriptionFilter {
+        /// Receive `notifications/tools/list_changed`.
+        #[serde(rename = "toolsListChanged", skip_serializing_if = "Option::is_none")]
+        pub tools_list_changed: Option<bool>,
+        /// Receive `notifications/prompts/list_changed`.
+        #[serde(rename = "promptsListChanged", skip_serializing_if = "Option::is_none")]
+        pub prompts_list_changed: Option<bool>,
+        /// Receive `notifications/resources/list_changed`.
+        #[serde(
+            rename = "resourcesListChanged",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub resources_list_changed: Option<bool>,
+        /// Receive `notifications/resources/updated` for these resource URIs.
+        #[serde(
+            rename = "resourceSubscriptions",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub resource_subscriptions: Option<Vec<String>>,
+        /// Extension fields, such as the `taskIds` of the Tasks extension.
+        #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
+        pub _extra: HashMap<String, Value>,
+    }
+
+    impl SubscriptionFilter {
+        /// Return whether the filter selects no notification type.
+        pub fn is_empty(&self) -> bool;
+
+        /// Subscribe to the prompt list.
+        pub fn with_prompts_list_changed(self) -> Self;
+
+        /// Subscribe to the updates of one resource.
+        pub fn with_resource(self, uri: impl Into<String>) -> Self;
+
+        /// Subscribe to the resource list.
+        pub fn with_resources_list_changed(self) -> Self;
+
+        /// Subscribe to the tool list.
+        pub fn with_tools_list_changed(self) -> Self;
+    }
+
     /// An ordered, non-empty set of supported MCP protocol versions.
     #[derive(Clone, Debug, Default, Eq, PartialEq)]
     pub struct SupportedProtocolVersions {/* private fields */}
 
     impl SupportedProtocolVersions {
+        /// Return the versions in preference order.
+        pub fn as_slice(&self) -> &[ProtocolVersion];
+
         /// Return whether this set contains `version`.
         pub fn contains(&self, version: &ProtocolVersion) -> bool;
 
         /// Return the server's latest supported version.
         pub fn latest(&self) -> &ProtocolVersion;
+
+        /// The legacy versions only: a client or server that keeps the
+        /// `initialize` handshake and never speaks a modern revision.
+        pub fn legacy_only() -> Self;
+
+        /// The modern versions only: a client or server that never speaks a
+        /// legacy revision. It rehearses the removal of the legacy era.
+        pub fn modern_only() -> Self;
 
         /// Create a supported-version set in preference order.
         ///
@@ -3854,8 +4504,15 @@ pub mod schema {
             versions: impl IntoIterator<Item = ProtocolVersion>,
         ) -> Result<Self, SupportedProtocolVersionsError>;
 
+        /// Return the versions of `era`, in preference order, or `None` when the
+        /// set has none.
+        pub fn of_era(&self, era: Era) -> Option<Self>;
+
         /// Return the first client-preferred version.
         pub fn preferred(&self) -> &ProtocolVersion;
+
+        /// Return whether the set has a version of `era`.
+        pub fn supports_era(&self, era: Era) -> bool;
     }
 
     /// Failure to construct a supported MCP protocol version set.
@@ -4520,6 +5177,15 @@ pub mod schema {
         pub fn new(content_type: impl Into<String>, fields: Map<String, Value>) -> Self;
     }
 
+    /// The `data` of an unsupported-protocol-version error.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize)]
+    pub struct UnsupportedProtocolVersionData {
+        /// The versions that the server supports.
+        pub supported: Vec<String>,
+        /// The version that the request named.
+        pub requested: String,
+    }
+
     /// Multi-select enum schema whose options have no display titles.
 #[derive(Clone, Debug, Deserialize<'de>, Serialize)]
     pub struct UntitledMultiSelectEnumSchema {
@@ -4576,4 +5242,35 @@ pub mod schema {
         #[serde(skip_serializing_if = "Option::is_none")]
         pub default: Option<String>,
     }
+
+    /// Return whether a complete result of `method` carries cache hints.
+    pub fn is_cacheable_method(method: &str) -> bool;
+
+    /// Turn the result of `method` into its legacy wire form.
+    ///
+    /// The projection removes the fields that only modern revisions define. A
+    /// legacy revision allows only object-shaped structured output, so it drops a
+    /// tool `outputSchema` whose root is not an object, and a `structuredContent`
+    /// that is not an object. The text content of a tool result stays.
+    pub fn project_legacy_result(method: &str, result: &mut Value);
+
+    /// Turn the result of `method` into its modern wire form.
+    ///
+    /// The projection adds `resultType: "complete"` when the result has no type,
+    /// the cache hints of a cacheable complete result that has none, and the
+    /// server software under `_meta` when `server_info` is given and the result
+    /// has none. It removes the fields that only legacy revisions define.
+    pub fn project_modern_result(
+        method: &str,
+        result: &mut Value,
+        server_info: Option<&Implementation>,
+        cache: CacheHints,
+    );
+
+    /// Return the subscription ID in a notification `_meta`, if present.
+    pub fn subscription_id(meta: Option<&Map<String, Value>>) -> Option<RequestId>;
+
+    /// Return the `_meta` that ties a notification or the closing result to the
+    /// subscription opened by the request `id`.
+    pub fn subscription_meta(id: &RequestId) -> Map<String, Value>;
 }

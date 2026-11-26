@@ -3,7 +3,7 @@
 // Package: tmcp-http
 // Publish: crates.io
 // Workspace dependencies: tmcp
-// Workspace dependents: tmcp-examples
+// Workspace dependents: tmcp-examples (dev)
 // Unnameable: crate::auth::server::middleware::BearerAuthMiddleware
 
 //! # tmcp-http

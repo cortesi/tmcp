@@ -156,12 +156,9 @@ pub fn generate_list_tools(info: &ServerInfo, args: &ServerMacroArgs) -> TokenSt
                     ));
                 }
             }
-            Ok(::tmcp::schema::ListToolsResult {
-                tools,
-                next_cursor: None,
-                _meta: None,
-                _extra: Default::default(),
-            })
+            let mut result = ::tmcp::schema::ListToolsResult::new();
+            result.tools = tools;
+            Ok(result)
         }
     }
 }

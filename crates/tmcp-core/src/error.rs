@@ -3,7 +3,7 @@ use std::{io, result::Result as StdResult};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::schema::CallToolResult;
+use crate::schema::{CallToolResult, ClientCapabilities, InputRequiredResult};
 
 #[derive(Error, Debug, Clone)]
 /// Error type for MCP operations.
@@ -132,6 +132,38 @@ pub enum Error {
         /// The payload limit, in bytes.
         limit: usize,
     },
+
+    /// The server does not support the protocol version of the request.
+    #[error("Unsupported protocol version {requested}; the server supports {supported:?}")]
+    UnsupportedProtocolVersion {
+        /// The versions that the server supports.
+        supported: Vec<String>,
+        /// The version that the request named.
+        requested: String,
+    },
+
+    /// The request needs client capabilities that it did not declare.
+    #[error("The request needs client capabilities that it did not declare")]
+    MissingClientCapability(Box<ClientCapabilities>),
+
+    /// The HTTP headers of a request do not match its body, or a required
+    /// header is missing or malformed.
+    #[error("Header mismatch: {0}")]
+    HeaderMismatch(String),
+
+    /// The operation exists only in the legacy era, and the request or the
+    /// connection is modern.
+    #[error("{0} needs a legacy MCP connection")]
+    RequiresLegacy(String),
+
+    /// The state of an input-required retry is invalid, expired, or used.
+    #[error("Input state rejected: {0}")]
+    InputExpired(String),
+
+    /// The handler needs client input before it can finish. The framework
+    /// answers the request with this input-required result.
+    #[error("The request needs client input")]
+    InputRequired(Box<InputRequiredResult>),
 }
 
 #[derive(Debug, Clone, Error)]

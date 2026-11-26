@@ -444,6 +444,9 @@ pub trait ServerHandler: Send + Sync {
             ClientRequest::Initialize { .. } => Err(Error::InvalidRequest(
                 "initialize is handled by the connection".into(),
             )),
+            ClientRequest::Discover { .. } | ClientRequest::SubscriptionsListen { .. } => {
+                Err(Error::MethodNotFound(request.method().to_owned()))
+            }
             ClientRequest::Ping { .. } => {
                 info!("Server received ping request, sending automatic response");
                 empty_result(self.pong(context).await)
@@ -456,6 +459,7 @@ pub trait ServerHandler: Send + Sync {
                 arguments,
                 task,
                 _meta,
+                ..
             } => {
                 // A protocol extension reads its own `_meta` key from the
                 // call context, so preserve the other fields alongside the
@@ -490,7 +494,7 @@ pub trait ServerHandler: Send + Sync {
             ClientRequest::ListResourceTemplates { cursor, _meta: _ } => {
                 serialize_result(self.list_resource_templates(context, cursor).await)
             }
-            ClientRequest::ReadResource { uri, _meta: _ } => {
+            ClientRequest::ReadResource { uri, .. } => {
                 serialize_result(self.read_resource(context, uri).await)
             }
             ClientRequest::Subscribe { uri, _meta: _ } => {
@@ -503,9 +507,7 @@ pub trait ServerHandler: Send + Sync {
                 serialize_result(self.list_prompts(context, cursor).await)
             }
             ClientRequest::GetPrompt {
-                name,
-                arguments,
-                _meta: _,
+                name, arguments, ..
             } => serialize_result(self.get_prompt(context, name, arguments).await),
             ClientRequest::Complete {
                 reference,

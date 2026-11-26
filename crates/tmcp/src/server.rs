@@ -828,7 +828,8 @@ fn notification_permitted(caps: &ServerCapabilities, notification: &ServerNotifi
             .as_ref()
             .and_then(|c| c.list_changed)
             .unwrap_or(false),
-        ServerNotification::ElicitationComplete { .. } => true,
+        ServerNotification::ElicitationComplete { .. }
+        | ServerNotification::SubscriptionsAcknowledged { .. } => true,
         ServerNotification::TaskStatus { .. } => caps.tasks.is_some(),
         ServerNotification::Progress { .. } | ServerNotification::Cancelled { .. } => true,
     }

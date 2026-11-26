@@ -11,15 +11,31 @@ use crate::{Arguments, macros::with_open_meta};
 #[serde(tag = "method")]
 /// Requests issued by the client.
 pub enum ClientRequest {
+    #[serde(rename = "server/discover")]
+    /// Ask a modern server for its versions, capabilities, and identity.
+    Discover {
+        /// Request metadata reserved by the protocol.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        _meta: Option<RequestMeta>,
+    },
+    #[serde(rename = "subscriptions/listen")]
+    /// Open a stream of the change notifications that the filter selects.
+    SubscriptionsListen {
+        /// The notification types of the subscription.
+        notifications: SubscriptionFilter,
+        /// Request metadata reserved by the protocol.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        _meta: Option<RequestMeta>,
+    },
     #[serde(rename = "ping")]
-    /// Ping the server.
+    /// Ping the server. Legacy only.
     Ping {
         /// Request metadata reserved by the protocol.
         #[serde(skip_serializing_if = "Option::is_none")]
         _meta: Option<RequestMeta>,
     },
     #[serde(rename = "initialize")]
-    /// Initialize a new session with the server.
+    /// Initialize a new session with the server. Legacy only.
     Initialize {
         /// The latest version of the Model Context Protocol that the client
         /// supports. The client MAY decide to support older versions as well.
@@ -50,7 +66,7 @@ pub enum ClientRequest {
         _meta: Option<RequestMeta>,
     },
     #[serde(rename = "logging/setLevel")]
-    /// Set the server logging level.
+    /// Set the server logging level. Legacy only.
     SetLevel {
         /// The level of logging that the client wants to receive from the
         /// server.
@@ -67,6 +83,12 @@ pub enum ClientRequest {
         /// Arguments to use for templating the prompt.
         #[serde(skip_serializing_if = "Option::is_none")]
         arguments: Option<HashMap<String, String>>,
+        /// The answers to an earlier input-required result, on a retry.
+        #[serde(rename = "inputResponses", skip_serializing_if = "Option::is_none")]
+        input_responses: Option<InputResponses>,
+        /// The request state of an earlier input-required result, on a retry.
+        #[serde(rename = "requestState", skip_serializing_if = "Option::is_none")]
+        request_state: Option<String>,
         /// Request metadata reserved by the protocol.
         #[serde(skip_serializing_if = "Option::is_none")]
         _meta: Option<RequestMeta>,
@@ -112,12 +134,18 @@ pub enum ClientRequest {
     ReadResource {
         /// The URI of the resource to read.
         uri: String,
+        /// The answers to an earlier input-required result, on a retry.
+        #[serde(rename = "inputResponses", skip_serializing_if = "Option::is_none")]
+        input_responses: Option<InputResponses>,
+        /// The request state of an earlier input-required result, on a retry.
+        #[serde(rename = "requestState", skip_serializing_if = "Option::is_none")]
+        request_state: Option<String>,
         /// Request metadata reserved by the protocol.
         #[serde(skip_serializing_if = "Option::is_none")]
         _meta: Option<RequestMeta>,
     },
     #[serde(rename = "resources/subscribe")]
-    /// Subscribe to resource updates.
+    /// Subscribe to resource updates. Legacy only.
     Subscribe {
         /// The URI of the resource to subscribe to.
         uri: String,
@@ -126,7 +154,7 @@ pub enum ClientRequest {
         _meta: Option<RequestMeta>,
     },
     #[serde(rename = "resources/unsubscribe")]
-    /// Unsubscribe from resource updates.
+    /// Unsubscribe from resource updates. Legacy only.
     Unsubscribe {
         /// The URI of the resource to unsubscribe from.
         uri: String,
@@ -145,6 +173,12 @@ pub enum ClientRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         /// Task augmentation metadata for the tool call.
         task: Option<TaskMetadata>,
+        /// The answers to an earlier input-required result, on a retry.
+        #[serde(rename = "inputResponses", skip_serializing_if = "Option::is_none")]
+        input_responses: Option<InputResponses>,
+        /// The request state of an earlier input-required result, on a retry.
+        #[serde(rename = "requestState", skip_serializing_if = "Option::is_none")]
+        request_state: Option<String>,
         /// Request metadata reserved by the protocol.
         #[serde(skip_serializing_if = "Option::is_none")]
         _meta: Option<RequestMeta>,
@@ -206,6 +240,19 @@ pub enum ClientRequest {
 }
 
 impl ClientRequest {
+    /// Create a new Discover request
+    pub fn discover() -> Self {
+        Self::Discover { _meta: None }
+    }
+
+    /// Create a new SubscriptionsListen request
+    pub fn subscriptions_listen(notifications: SubscriptionFilter) -> Self {
+        Self::SubscriptionsListen {
+            notifications,
+            _meta: None,
+        }
+    }
+
     /// Create a new Ping request
     pub fn ping() -> Self {
         Self::Ping { _meta: None }
@@ -249,6 +296,8 @@ impl ClientRequest {
         Self::GetPrompt {
             name: name.into(),
             arguments,
+            input_responses: None,
+            request_state: None,
             _meta: None,
         }
     }
@@ -281,6 +330,8 @@ impl ClientRequest {
     pub fn read_resource(uri: impl Into<String>) -> Self {
         Self::ReadResource {
             uri: uri.into(),
+            input_responses: None,
+            request_state: None,
             _meta: None,
         }
     }
@@ -311,6 +362,8 @@ impl ClientRequest {
             name: name.into(),
             arguments,
             task,
+            input_responses: None,
+            request_state: None,
             _meta: None,
         }
     }
@@ -329,9 +382,11 @@ impl ClientRequest {
             name: name.into(),
             arguments,
             task,
+            input_responses: None,
+            request_state: None,
             _meta: Some(RequestMeta {
-                progress_token: None,
                 other: meta,
+                ..RequestMeta::default()
             }),
         }
     }
@@ -376,9 +431,37 @@ impl ClientRequest {
         }
     }
 
+    /// Return the request `_meta`, creating it when absent.
+    pub fn meta_mut(&mut self) -> &mut RequestMeta {
+        let meta = match self {
+            Self::Discover { _meta, .. }
+            | Self::SubscriptionsListen { _meta, .. }
+            | Self::Ping { _meta }
+            | Self::Initialize { _meta, .. }
+            | Self::Complete { _meta, .. }
+            | Self::SetLevel { _meta, .. }
+            | Self::GetPrompt { _meta, .. }
+            | Self::ListPrompts { _meta, .. }
+            | Self::ListResources { _meta, .. }
+            | Self::ListResourceTemplates { _meta, .. }
+            | Self::ReadResource { _meta, .. }
+            | Self::Subscribe { _meta, .. }
+            | Self::Unsubscribe { _meta, .. }
+            | Self::CallTool { _meta, .. }
+            | Self::ListTools { _meta, .. }
+            | Self::GetTask { _meta, .. }
+            | Self::GetTaskPayload { _meta, .. }
+            | Self::ListTasks { _meta, .. }
+            | Self::CancelTask { _meta, .. } => _meta,
+        };
+        meta.get_or_insert_with(RequestMeta::default)
+    }
+
     /// Get the method name for this request
     pub fn method(&self) -> &'static str {
         match self {
+            Self::Discover { .. } => "server/discover",
+            Self::SubscriptionsListen { .. } => "subscriptions/listen",
             Self::Ping { .. } => "ping",
             Self::Initialize { .. } => "initialize",
             Self::Complete { .. } => "completion/complete",
@@ -770,8 +853,20 @@ pub enum ServerNotification {
         _meta: Option<Map<String, Value>>,
     },
 
+    /// The first message of a subscription: the notification types that the
+    /// server agreed to send.
+    #[serde(rename = "notifications/subscriptions/acknowledged")]
+    SubscriptionsAcknowledged {
+        /// The subset of the requested types that the server honors.
+        notifications: SubscriptionFilter,
+        /// Notification metadata reserved by the protocol, with the
+        /// subscription ID.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        _meta: Option<Map<String, Value>>,
+    },
+
     /// An optional notification from the server to the client, informing it of
-    /// completion of an out-of-band elicitation request.
+    /// completion of an out-of-band elicitation request. Legacy only.
     #[serde(rename = "notifications/elicitation/complete")]
     ElicitationComplete {
         /// The ID of the elicitation that completed.
@@ -1117,9 +1212,9 @@ pub struct ElicitRequestURLParams {
     pub message: String,
 
     /// The ID of the elicitation, which must be unique within the context of
-    /// the server.
-    #[serde(rename = "elicitationId")]
-    pub elicitation_id: String,
+    /// the server. Legacy revisions require it; modern revisions drop it.
+    #[serde(rename = "elicitationId", skip_serializing_if = "Option::is_none")]
+    pub elicitation_id: Option<String>,
 
     /// The URL that the user should navigate to.
     pub url: String,

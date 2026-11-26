@@ -2,7 +2,7 @@
 //
 // Package: tmcp-examples
 // Publish: no
-// Workspace dependencies: tmcp, tmcp-http
+// Workspace dependencies: tmcp
 // Workspace dependents: none
 
 //! Example programs for tmcp.
