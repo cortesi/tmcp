@@ -148,7 +148,7 @@ mod tests {
     async fn inspect_server_collects_mcp_api() {
         let api = inspect_server(&ApiServer).await.expect("inspect server");
 
-        assert_eq!(api.initialize.server_info.name, "api-server");
+        assert_eq!(api.server.server_info.as_ref().unwrap().name, "api-server");
         assert_eq!(
             api.tools
                 .iter()
@@ -181,7 +181,7 @@ mod tests {
             .await
             .expect("inspect client");
 
-        assert_eq!(api.initialize.server_info.name, "api-server");
+        assert_eq!(api.server.server_info.as_ref().unwrap().name, "api-server");
         assert_eq!(
             api.tools
                 .iter()
@@ -285,7 +285,10 @@ mod tests {
             .await
             .expect("inspect server");
 
-        assert_eq!(api.initialize.server_info.name, "no-capabilities-server");
+        assert_eq!(
+            api.server.server_info.as_ref().unwrap().name,
+            "no-capabilities-server"
+        );
         assert!(api.tools.is_empty());
         assert!(api.resources.is_empty());
         assert!(api.resource_templates.is_empty());

@@ -278,8 +278,9 @@ impl From<std::io::Error> for Error {}
 #[derive(Clone, Debug, Deserialize<'de>, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpApi {
-    /// The server's initialize response for the inspection client.
-    pub initialize: InitializeResult,
+    /// The server's description for the inspection client: its software,
+    /// capabilities, and instructions, at the inspection's protocol version.
+    pub server: ServerDescription,
     /// Tools advertised by `tools/list`.
     pub tools: Vec<Tool>,
     /// Resources advertised by `resources/list`.
@@ -295,7 +296,7 @@ impl McpApi {
     ///
     /// The digest canonicalizes ordering by tool name, resource URI, resource
     /// template URI template, and prompt name before hashing the full
-    /// serialized [`McpApi`], including the initialize response and
+    /// serialized [`McpApi`], including the server description and
     /// advertised schemas. Treat the value as stable for one tmcp release
     /// series; downstream caches should tolerate invalidation when tmcp
     /// changes the protocol model.

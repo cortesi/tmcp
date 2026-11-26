@@ -968,7 +968,9 @@ impl ModernEndpoint {
     /// Route a request: `None` for a request without a modern protocol
     /// version, and else its request context or the error that answers it.
     pub fn route(&self, request: &JSONRPCRequest) -> Option<Result<RequestContext>> {
-        if request_era(request) != Era::Modern {
+        // A legacy server serves no modern request.
+        if request_era(request) != Era::Modern || !self.dispatch.versions.supports_era(Era::Modern)
+        {
             return None;
         }
         Some(

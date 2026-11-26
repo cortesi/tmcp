@@ -160,11 +160,15 @@ pub fn route(
     if method == "initialize" {
         return Ok(Routed::Initialize);
     }
+    // A server without modern versions is a legacy server: like a server of
+    // 2025-11-25, it ignores the modern `_meta` and knows no modern method,
+    // so a probing client falls back to `initialize`.
     let meta = request
         .request
         .params
         .as_ref()
-        .and_then(|params| params._meta.as_ref());
+        .and_then(|params| params._meta.as_ref())
+        .filter(|_| versions.supports_era(Era::Modern));
     if let Some(context) = meta.and_then(RequestContext::from_meta) {
         let context = context?;
         if context.era() != Era::Modern || !versions.contains(&context.protocol_version) {
@@ -178,6 +182,9 @@ pub fn route(
         }
         return Ok(Routed::Request(Box::new(context)));
     }
+    if modern_only_method(method) {
+        return Err(Error::MethodNotFound(method.to_owned()));
+    }
     let Some(session) = legacy else {
         return Err(Error::InvalidParams(
             "the request has no io.modelcontextprotocol/protocolVersion in _meta, and the \
@@ -185,9 +192,6 @@ pub fn route(
                 .to_owned(),
         ));
     };
-    if modern_only_method(method) {
-        return Err(Error::MethodNotFound(method.to_owned()));
-    }
     Ok(Routed::Request(Box::new(session.request_context())))
 }
 

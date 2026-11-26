@@ -1,25 +1,27 @@
-//! Integration tests for rmcp and tmcp interoperability
-//!
-//! This module contains actual integration tests that verify both
-//! implementations can communicate with each other correctly.
+//! Interoperability with rmcp, the official Rust SDK, in both protocol eras
+//! and both directions.
 
 #[cfg(test)]
 mod tests {
     use std::{collections::HashMap, result::Result as StdResult, sync::Arc};
 
     use async_trait::async_trait;
-    use rmcp::{ServiceExt, model as rmcp_model};
+    use rmcp::{
+        ClientLifecycleMode, ClientServiceExt, RoleClient, RoleServer, Service, ServiceExt,
+        handler::server,
+        model as rmcp_model,
+        service::{RequestContext, RunningService},
+    };
     use rmcp_model::{CallToolRequestParams, InitializeRequestParams, PaginatedRequestParams};
     use serde_json::json;
     use tmcp::{
-        Arguments, Client, Error, Result, Server, ServerCtx, ServerHandler, ToolError, schema::*,
-        testutils::make_duplex_pair,
+        Arguments, Client, Error, Result, Server, ServerCtx, ServerHandle, ServerHandler,
+        ToolError, schema::*,
     };
     use tokio::{
-        io::duplex,
-        time::{Duration, sleep, timeout},
+        io::{DuplexStream, duplex},
+        task::JoinHandle,
     };
-    use tracing_subscriber::fmt;
 
     struct EchoConnection;
 
@@ -86,199 +88,214 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_tmcp_server_with_rmcp_client() {
-        // Initialize a tracing subscriber so that we get helpful debug output
-        // if this test fails or hangs. We deliberately call `try_init`
-        // so that it's no-op when a subscriber has already been
-        // installed by another test.
-        fmt::try_init().ok();
-        // Create bidirectional streams for communication using the shared test
-        // utility.
-        let (server_reader, server_writer, client_reader, client_writer) = make_duplex_pair();
-
-        // Create tmcp server - capabilities come from handler's initialize
-        // response
-        let server = Server::new(|| EchoConnection);
-
-        // Start tmcp server in background using the new serve_stream method
-        let server_handle = tmcp::ServerHandle::from_stream(server, server_reader, server_writer)
+    /// Start a tmcp echo server of `versions` on one end of a duplex pair,
+    /// and return the handle and the other end.
+    async fn tmcp_server(
+        versions: SupportedProtocolVersions,
+    ) -> (ServerHandle, (DuplexStream, DuplexStream)) {
+        let (client_reader, server_writer) = duplex(8192);
+        let (server_reader, client_writer) = duplex(8192);
+        let server = Server::new(|| EchoConnection).with_protocol_versions(versions);
+        let handle = ServerHandle::from_stream(server, server_reader, server_writer)
             .await
-            .expect("Failed to start server");
+            .expect("start server");
+        (handle, (client_reader, client_writer))
+    }
 
-        // Give server time to start
-        sleep(Duration::from_millis(100)).await;
-
-        // Create rmcp client using the streams
-        let client_transport = (client_reader, client_writer);
-
-        // Connect rmcp client - initialization happens automatically
-        let client = timeout(Duration::from_secs(5), ().serve(client_transport))
-            .await
-            .expect("Client connection timed out")
-            .expect("Failed to connect client");
-
-        // List tools
-        let tools = client.list_tools(None).await.unwrap();
+    /// Call the echo tool through an rmcp client, and check its answer.
+    async fn echo_through<S>(client: &RunningService<RoleClient, S>)
+    where
+        S: Service<RoleClient>,
+    {
+        let tools = client.list_tools(None).await.expect("list tools");
         assert_eq!(tools.tools.len(), 1);
         assert_eq!(tools.tools[0].name, "echo");
-
-        // Call echo tool
         let mut args = serde_json::Map::new();
         args.insert("message".to_string(), json!("Hello from rmcp!"));
-
         let result = client
-            .call_tool(rmcp_model::CallToolRequestParams::new("echo").with_arguments(args))
+            .call_tool(CallToolRequestParams::new("echo").with_arguments(args))
             .await
-            .unwrap();
-
-        // Verify result
-        assert_eq!(result.content.len(), 1);
+            .expect("call echo");
         match &result.content[0] {
-            rmcp_model::ContentBlock::Text(text_content) => {
-                assert_eq!(&text_content.text, "Hello from rmcp!");
-            }
-            _ => panic!("Expected text content"),
+            rmcp_model::ContentBlock::Text(text) => assert_eq!(text.text, "Hello from rmcp!"),
+            other => panic!("expected text content, got {other:?}"),
         }
+    }
 
-        // Cleanup: we drop the client first so that the underlying transport is
-        // closed and the server task can finish. To avoid hanging the test in
-        // the unlikely case that it doesn't shut down promptly, we wrap
-        // the wait in a short timeout.
-        drop(client);
+    /// Return the protocol version that an rmcp client settled on.
+    fn version_of<S>(client: &RunningService<RoleClient, S>) -> Option<rmcp_model::ProtocolVersion>
+    where
+        S: Service<RoleClient>,
+    {
+        client.peer_info().map(|info| info.protocol_version.clone())
+    }
 
-        // Give the server task a moment to observe the closed connection and
-        // shut itself down. We ignore any timeout errors here because
-        // the important part of the test (inter-operability) has
-        // already completed.
-        timeout(Duration::from_millis(100), server_handle.stop())
-            .await
-            .ok();
+    /// The dual-era version set.
+    fn dual() -> SupportedProtocolVersions {
+        SupportedProtocolVersions::new([ProtocolVersion::V2026_07_28, ProtocolVersion::V2025_11_25])
+            .unwrap()
     }
 
     #[tokio::test]
-    async fn test_rmcp_server_with_tmcp_client() {
-        use rmcp::{
-            handler::server::ServerHandler,
-            service::{RequestContext, RoleServer},
-        };
+    async fn an_rmcp_client_speaks_legacy_to_a_tmcp_server() {
+        let (_server, transport) = tmcp_server(SupportedProtocolVersions::default()).await;
+        let client = ().serve(transport).await.expect("connect");
+        assert_ne!(
+            version_of(&client),
+            Some(rmcp_model::ProtocolVersion::V_2026_07_28)
+        );
+        echo_through(&client).await;
+    }
 
-        // Create a simple rmcp server
-        #[derive(Debug, Clone)]
-        struct TestRmcpServer;
+    #[tokio::test]
+    async fn an_rmcp_client_speaks_modern_to_a_tmcp_server() {
+        let (_server, transport) = tmcp_server(dual()).await;
+        let client = ()
+            .serve_with_lifecycle(
+                transport,
+                ClientLifecycleMode::Discover {
+                    preferred_versions: vec![rmcp_model::ProtocolVersion::V_2026_07_28],
+                },
+            )
+            .await
+            .expect("connect");
+        assert_eq!(
+            version_of(&client),
+            Some(rmcp_model::ProtocolVersion::V_2026_07_28)
+        );
+        echo_through(&client).await;
+    }
 
-        impl ServerHandler for TestRmcpServer {
-            async fn initialize(
-                &self,
-                _request: InitializeRequestParams,
-                _ctx: RequestContext<RoleServer>,
-            ) -> StdResult<rmcp_model::InitializeResult, rmcp::ErrorData> {
-                Ok(
-                    rmcp_model::InitializeResult::new(rmcp_model::ServerCapabilities::default())
-                        .with_server_info(rmcp_model::Implementation::new(
-                            "test-rmcp-server",
-                            "0.1.0",
-                        )),
-                )
-            }
+    #[tokio::test]
+    async fn an_auto_rmcp_client_falls_back_to_a_legacy_tmcp_server() {
+        let (_server, transport) = tmcp_server(SupportedProtocolVersions::legacy_only()).await;
+        let client = ()
+            .serve_with_lifecycle(
+                transport,
+                ClientLifecycleMode::Auto {
+                    preferred_versions: vec![rmcp_model::ProtocolVersion::V_2026_07_28],
+                    legacy_version: None,
+                },
+            )
+            .await
+            .expect("connect");
+        assert_ne!(
+            version_of(&client),
+            Some(rmcp_model::ProtocolVersion::V_2026_07_28)
+        );
+        echo_through(&client).await;
+    }
 
-            async fn list_tools(
-                &self,
-                _params: Option<PaginatedRequestParams>,
-                _ctx: RequestContext<RoleServer>,
-            ) -> StdResult<rmcp_model::ListToolsResult, rmcp::ErrorData> {
-                let mut schema = serde_json::Map::new();
-                schema.insert("type".to_string(), json!("object"));
+    /// An rmcp server with one tool that reverses a string.
+    #[derive(Debug, Clone)]
+    struct ReverseServer;
 
-                let mut properties = serde_json::Map::new();
-                properties.insert(
-                    "text".to_string(),
-                    json!({
-                        "type": "string",
-                        "description": "Text to reverse"
-                    }),
-                );
-                schema.insert("properties".to_string(), json!(properties));
-                schema.insert("required".to_string(), json!(["text"]));
-
-                Ok(rmcp_model::ListToolsResult::with_all_items(vec![
-                    rmcp_model::Tool::new("reverse", "Reverses a string", Arc::new(schema)),
-                ]))
-            }
-
-            async fn call_tool(
-                &self,
-                params: CallToolRequestParams,
-                _ctx: RequestContext<RoleServer>,
-            ) -> StdResult<rmcp_model::CallToolResult, rmcp::ErrorData> {
-                if params.name == "reverse" {
-                    let text = params
-                        .arguments
-                        .as_ref()
-                        .and_then(|args| args.get("text"))
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| {
-                            rmcp::ErrorData::invalid_params("reverse: Missing text parameter", None)
-                        })?;
-
-                    let reversed = text.chars().rev().collect::<String>();
-
-                    Ok(rmcp_model::CallToolResult::success(vec![
-                        rmcp_model::ContentBlock::text(reversed),
-                    ]))
-                } else {
-                    Err(rmcp::ErrorData::invalid_request("Unknown tool", None))
-                }
-            }
+    impl server::ServerHandler for ReverseServer {
+        async fn initialize(
+            &self,
+            _request: InitializeRequestParams,
+            _ctx: RequestContext<RoleServer>,
+        ) -> StdResult<rmcp_model::InitializeResult, rmcp::ErrorData> {
+            Ok(rmcp_model::InitializeResult::new(
+                rmcp_model::ServerCapabilities::builder()
+                    .enable_tools()
+                    .build(),
+            )
+            .with_server_info(rmcp_model::Implementation::new("test-rmcp-server", "0.1.0")))
         }
 
-        // Create bidirectional streams
+        fn get_info(&self) -> rmcp_model::ServerConfig {
+            rmcp_model::ServerConfig::new(
+                rmcp_model::ServerCapabilities::builder()
+                    .enable_tools()
+                    .build(),
+            )
+            .with_server_info(rmcp_model::Implementation::new("test-rmcp-server", "0.1.0"))
+        }
+
+        async fn list_tools(
+            &self,
+            _params: Option<PaginatedRequestParams>,
+            _ctx: RequestContext<RoleServer>,
+        ) -> StdResult<rmcp_model::ListToolsResult, rmcp::ErrorData> {
+            let schema = json!({
+                "type": "object",
+                "properties": {"text": {"type": "string", "description": "Text to reverse"}},
+                "required": ["text"]
+            });
+            let serde_json::Value::Object(schema) = schema else {
+                unreachable!("the schema is an object");
+            };
+            Ok(rmcp_model::ListToolsResult::with_all_items(vec![
+                rmcp_model::Tool::new("reverse", "Reverses a string", Arc::new(schema)),
+            ]))
+        }
+
+        async fn call_tool(
+            &self,
+            params: CallToolRequestParams,
+            _ctx: RequestContext<RoleServer>,
+        ) -> StdResult<rmcp_model::CallToolResponse, rmcp::ErrorData> {
+            if params.name != "reverse" {
+                return Err(rmcp::ErrorData::invalid_request("Unknown tool", None));
+            }
+            let text = params
+                .arguments
+                .as_ref()
+                .and_then(|args| args.get("text"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| rmcp::ErrorData::invalid_params("reverse: Missing text", None))?;
+            let reversed = text.chars().rev().collect::<String>();
+            Ok(
+                rmcp_model::CallToolResult::success(vec![rmcp_model::ContentBlock::text(reversed)])
+                    .into(),
+            )
+        }
+    }
+
+    /// Serve the rmcp reverse server on one end of a duplex pair, and
+    /// connect a tmcp client of `versions` to the other.
+    async fn connect_to_rmcp(versions: SupportedProtocolVersions) -> (Client, JoinHandle<()>) {
         let (client_reader, server_writer) = duplex(8192);
         let (server_reader, client_writer) = duplex(8192);
-
-        // Start rmcp server
-        let server = TestRmcpServer;
-        let server_handle = tokio::spawn(async move {
-            let transport = (server_reader, server_writer);
-            let _service = server.serve(transport).await.unwrap();
-            // Keep the server running
-            sleep(Duration::from_secs(10)).await;
+        let server = tokio::spawn(async move {
+            let service = ReverseServer
+                .serve((server_reader, server_writer))
+                .await
+                .expect("serve");
+            service.waiting().await.ok();
         });
-
-        // Give server time to start
-        sleep(Duration::from_millis(100)).await;
-
-        // Create tmcp client
-        let mut client = Client::new("test-client", "0.1.0");
-        let init_result = client
+        let mut client = Client::new("test-client", "0.1.0").with_protocol_versions(versions);
+        let description = client
             .connect_stream(client_reader, client_writer)
             .await
-            .unwrap();
+            .expect("connect");
+        assert_eq!(
+            description
+                .server_info
+                .as_ref()
+                .map(|info| info.name.as_str()),
+            Some("test-rmcp-server")
+        );
+        (client, server)
+    }
 
-        // Check server info is valid
-        assert!(!init_result.server_info.as_ref().unwrap().name.is_empty());
-
-        // List tools from rmcp server
-        let tools = client.list_tools(None).await.unwrap();
-        assert_eq!(tools.tools.len(), 1);
-        assert_eq!(tools.tools[0].name, "reverse");
-
-        // Call reverse tool - HashMap implements Serialize so can be passed
-        // directly
-        let mut args = HashMap::new();
-        args.insert("text".to_string(), json!("hello"));
-        let result = client.call_tool("reverse", args).await.unwrap();
-
-        // Verify reversed result
-        assert_eq!(result.content.len(), 1);
-        match &result.content[0] {
-            ContentBlock::Text(text) => {
-                assert_eq!(text.text, "olleh");
-            }
-            _ => panic!("Expected text content"),
+    #[tokio::test]
+    async fn a_tmcp_client_reaches_an_rmcp_server_in_each_era() {
+        for (versions, era) in [
+            (dual(), Era::Modern),
+            (SupportedProtocolVersions::legacy_only(), Era::Legacy),
+        ] {
+            let (client, server) = connect_to_rmcp(versions).await;
+            assert_eq!(client.era(), Some(era));
+            let tools = client.list_tools(None).await.expect("list tools");
+            assert_eq!(tools.tools.len(), 1);
+            assert_eq!(tools.tools[0].name, "reverse");
+            let mut args = HashMap::new();
+            args.insert("text".to_string(), json!("hello"));
+            let result = client.call_tool("reverse", args).await.expect("call");
+            assert_eq!(result.text(), Some("olleh"), "{era:?}");
+            server.abort();
         }
-
-        // Cleanup
-        server_handle.abort();
     }
 }

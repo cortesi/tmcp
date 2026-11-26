@@ -264,10 +264,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_legacy_only_server_refuses_modern_requests() {
+    async fn a_legacy_only_server_acts_as_a_legacy_server() {
+        // Like a server of 2025-11-25, it knows no `server/discover` and
+        // ignores the modern `_meta`, so a probing client falls back.
         let mut conn = start(SupportedProtocolVersions::legacy_only()).await;
-        let response = modern(&mut conn, 1, "tools/list", json!({})).await;
-        assert_eq!(response["error"]["code"], -32022);
+        let response = modern(&mut conn, 1, "server/discover", json!({})).await;
+        assert_eq!(response["error"]["code"], -32601);
+        let response = modern(&mut conn, 2, "tools/list", json!({})).await;
+        assert_eq!(response["error"]["code"], -32602);
     }
 
     #[tokio::test]

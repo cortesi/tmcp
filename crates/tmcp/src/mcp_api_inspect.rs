@@ -47,33 +47,34 @@ pub async fn inspect_server_with(
         client_info: Some(options.client_info),
         log_level: None,
     });
-    let initialize = handler
-        .describe(&ctx)
-        .await?
-        .to_initialize_result(protocol_version);
-    let tools = if initialize.capabilities.tools.is_some() {
+    // The snapshot names the inspection's version, not one the framework
+    // would negotiate.
+    let mut server = handler.describe(&ctx).await?;
+    server.supported_versions = vec![protocol_version.clone()];
+    server.protocol_version = protocol_version;
+    let tools = if server.capabilities.tools.is_some() {
         collect_tools(handler, &ctx).await?
     } else {
         Vec::new()
     };
-    let resources = if initialize.capabilities.resources.is_some() {
+    let resources = if server.capabilities.resources.is_some() {
         collect_resources(handler, &ctx).await?
     } else {
         Vec::new()
     };
-    let resource_templates = if initialize.capabilities.resources.is_some() {
+    let resource_templates = if server.capabilities.resources.is_some() {
         collect_resource_templates(handler, &ctx).await?
     } else {
         Vec::new()
     };
-    let prompts = if initialize.capabilities.prompts.is_some() {
+    let prompts = if server.capabilities.prompts.is_some() {
         collect_prompts(handler, &ctx).await?
     } else {
         Vec::new()
     };
 
     Ok(McpApi {
-        initialize,
+        server,
         tools,
         resources,
         resource_templates,
@@ -91,30 +92,30 @@ pub async fn inspect_client<C>(client: &Client<C>, server: &ServerDescription) -
 where
     C: ClientHandler + Send + 'static,
 {
-    let initialize = server.to_initialize_result(server.protocol_version.clone());
-    let tools = if initialize.capabilities.tools.is_some() {
+    let server = server.clone();
+    let tools = if server.capabilities.tools.is_some() {
         collect_client_tools(client).await?
     } else {
         Vec::new()
     };
-    let resources = if initialize.capabilities.resources.is_some() {
+    let resources = if server.capabilities.resources.is_some() {
         collect_client_resources(client).await?
     } else {
         Vec::new()
     };
-    let resource_templates = if initialize.capabilities.resources.is_some() {
+    let resource_templates = if server.capabilities.resources.is_some() {
         collect_client_resource_templates(client).await?
     } else {
         Vec::new()
     };
-    let prompts = if initialize.capabilities.prompts.is_some() {
+    let prompts = if server.capabilities.prompts.is_some() {
         collect_client_prompts(client).await?
     } else {
         Vec::new()
     };
 
     Ok(McpApi {
-        initialize,
+        server,
         tools,
         resources,
         resource_templates,

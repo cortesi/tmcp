@@ -80,8 +80,8 @@ pub fn render_mcp_api(api: &McpApi, options: McpApiRenderOptions) -> String {
 fn render_mcp_api_value(value: &Value, theme: RenderTheme) -> String {
     let mut out = String::new();
     push_line(&mut out, 0, &theme.header("MCP API"));
-    if let Some(initialize) = value.get("initialize").and_then(Value::as_object) {
-        render_initialize(&mut out, initialize, theme);
+    if let Some(server) = value.get("server").and_then(Value::as_object) {
+        render_server(&mut out, server, theme);
     }
     render_collection(
         &mut out,
@@ -122,24 +122,25 @@ fn render_mcp_api_value(value: &Value, theme: RenderTheme) -> String {
     out
 }
 
-/// Render the initialize response.
-fn render_initialize(out: &mut String, initialize: &Map<String, Value>, theme: RenderTheme) {
+/// Render the server description.
+fn render_server(out: &mut String, server: &Map<String, Value>, theme: RenderTheme) {
     push_blank(out);
     push_line(out, 0, &theme.section("Server"));
-    if let Some(server_info) = initialize.get("serverInfo").and_then(Value::as_object) {
+    if let Some(server_info) = server.get("serverInfo").and_then(Value::as_object) {
         render_server_info(out, server_info, theme);
     }
-    render_optional_field(out, initialize, "protocolVersion", "Protocol", theme, 1);
-    render_optional_field(out, initialize, "instructions", "Instructions", theme, 1);
-    if let Some(capabilities) = initialize.get("capabilities") {
+    render_optional_field(out, server, "protocolVersion", "Protocol", theme, 1);
+    render_optional_field(out, server, "instructions", "Instructions", theme, 1);
+    if let Some(capabilities) = server.get("capabilities") {
         push_line(out, 1, &theme.label("Capabilities"));
         render_value_tree(out, capabilities, theme, 2);
     }
     render_extra_fields(
         out,
-        initialize,
+        server,
         &[
             "protocolVersion",
+            "supportedVersions",
             "serverInfo",
             "instructions",
             "capabilities",
@@ -1077,7 +1078,7 @@ mod tests {
     #[test]
     fn render_mcp_api_value_can_emit_color() {
         let api = json!({
-            "initialize": {
+            "server": {
                 "protocolVersion": "2025-11-25",
                 "capabilities": {},
                 "serverInfo": { "name": "server", "version": "1.0.0" }
@@ -1102,7 +1103,7 @@ mod tests {
         serde_json::from_str(
             r#"
             {
-                "initialize": {
+                "server": {
                     "protocolVersion": "2025-11-25",
                     "capabilities": {
                         "tools": { "listChanged": true }
