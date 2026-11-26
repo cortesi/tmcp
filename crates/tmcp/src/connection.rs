@@ -439,6 +439,40 @@ pub trait ServerHandler: Send + Sync {
         Ok(())
     }
 
+    /// Handle a request from the client with a method outside the MCP schema.
+    ///
+    /// A client sends it with
+    /// [`Client::send_request`](crate::Client::send_request), in both eras.
+    /// `params` holds the params object of the request, with its `_meta`, or
+    /// `None` for a request without params. Return a JSON object: the client
+    /// decodes it as the result. An error goes to the client as a
+    /// JSON-RPC error.
+    ///
+    /// The context gives the request ID, its cancellation, and its request
+    /// context. Declare the methods that the server answers as a capability
+    /// extension in [`Self::describe`].
+    ///
+    /// The default implementation refuses each method with
+    /// [`Error::MethodNotFound`].
+    async fn custom_request(
+        &self,
+        _context: &ServerCtx,
+        method: &str,
+        _params: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        Err(Error::MethodNotFound(method.to_owned()))
+    }
+
+    /// Return the largest params of a custom request that this server
+    /// accepts, in bytes of JSON.
+    ///
+    /// A custom request with larger params gets an invalid-params error, and
+    /// [`Self::custom_request`] does not see it. The default is
+    /// [`CUSTOM_PAYLOAD_LIMIT`].
+    fn custom_request_limit(&self) -> usize {
+        CUSTOM_PAYLOAD_LIMIT
+    }
+
     /// Dispatches a parsed client request to the appropriate handler method.
     ///
     /// The default implementation matches on the request variant and calls the

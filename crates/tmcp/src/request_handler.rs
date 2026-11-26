@@ -450,6 +450,25 @@ impl RequestHandler {
         .await
     }
 
+    /// Send a custom request body of a client, with the protocol fields of a
+    /// modern connection, and return its id plus a future of the raw
+    /// response.
+    pub(crate) async fn request_custom_pending(
+        &self,
+        mut request: Request,
+        timeout_override: Option<Duration>,
+    ) -> Result<(RequestId, Pending<JSONRPCResponse>)> {
+        self.apply_modern(&mut request);
+        let cancellations = self
+            .inner
+            .cancellations
+            .lock()
+            .ok()
+            .and_then(|sender| sender.clone());
+        self.send_pending(request, timeout_override, cancellations, Ok)
+            .await
+    }
+
     /// Send a request body, optionally overriding the connection's default
     /// timeout, and return its id plus a future of the raw response.
     ///

@@ -146,7 +146,7 @@ pub use mcp_api_inspect::{
 pub use server::UnixServerHandle;
 #[doc(hidden)]
 pub use server::{HandlerFactory, NotificationFanout};
-pub use server::{Server, ServerHandle, TcpServerHandle, handle_request};
+pub use server::{Server, ServerHandle, TcpServerHandle, handle_custom_request, handle_request};
 pub use tmcp_core::{
     Arguments, Error, McpApi, McpApiOptions, McpApiRefreshSnapshot, McpApiRefreshState,
     McpApiRenderOptions, RequestStateCodec, Result, StateBinding, TOOL_ERROR_INTERNAL,

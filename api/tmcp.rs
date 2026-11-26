@@ -425,6 +425,37 @@ pub trait ServerHandler: Send + Sync {
     ) -> crate::Result<CreateMessageResult> {
     }
 
+    /// Handle a request from the client with a method outside the MCP schema.
+    ///
+    /// A client sends it with
+    /// [`Client::send_request`](crate::Client::send_request), in both eras.
+    /// `params` holds the params object of the request, with its `_meta`, or
+    /// `None` for a request without params. Return a JSON object: the client
+    /// decodes it as the result. An error goes to the client as a
+    /// JSON-RPC error.
+    ///
+    /// The context gives the request ID, its cancellation, and its request
+    /// context. Declare the methods that the server answers as a capability
+    /// extension in [`Self::describe`].
+    ///
+    /// The default implementation refuses each method with
+    /// [`Error::MethodNotFound`].
+    async fn custom_request(
+        &self,
+        _context: &ServerCtx,
+        method: &str,
+        _params: Option<Value>,
+    ) -> crate::Result<Value> {
+    }
+
+    /// Return the largest params of a custom request that this server
+    /// accepts, in bytes of JSON.
+    ///
+    /// A custom request with larger params gets an invalid-params error, and
+    /// [`Self::custom_request`] does not see it. The default is
+    /// [`CUSTOM_PAYLOAD_LIMIT`].
+    fn custom_request_limit(&self) -> usize {}
+
     /// Describe the server: its software, its capabilities, and its
     /// instructions.
     ///
@@ -1001,6 +1032,25 @@ where
     where
         T: 'static + DeserializeOwned + Send;
 
+    /// Send a custom request to the server and wait for its result.
+    ///
+    /// The server answers with
+    /// [`ServerHandler::custom_request`](crate::ServerHandler::custom_request),
+    /// in both eras, and the result decodes into `T`. A modern connection adds
+    /// the protocol fields to the `_meta` of the request. The deadline of the
+    /// request starts before its send. Dropping the future cancels the
+    /// request: the client sends `notifications/cancelled`, also when the
+    /// deadline passes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::PayloadTooLarge`] when the params or the result are
+    /// larger than the payload limit of the request, and
+    /// [`Error::MethodNotFound`] when the server has no answer for the method.
+    pub async fn send_request<T>(&self, request: CustomRequest) -> crate::Result<T>
+    where
+        T: DeserializeOwned;
+
     /// Return the description of the server, after [`Self::init`].
     pub fn server(&self) -> Option<&ServerDescription>;
 
@@ -1086,13 +1136,19 @@ impl<T> ClientRequestHandle<T> {
 
 impl !Sync for ClientRequestHandle {}
 
-/// A request from a server to its client with a method outside the MCP schema.
+/// A request with a method outside the MCP schema.
 ///
-/// A server sends it with
-/// [`ServerCtx::send_request`](crate::ServerCtx::send_request), and a client
-/// answers it with
-/// [`ClientHandler::custom_request`](crate::ClientHandler::custom_request).
-/// Put the method in a namespace, such as `vendor/action`.
+/// A client sends it to a server with
+/// [`Client::send_request`](crate::Client::send_request), in both eras, and
+/// the server answers it with
+/// [`ServerHandler::custom_request`](crate::ServerHandler::custom_request). A
+/// legacy server can send one to its client with
+/// [`LegacyCtx::send_request`](crate::legacy::LegacyCtx::send_request), and the
+/// client answers with
+/// [`ClientHandler::custom_request`](crate::ClientHandler::custom_request); the
+/// modern era has no requests from server to client. Put the method in a
+/// namespace, such as `vendor/action`, and declare the namespace as a
+/// capability extension.
 ///
 /// The request has the default deadline of the connection, and the payload
 /// limit [`CUSTOM_PAYLOAD_LIMIT`] for its params and its result.
@@ -1111,8 +1167,8 @@ impl CustomRequest {
     /// # Errors
     ///
     /// Returns [`Error::InvalidRequest`] when `method` is the method of a
-    /// standard MCP server request, and [`Error::InvalidParams`] when `params`
-    /// does not serialize to a JSON object or null.
+    /// standard MCP request, and [`Error::InvalidParams`] when `params` does
+    /// not serialize to a JSON object or null.
     pub fn new(method: impl Into<String>, params: impl Serialize) -> crate::Result<Self>;
 
     /// Set the largest params and result that the request accepts, in bytes
@@ -1878,6 +1934,28 @@ where
 pub async fn collect_client_tools<C>(client: &Client<C>) -> crate::Result<Vec<Tool>>
 where
     C: 'static + ClientHandler + Send;
+
+/// Handle one custom request with a server handler, without a transport.
+///
+/// The request takes the path of a custom request on a connection: tmcp
+/// checks the payload limit of the handler and calls
+/// [`ServerHandler::custom_request`]. `context` is the context of this
+/// request, as for [`handle_request`]; a context with a modern request
+/// context serves a modern request.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidRequest`] when `context` has no request ID, and the
+/// error of the handler, or [`Error::Cancelled`] when the token of `context`
+/// is cancelled.
+pub async fn handle_custom_request<H>(
+    handler: &H,
+    context: &ServerCtx,
+    method: &str,
+    params: Option<Map<String, Value>>,
+) -> crate::Result<Value>
+where
+    H: ?Sized + ServerHandler;
 
 /// Handle one client request with a server handler, without a transport.
 ///

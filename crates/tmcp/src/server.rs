@@ -30,6 +30,7 @@ use crate::{
     Error, Result, StateBinding,
     connection::ServerHandler,
     context::ServerCtx,
+    custom,
     era::{self, LegacySession, RequestContext, Routed},
     input::{Current, Event, HeldTable},
     jsonrpc::{
@@ -1191,6 +1192,9 @@ async fn dispatch_request(
             Era::Legacy => legacy_rounds(connection.as_ref(), client_request, context).await,
         },
         Ok(client_request) => connection.handle_request(context, client_request).await,
+        Err(Error::MethodNotFound(_)) if !custom::is_client_request_method(&method) => {
+            custom_request(connection.as_ref(), context, &method, params_map).await
+        }
         Err(e) => Err(e),
     };
     let server_info = match era {
@@ -1199,6 +1203,58 @@ async fn dispatch_request(
     };
     let result = finish_result(era, &method, result, server_info, dispatch.cache);
     jsonrpc_response_in(era, id, result)
+}
+
+/// Answer a request with a method outside the MCP schema with
+/// [`ServerHandler::custom_request`], within the payload limit of the handler.
+async fn custom_request<H: ServerHandler + ?Sized>(
+    connection: &H,
+    context: &ServerCtx,
+    method: &str,
+    params: Option<serde_json::Map<String, serde_json::Value>>,
+) -> Result<serde_json::Value> {
+    if let Some(params) = &params {
+        custom::check_payload(method, params, connection.custom_request_limit())?;
+    }
+    connection
+        .custom_request(context, method, params.map(serde_json::Value::Object))
+        .await
+}
+
+/// Handle one custom request with a server handler, without a transport.
+///
+/// The request takes the path of a custom request on a connection: tmcp
+/// checks the payload limit of the handler and calls
+/// [`ServerHandler::custom_request`]. `context` is the context of this
+/// request, as for [`handle_request`]; a context with a modern request
+/// context serves a modern request.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidRequest`] when `context` has no request ID, and the
+/// error of the handler, or [`Error::Cancelled`] when the token of `context`
+/// is cancelled.
+pub async fn handle_custom_request<H>(
+    handler: &H,
+    context: &ServerCtx,
+    method: &str,
+    params: Option<serde_json::Map<String, serde_json::Value>>,
+) -> Result<serde_json::Value>
+where
+    H: ServerHandler + ?Sized,
+{
+    let Some(request_id) = context.request_id().cloned() else {
+        return Err(Error::InvalidRequest(
+            "a request context needs a request ID: use ServerCtx::for_request".to_owned(),
+        ));
+    };
+    let result = custom_request(handler, context, method, params).await;
+    if context.is_cancelled() {
+        return Err(Error::Cancelled {
+            request_id: request_id.to_string(),
+        });
+    }
+    result
 }
 
 /// The most rounds of client input that a legacy request runs for a handler

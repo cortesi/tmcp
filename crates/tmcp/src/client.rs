@@ -19,7 +19,7 @@ use crate::{
     Error, Result,
     connection::ClientHandler,
     context::ClientCtx,
-    custom::{check_payload, is_server_request_method},
+    custom::{CustomRequest, check_payload, is_server_request_method},
     jsonrpc::{
         create_jsonrpc_notification, jsonrpc_response, params_object, parse_typed_notification,
         parse_typed_request,
@@ -664,6 +664,38 @@ where
         let params = serde_json::json!({ "requestId": request_id });
         self.send_notification("notifications/cancelled", Some(params))
             .await
+    }
+
+    /// Send a custom request to the server and wait for its result.
+    ///
+    /// The server answers with
+    /// [`ServerHandler::custom_request`](crate::ServerHandler::custom_request),
+    /// in both eras, and the result decodes into `T`. A modern connection adds
+    /// the protocol fields to the `_meta` of the request. The deadline of the
+    /// request starts before its send. Dropping the future cancels the
+    /// request: the client sends `notifications/cancelled`, also when the
+    /// deadline passes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::PayloadTooLarge`] when the params or the result are
+    /// larger than the payload limit of the request, and
+    /// [`Error::MethodNotFound`] when the server has no answer for the method.
+    pub async fn send_request<T>(&self, request: CustomRequest) -> Result<T>
+    where
+        T: DeserializeOwned,
+    {
+        let (body, timeout_override, payload_limit) = request.prepare()?;
+        let method = body.method.clone();
+        let (_, pending) = self
+            .request_handler
+            .request_custom_pending(body, timeout_override)
+            .await?;
+        let response = pending.await?;
+        if let JSONRPCResponse::Result(result) = &response {
+            check_payload(&method, &result.result, payload_limit)?;
+        }
+        RequestHandler::decode_response(&method, response)
     }
 
     /// Send a request and wait for response.

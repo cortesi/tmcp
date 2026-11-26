@@ -10,13 +10,19 @@ use crate::{Error, Result, jsonrpc::request_params, schema::Request};
 /// The limit applies to the params of a custom request and to its result.
 pub const CUSTOM_PAYLOAD_LIMIT: usize = 1024 * 1024;
 
-/// A request from a server to its client with a method outside the MCP schema.
+/// A request with a method outside the MCP schema.
 ///
-/// A server sends it with
-/// [`ServerCtx::send_request`](crate::ServerCtx::send_request), and a client
-/// answers it with
-/// [`ClientHandler::custom_request`](crate::ClientHandler::custom_request).
-/// Put the method in a namespace, such as `vendor/action`.
+/// A client sends it to a server with
+/// [`Client::send_request`](crate::Client::send_request), in both eras, and
+/// the server answers it with
+/// [`ServerHandler::custom_request`](crate::ServerHandler::custom_request). A
+/// legacy server can send one to its client with
+/// [`LegacyCtx::send_request`](crate::legacy::LegacyCtx::send_request), and the
+/// client answers with
+/// [`ClientHandler::custom_request`](crate::ClientHandler::custom_request); the
+/// modern era has no requests from server to client. Put the method in a
+/// namespace, such as `vendor/action`, and declare the namespace as a
+/// capability extension.
 ///
 /// The request has the default deadline of the connection, and the payload
 /// limit [`CUSTOM_PAYLOAD_LIMIT`] for its params and its result.
@@ -40,11 +46,11 @@ impl CustomRequest {
     /// # Errors
     ///
     /// Returns [`Error::InvalidRequest`] when `method` is the method of a
-    /// standard MCP server request, and [`Error::InvalidParams`] when `params`
-    /// does not serialize to a JSON object or null.
+    /// standard MCP request, and [`Error::InvalidParams`] when `params` does
+    /// not serialize to a JSON object or null.
     pub fn new(method: impl Into<String>, params: impl Serialize) -> Result<Self> {
         let method = method.into();
-        if is_server_request_method(&method) {
+        if is_server_request_method(&method) || is_client_request_method(&method) {
             return Err(Error::InvalidRequest(format!(
                 "`{method}` is a standard MCP request, not a custom request"
             )));
@@ -124,6 +130,34 @@ pub fn is_server_request_method(method: &str) -> bool {
             | "tasks/result"
             | "tasks/list"
             | "tasks/cancel"
+    )
+}
+
+/// Return whether a method names a standard request from a client to a
+/// server, in either era.
+pub fn is_client_request_method(method: &str) -> bool {
+    matches!(
+        method,
+        "initialize"
+            | "ping"
+            | "server/discover"
+            | "subscriptions/listen"
+            | "completion/complete"
+            | "logging/setLevel"
+            | "prompts/get"
+            | "prompts/list"
+            | "resources/list"
+            | "resources/templates/list"
+            | "resources/read"
+            | "resources/subscribe"
+            | "resources/unsubscribe"
+            | "tools/call"
+            | "tools/list"
+            | "tasks/get"
+            | "tasks/result"
+            | "tasks/list"
+            | "tasks/cancel"
+            | "tasks/update"
     )
 }
 
