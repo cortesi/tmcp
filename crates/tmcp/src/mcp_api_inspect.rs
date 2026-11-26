@@ -7,9 +7,9 @@ use tokio::sync::mpsc;
 use crate::{
     Client, ClientHandler, McpApi, McpApiOptions, RequestContext, Result, ServerCtx, ServerHandler,
     schema::{
-        ClientRequest, Cursor, InitializeResult, ListPromptsResult, ListResourceTemplatesResult,
-        ListResourcesResult, ListToolsResult, Prompt, Resource, ResourceTemplate,
-        ServerNotification, Tool,
+        ClientRequest, Cursor, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
+        ListToolsResult, Prompt, Resource, ResourceTemplate, ServerDescription, ServerNotification,
+        Tool,
     },
 };
 
@@ -81,15 +81,17 @@ pub async fn inspect_server_with(
     })
 }
 
-/// Inspect a connected MCP client using an already captured initialize result.
+/// Inspect a connected MCP client, with the server description from its
+/// [`Client::init`].
 ///
 /// # Errors
 ///
 /// Returns any error raised by the remote server's listing methods.
-pub async fn inspect_client<C>(client: &Client<C>, initialize: InitializeResult) -> Result<McpApi>
+pub async fn inspect_client<C>(client: &Client<C>, server: &ServerDescription) -> Result<McpApi>
 where
     C: ClientHandler + Send + 'static,
 {
+    let initialize = server.to_initialize_result(server.protocol_version.clone());
     let tools = if initialize.capabilities.tools.is_some() {
         collect_client_tools(client).await?
     } else {

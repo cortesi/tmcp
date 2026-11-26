@@ -30,7 +30,7 @@ use jsonwebtoken::JwkSet;
 use serde_core::{de::Deserialize, ser::Serialize};
 use serde_json::Value;
 use tmcp::{ClientHandler, Server, ServerHandle, transport::Transport};
-use tmcp_core::schema::initialization::InitializeResult;
+use tmcp_core::schema::discovery::ServerDescription;
 use tokio::sync::watch::Receiver;
 use tower_layer::Layer;
 use url::Url;
@@ -45,7 +45,7 @@ pub trait ClientHttpExt {
     fn connect_http(
         &mut self,
         endpoint: impl Into<String> + Send,
-    ) -> impl Future<Output = tmcp::Result<InitializeResult>> + Send;
+    ) -> impl Future<Output = tmcp::Result<ServerDescription>> + Send;
 
     /// Connect via HTTP or HTTPS with static headers and initialize the
     /// connection.
@@ -53,7 +53,7 @@ pub trait ClientHttpExt {
         &mut self,
         endpoint: impl Into<String> + Send,
         headers: HeaderMap,
-    ) -> impl Future<Output = tmcp::Result<InitializeResult>> + Send;
+    ) -> impl Future<Output = tmcp::Result<ServerDescription>> + Send;
 
     /// Connect via HTTP or HTTPS with OAuth authentication and initialize the
     /// connection. The OAuth client holds valid tokens, or is ready to run
@@ -62,7 +62,7 @@ pub trait ClientHttpExt {
         &mut self,
         endpoint: impl Into<String> + Send,
         oauth_client: Arc<OAuth2Client>,
-    ) -> impl Future<Output = tmcp::Result<InitializeResult>> + Send;
+    ) -> impl Future<Output = tmcp::Result<ServerDescription>> + Send;
 
     /// Connect via HTTP or HTTPS with OAuth authentication plus static
     /// headers.
@@ -71,7 +71,7 @@ pub trait ClientHttpExt {
         endpoint: impl Into<String> + Send,
         oauth_client: Arc<OAuth2Client>,
         headers: HeaderMap,
-    ) -> impl Future<Output = tmcp::Result<InitializeResult>> + Send;
+    ) -> impl Future<Output = tmcp::Result<ServerDescription>> + Send;
 }
 
 impl<C> ClientHttpExt for tmcp::Client<C> where C: 'static + ClientHandler + Send {}

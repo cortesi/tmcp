@@ -182,7 +182,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     println!(
         "Connected to {} v{}",
-        init_result.server_info.name, init_result.server_info.version
+        init_result
+            .server_info
+            .as_ref()
+            .map_or("unknown", |info| info.name.as_str()),
+        init_result
+            .server_info
+            .as_ref()
+            .map_or("unknown", |info| info.version.as_str())
     );
 
     // List available tools

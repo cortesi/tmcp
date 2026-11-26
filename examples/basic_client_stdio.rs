@@ -43,11 +43,12 @@ async fn main() -> Result<()> {
     } = client.connect_process(cmd).await?;
 
     // Get server info from initialization result
-    let server_info = &init_result.server_info;
-    info!(
-        "Connected to server: {} v{}",
-        server_info.name, server_info.version
-    );
+    if let Some(server_info) = &init_result.server_info {
+        info!(
+            "Connected to server: {} v{}",
+            server_info.name, server_info.version
+        );
+    }
 
     // List available tools
     info!("Listing available tools...");

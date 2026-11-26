@@ -24,7 +24,7 @@ use crate::{
         create_jsonrpc_notification, jsonrpc_response, params_object, parse_typed_notification,
         parse_typed_request,
     },
-    request_handler::{Pending, RequestHandler, timeout_millis},
+    request_handler::{ModernMeta, Pending, RequestHandler, timeout_millis},
     schema::*,
     transport::{
         GenericDuplex, StdioTransport, StreamTransport, TcpClientTransport, Transport,
@@ -35,6 +35,10 @@ use crate::{
 /// Maximum number of queued outbound client notifications before backpressure
 /// applies.
 const CLIENT_NOTIFICATION_BUFFER: usize = 64;
+
+/// How long `init` waits for the answer to its `server/discover` probe before
+/// it treats the server as legacy.
+const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default no-op implementation of ClientHandler for unit type
 #[async_trait]
@@ -67,6 +71,10 @@ where
     /// Background task driving the inbound message loop for the active
     /// connection.
     message_handler: Option<AbortOnDrop>,
+    /// The description of the server, after `init`.
+    server: Option<ServerDescription>,
+    /// How long the `server/discover` probe of `init` waits for an answer.
+    discovery_timeout: Duration,
 }
 
 /// Aborts the wrapped tokio task when dropped, ensuring background message
@@ -98,10 +106,21 @@ pub struct SpawnedServer {
     ///
     /// Use this to manage the process lifecycle (wait, kill, check status).
     pub process: Child,
-    /// Server initialization result.
-    ///
-    /// Contains the server's name, version, and advertised capabilities.
-    pub server_info: InitializeResult,
+    /// The description of the server: its era, protocol version, name,
+    /// version, and capabilities.
+    pub server_info: ServerDescription,
+}
+
+/// The outcome of a `server/discover` probe.
+enum Probe {
+    /// A modern server that shares the probed version.
+    Modern(Box<ServerDescription>),
+    /// A modern server that shares another version: probe again with it.
+    Retry(ProtocolVersion),
+    /// No modern answer: the server is legacy.
+    Legacy(Error),
+    /// A failure that no fallback repairs.
+    Failed(Error),
 }
 
 /// Configures a command for an MCP connection over child standard streams.
@@ -145,6 +164,8 @@ impl Client<()> {
             protocol_versions: SupportedProtocolVersions::default(),
             on_connect_called: false,
             message_handler: None,
+            server: None,
+            discovery_timeout: DEFAULT_DISCOVERY_TIMEOUT,
         }
     }
 
@@ -178,6 +199,8 @@ impl Client<()> {
             protocol_versions: self.protocol_versions,
             on_connect_called: self.on_connect_called,
             message_handler: self.message_handler,
+            server: self.server,
+            discovery_timeout: self.discovery_timeout,
         }
     }
 
@@ -213,11 +236,30 @@ where
         self
     }
 
+    /// Set how long [`Self::init`] waits for the answer to its
+    /// `server/discover` probe before it treats the server as legacy.
+    pub fn with_discovery_timeout(mut self, timeout: Duration) -> Self {
+        self.discovery_timeout = timeout;
+        self
+    }
+
+    /// Return the description of the server, after [`Self::init`].
+    pub fn server(&self) -> Option<&ServerDescription> {
+        self.server.as_ref()
+    }
+
+    /// Return the era of the connection, after [`Self::init`].
+    pub fn era(&self) -> Option<Era> {
+        self.server.as_ref().map(ServerDescription::era)
+    }
+
     /// Connect using the provided transport, without the initialization
     /// handshake. Call [`Self::init`] next.
     pub async fn connect(&mut self, mut transport: Box<dyn Transport>) -> Result<()> {
         self.context = None;
         self.on_connect_called = false;
+        self.server = None;
+        self.request_handler.set_modern(None);
         transport.connect().await?;
         let stream = transport.framed()?;
 
@@ -240,6 +282,8 @@ where
         }
         self.context = None;
         self.on_connect_called = false;
+        self.server = None;
+        self.request_handler.set_modern(None);
     }
 
     /// Returns whether this client has an active transport.
@@ -250,22 +294,125 @@ where
         self.request_handler.is_connected()
     }
 
-    /// Initialize the connection with the server
+    /// Establish the protocol era of the connection, and describe the server.
     ///
-    /// This is a convenience method that uses the client's configured name,
-    /// version, and capabilities with the preferred configured protocol
-    /// version.
+    /// When the client offers a modern version, it probes the server with
+    /// `server/discover`. A discover result, or a recognized modern error that
+    /// names a shared modern version, makes the connection modern: each later
+    /// request carries the version, the capabilities, and the client info in
+    /// its `_meta`. Any other answer, or none within the discovery timeout
+    /// (see [`Self::with_discovery_timeout`]), falls back to the legacy
+    /// `initialize` handshake when the client offers a legacy version.
     ///
-    /// Calling `init` triggers the `ClientHandler::on_connect` callback after
-    /// the initialization handshake completes.
-    pub async fn init(&mut self) -> Result<InitializeResult>
+    /// Calling `init` triggers the `ClientHandler::on_connect` callback once
+    /// the era is established.
+    pub async fn init(&mut self) -> Result<ServerDescription>
     where
         C: Sync,
     {
-        let client_info = Implementation::new(self.name.clone(), self.version.clone());
+        let result = self.establish().await;
+        if result.is_err() {
+            self.disconnect().await;
+        }
+        result
+    }
 
-        self.initialize(self.client_capabilities.clone(), client_info)
-            .await
+    /// Probe for a modern server, and fall back to the legacy handshake.
+    async fn establish(&mut self) -> Result<ServerDescription>
+    where
+        C: Sync,
+    {
+        let legacy = self.protocol_versions.of_era(Era::Legacy);
+        if let Some(modern) = self.protocol_versions.of_era(Era::Modern) {
+            let mut version = modern.preferred().clone();
+            for _ in 0..2 {
+                match self.discover_as(&version).await {
+                    Probe::Modern(description) => {
+                        self.server = Some((*description).clone());
+                        self.call_on_connect().await?;
+                        return Ok(*description);
+                    }
+                    Probe::Retry(next) if next != version => version = next,
+                    Probe::Retry(_) | Probe::Legacy(_) if legacy.is_some() => break,
+                    Probe::Retry(_) => {
+                        return Err(Error::Protocol(format!(
+                            "the server shares no protocol version with this client, which \
+                             offers {:?}",
+                            self.protocol_versions.as_slice()
+                        )));
+                    }
+                    Probe::Legacy(error) => {
+                        return Err(Error::Protocol(format!(
+                            "the server does not speak a modern MCP version, and this client \
+                             offers no legacy version: {error}"
+                        )));
+                    }
+                    Probe::Failed(error) => return Err(error),
+                }
+            }
+        }
+        let client_info = Implementation::new(self.name.clone(), self.version.clone());
+        let result = self
+            .initialize(self.client_capabilities.clone(), client_info)
+            .await?;
+        Ok(ServerDescription::from_initialize(result))
+    }
+
+    /// Send a `server/discover` probe as a modern client of `version`.
+    async fn discover_as(&self, version: &ProtocolVersion) -> Probe {
+        self.request_handler.set_modern(Some(ModernMeta {
+            protocol_version: version.clone(),
+            client_capabilities: self.client_capabilities.clone(),
+            client_info: Some(Implementation::new(self.name.clone(), self.version.clone())),
+            log_level: None,
+        }));
+        let result: Result<DiscoverResult> = self
+            .request_handler
+            .request_with_timeout(ClientRequest::discover(), self.discovery_timeout)
+            .await;
+        let probe = match result {
+            Ok(result) => match self.shared_modern_version(&result.supported_versions) {
+                Some(shared) if &shared == version => {
+                    Probe::Modern(Box::new(ServerDescription::from_discover(&result, shared)))
+                }
+                Some(shared) => Probe::Retry(shared),
+                None => Probe::Retry(version.clone()),
+            },
+            Err(Error::UnsupportedProtocolVersion { supported, .. }) => {
+                let supported: Vec<ProtocolVersion> = supported
+                    .iter()
+                    .filter_map(|version| version.parse().ok())
+                    .collect();
+                match self.shared_modern_version(&supported) {
+                    Some(shared) => Probe::Retry(shared),
+                    None => Probe::Legacy(Error::Protocol(
+                        "the server supports no modern version of this client".to_owned(),
+                    )),
+                }
+            }
+            Err(error @ (Error::HeaderMismatch(_) | Error::MissingClientCapability(_))) => {
+                Probe::Failed(error)
+            }
+            Err(error @ (Error::TransportDisconnected | Error::ConnectionClosed)) => {
+                Probe::Failed(error)
+            }
+            Err(error) => Probe::Legacy(error),
+        };
+        if !matches!(probe, Probe::Modern(_)) {
+            self.request_handler.set_modern(None);
+        }
+        probe
+    }
+
+    /// Return the first modern version of this client that `supported`
+    /// names.
+    fn shared_modern_version(&self, supported: &[ProtocolVersion]) -> Option<ProtocolVersion> {
+        self.protocol_versions
+            .of_era(Era::Modern)?
+            .as_slice()
+            .iter()
+            .find(|version| supported.contains(version))
+            .cloned()
     }
 
     /// Connect to a TCP server and initialize the connection
@@ -276,7 +423,7 @@ where
     /// # Arguments
     /// * `addr` - Server address in the format "host:port" (e.g.,
     ///   "localhost:3000", "127.0.0.1:8080")
-    pub async fn connect_tcp(&mut self, addr: impl Into<String>) -> Result<InitializeResult> {
+    pub async fn connect_tcp(&mut self, addr: impl Into<String>) -> Result<ServerDescription> {
         let transport = Box::new(TcpClientTransport::new(addr));
         self.connect(transport).await?;
         self.init().await
@@ -285,7 +432,7 @@ where
     /// Connect to a Unix domain socket server at `path` and initialize the
     /// connection.
     #[cfg(unix)]
-    pub async fn connect_unix(&mut self, path: impl AsRef<Path>) -> Result<InitializeResult> {
+    pub async fn connect_unix(&mut self, path: impl AsRef<Path>) -> Result<ServerDescription> {
         let stream = UnixStream::connect(path).await?;
         self.connect(Box::new(StreamTransport::new(stream))).await?;
         self.init().await
@@ -295,7 +442,7 @@ where
     ///
     /// This is a convenience method that creates a stdio transport,
     /// connects to the server, and performs the initialization handshake.
-    pub async fn connect_stdio(&mut self) -> Result<InitializeResult> {
+    pub async fn connect_stdio(&mut self) -> Result<ServerDescription> {
         let transport = Box::new(StdioTransport);
         self.connect(transport).await?;
         self.init().await
@@ -310,7 +457,7 @@ where
     ///
     /// Use [`connect_stream_raw`](Self::connect_stream_raw) if you need to
     /// control initialization manually.
-    pub async fn connect_stream<R, W>(&mut self, reader: R, writer: W) -> Result<InitializeResult>
+    pub async fn connect_stream<R, W>(&mut self, reader: R, writer: W) -> Result<ServerDescription>
     where
         R: AsyncRead + Send + Sync + Unpin + 'static,
         W: AsyncWrite + Send + Sync + Unpin + 'static,
@@ -610,6 +757,19 @@ where
                                             error!("Failed to handle server notification: {}", err);
                                         }
                                     }
+                                    JSONRPCMessage::Request(request) if request_handler.modern().is_some() => {
+                                        // The modern era has no requests from server to
+                                        // client.
+                                        warn!("Refusing request {} from a modern server", request.request.method);
+                                        let response = jsonrpc_response::<()>(
+                                            request.id,
+                                            Err(Error::MethodNotFound(request.request.method)),
+                                        );
+                                        let mut sink = tx.lock().await;
+                                        if let Err(e) = sink.send(JSONRPCMessage::Response(response)).await {
+                                            error!("Failed to send response to server: {}", e);
+                                        }
+                                    }
                                     JSONRPCMessage::Request(request) => {
                                         tracing::info!("Client received request from server: {:?}", request.id);
                                         // Handle server-initiated requests (elicitation,
@@ -711,18 +871,24 @@ where
         self
     }
 
-    /// Initialize the connection with the configured versions and capabilities.
+    /// Run the legacy `initialize` handshake with the configured versions and
+    /// capabilities. Prefer [`Self::init`], which also detects modern servers.
+    ///
+    /// The client offers its preferred legacy version. The handshake exists
+    /// only in the legacy era.
     pub async fn initialize(
         &mut self,
         capabilities: ClientCapabilities,
         client_info: Implementation,
     ) -> Result<InitializeResult> {
         let result = async {
-            let request = ClientRequest::initialize(
-                self.protocol_versions.preferred().clone(),
-                capabilities,
-                client_info,
-            );
+            let preferred = self
+                .protocol_versions
+                .of_era(Era::Legacy)
+                .map(|legacy| legacy.preferred().clone())
+                .ok_or_else(|| Error::RequiresLegacy("the initialize handshake".to_owned()))?;
+            self.request_handler.set_modern(None);
+            let request = ClientRequest::initialize(preferred, capabilities, client_info);
             let result: InitializeResult = self.request_and_wait(request).await?;
             if !self.protocol_versions.contains(&result.protocol_version) {
                 return Err(Error::Protocol(format!(
@@ -734,6 +900,7 @@ where
             // Send the initialized notification to complete the handshake.
             self.send_notification("notifications/initialized", None)
                 .await?;
+            self.server = Some(ServerDescription::from_initialize(result.clone()));
             self.call_on_connect().await?;
             Ok(result)
         }
@@ -744,9 +911,17 @@ where
         result
     }
 
-    /// Send a ping request to the server and wait for the response.
+    /// Check that the server answers.
+    ///
+    /// A legacy connection sends `ping`. The modern era has no ping, so a
+    /// modern connection sends `server/discover`, which every modern server
+    /// answers.
     pub async fn ping(&self) -> Result<()> {
-        let _: EmptyResult = self.request_and_wait(ClientRequest::ping()).await?;
+        if self.request_handler.modern().is_some() {
+            let _: DiscoverResult = self.request_and_wait(ClientRequest::discover()).await?;
+        } else {
+            let _: EmptyResult = self.request_and_wait(ClientRequest::ping()).await?;
+        }
         Ok(())
     }
 
@@ -953,13 +1128,20 @@ where
     }
 
     /// Subscribe to resource updates
+    ///
+    /// Legacy only: a modern connection subscribes with `subscriptions/listen`.
     pub async fn subscribe_resource(&self, uri: impl Into<String> + Send) -> Result<()> {
+        self.require_legacy("resources/subscribe")?;
         let _: EmptyResult = self.request_and_wait(ClientRequest::subscribe(uri)).await?;
         Ok(())
     }
 
     /// Unsubscribe from resource updates
+    ///
+    /// Legacy only: a modern connection ends its `subscriptions/listen`
+    /// stream instead.
     pub async fn unsubscribe_resource(&self, uri: impl Into<String> + Send) -> Result<()> {
+        self.require_legacy("resources/unsubscribe")?;
         let _: EmptyResult = self
             .request_and_wait(ClientRequest::unsubscribe(uri))
             .await?;
@@ -997,11 +1179,26 @@ where
     }
 
     /// Set the logging level
+    ///
+    /// A legacy connection sends `logging/setLevel`. A modern connection
+    /// sets the log level of each later request instead, in its `_meta`.
     pub async fn set_level(&self, level: LoggingLevel) -> Result<()> {
+        if self.request_handler.set_modern_log_level(level) {
+            return Ok(());
+        }
         let _: EmptyResult = self
             .request_and_wait(ClientRequest::set_level(level))
             .await?;
         Ok(())
+    }
+
+    /// Fail with [`Error::RequiresLegacy`] on a modern connection.
+    fn require_legacy(&self, operation: &str) -> Result<()> {
+        if self.request_handler.modern().is_some() {
+            Err(Error::RequiresLegacy(operation.to_owned()))
+        } else {
+            Ok(())
+        }
     }
 
     /// Retrieve the state of a task.
@@ -1575,7 +1772,7 @@ mod tests {
             .await
             .expect("Failed to connect client");
 
-        assert_eq!(result.server_info.name, "test-server");
+        assert_eq!(result.server_info.as_ref().unwrap().name, "test-server");
 
         // Test that we can ping
         client.ping().await.expect("Ping failed");
@@ -1623,7 +1820,10 @@ mod tests {
             .await
             .expect("connect pre-spawned child");
 
-        assert_eq!(server.server_info.server_info.name, "child-server");
+        assert_eq!(
+            server.server_info.server_info.as_ref().unwrap().name,
+            "child-server"
+        );
         server.process.kill().await.expect("kill child fixture");
     }
 

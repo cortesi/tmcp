@@ -725,7 +725,11 @@ where
         task_id: impl Into<String> + Send,
     ) -> crate::Result<GetTaskPayloadResult>;
 
-    /// Initialize the connection with the configured versions and capabilities.
+    /// Run the legacy `initialize` handshake with the configured versions and
+    /// capabilities. Prefer [`Self::init`], which also detects modern servers.
+    ///
+    /// The client offers its preferred legacy version. The handshake exists
+    /// only in the legacy era.
     pub async fn initialize(
         &mut self,
         capabilities: ClientCapabilities,
@@ -762,7 +766,11 @@ where
         cursor: impl Into<Option<Cursor>> + Send,
     ) -> crate::Result<ListToolsResult>;
 
-    /// Send a ping request to the server and wait for the response.
+    /// Check that the server answers.
+    ///
+    /// A legacy connection sends `ping`. The modern era has no ping, so a
+    /// modern connection sends `server/discover`, which every modern server
+    /// answers.
     pub async fn ping(&self) -> crate::Result<()>;
 
     /// Read a resource by URI
@@ -772,12 +780,20 @@ where
     ) -> crate::Result<ReadResourceResult>;
 
     /// Set the logging level
+    ///
+    /// A legacy connection sends `logging/setLevel`. A modern connection
+    /// sets the log level of each later request instead, in its `_meta`.
     pub async fn set_level(&self, level: LoggingLevel) -> crate::Result<()>;
 
     /// Subscribe to resource updates
+    ///
+    /// Legacy only: a modern connection subscribes with `subscriptions/listen`.
     pub async fn subscribe_resource(&self, uri: impl Into<String> + Send) -> crate::Result<()>;
 
     /// Unsubscribe from resource updates
+    ///
+    /// Legacy only: a modern connection ends its `subscriptions/listen`
+    /// stream instead.
     pub async fn unsubscribe_resource(&self, uri: impl Into<String> + Send) -> crate::Result<()>;
 
     /// Replace the MCP protocol versions offered by this client.
@@ -863,7 +879,7 @@ where
     ///
     /// This is a convenience method that creates a stdio transport,
     /// connects to the server, and performs the initialization handshake.
-    pub async fn connect_stdio(&mut self) -> crate::Result<InitializeResult>;
+    pub async fn connect_stdio(&mut self) -> crate::Result<ServerDescription>;
 
     /// Connect using generic AsyncRead and AsyncWrite streams and initialize
     /// the connection.
@@ -878,7 +894,7 @@ where
         &mut self,
         reader: R,
         writer: W,
-    ) -> crate::Result<InitializeResult>
+    ) -> crate::Result<ServerDescription>
     where
         R: 'static + AsyncRead + Send + Sync + Unpin,
         W: 'static + AsyncWrite + Send + Sync + Unpin;
@@ -901,13 +917,17 @@ where
     /// # Arguments
     /// * `addr` - Server address in the format "host:port" (e.g.,
     ///   "localhost:3000", "127.0.0.1:8080")
-    pub async fn connect_tcp(&mut self, addr: impl Into<String>)
-    -> crate::Result<InitializeResult>;
+    pub async fn connect_tcp(
+        &mut self,
+        addr: impl Into<String>,
+    ) -> crate::Result<ServerDescription>;
 
     /// Connect to a Unix domain socket server at `path` and initialize the
     /// connection.
-    pub async fn connect_unix(&mut self, path: impl AsRef<Path>)
-    -> crate::Result<InitializeResult>;
+    pub async fn connect_unix(
+        &mut self,
+        path: impl AsRef<Path>,
+    ) -> crate::Result<ServerDescription>;
 
     /// Disconnect the active transport and wait for its message loop to stop.
     ///
@@ -916,15 +936,22 @@ where
     /// after it returns.
     pub async fn disconnect(&mut self);
 
-    /// Initialize the connection with the server
+    /// Return the era of the connection, after [`Self::init`].
+    pub fn era(&self) -> Option<Era>;
+
+    /// Establish the protocol era of the connection, and describe the server.
     ///
-    /// This is a convenience method that uses the client's configured name,
-    /// version, and capabilities with the preferred configured protocol
-    /// version.
+    /// When the client offers a modern version, it probes the server with
+    /// `server/discover`. A discover result, or a recognized modern error that
+    /// names a shared modern version, makes the connection modern: each later
+    /// request carries the version, the capabilities, and the client info in
+    /// its `_meta`. Any other answer, or none within the discovery timeout
+    /// (see [`Self::with_discovery_timeout`]), falls back to the legacy
+    /// `initialize` handshake when the client offers a legacy version.
     ///
-    /// Calling `init` triggers the `ClientHandler::on_connect` callback after
-    /// the initialization handshake completes.
-    pub async fn init(&mut self) -> crate::Result<InitializeResult>
+    /// Calling `init` triggers the `ClientHandler::on_connect` callback once
+    /// the era is established.
+    pub async fn init(&mut self) -> crate::Result<ServerDescription>
     where
         C: Sync;
 
@@ -974,6 +1001,9 @@ where
     where
         T: 'static + DeserializeOwned + Send;
 
+    /// Return the description of the server, after [`Self::init`].
+    pub fn server(&self) -> Option<&ServerDescription>;
+
     /// Wait for an in-flight request, cancelling it if `cancel` resolves first.
     ///
     /// Local cancellation sends `notifications/cancelled`, drops the pending
@@ -987,6 +1017,10 @@ where
     where
         F: Future<Output = ()> + Send,
         T: 'static + DeserializeOwned + Send;
+
+    /// Set how long [`Self::init`] waits for the answer to its
+    /// `server/discover` probe before it treats the server as legacy.
+    pub fn with_discovery_timeout(self, timeout: Duration) -> Self;
 
     /// Set the default request timeout for this connection. A change after
     /// the connect applies to later requests.
@@ -1599,10 +1633,9 @@ pub struct SpawnedServer {
     ///
     /// Use this to manage the process lifecycle (wait, kill, check status).
     pub process: Child,
-    /// Server initialization result.
-    ///
-    /// Contains the server's name, version, and advertised capabilities.
-    pub server_info: InitializeResult,
+    /// The description of the server: its era, protocol version, name,
+    /// version, and capabilities.
+    pub server_info: ServerDescription,
 }
 
 /// Handle for controlling a running TCP MCP server
@@ -1850,14 +1883,15 @@ where
     H: ?Sized + ServerHandler,
     T: DeserializeOwned;
 
-/// Inspect a connected MCP client using an already captured initialize result.
+/// Inspect a connected MCP client, with the server description from its
+/// [`Client::init`].
 ///
 /// # Errors
 ///
 /// Returns any error raised by the remote server's listing methods.
 pub async fn inspect_client<C>(
     client: &Client<C>,
-    initialize: InitializeResult,
+    server: &ServerDescription,
 ) -> crate::Result<McpApi>
 where
     C: 'static + ClientHandler + Send;

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use tmcp::{Client, ClientHandler, Result, schema::InitializeResult};
+use tmcp::{Client, ClientHandler, Result, schema::ServerDescription};
 
 use crate::{auth::OAuth2Client, http::HttpClientTransport};
 
@@ -16,7 +16,7 @@ pub trait ClientHttpExt {
     fn connect_http(
         &mut self,
         endpoint: impl Into<String> + Send,
-    ) -> impl Future<Output = Result<InitializeResult>> + Send;
+    ) -> impl Future<Output = Result<ServerDescription>> + Send;
 
     /// Connect via HTTP or HTTPS with static headers and initialize the
     /// connection.
@@ -24,7 +24,7 @@ pub trait ClientHttpExt {
         &mut self,
         endpoint: impl Into<String> + Send,
         headers: http::HeaderMap,
-    ) -> impl Future<Output = Result<InitializeResult>> + Send;
+    ) -> impl Future<Output = Result<ServerDescription>> + Send;
 
     /// Connect via HTTP or HTTPS with OAuth authentication and initialize the
     /// connection. The OAuth client holds valid tokens, or is ready to run
@@ -33,7 +33,7 @@ pub trait ClientHttpExt {
         &mut self,
         endpoint: impl Into<String> + Send,
         oauth_client: Arc<OAuth2Client>,
-    ) -> impl Future<Output = Result<InitializeResult>> + Send;
+    ) -> impl Future<Output = Result<ServerDescription>> + Send;
 
     /// Connect via HTTP or HTTPS with OAuth authentication plus static
     /// headers.
@@ -42,7 +42,7 @@ pub trait ClientHttpExt {
         endpoint: impl Into<String> + Send,
         oauth_client: Arc<OAuth2Client>,
         headers: http::HeaderMap,
-    ) -> impl Future<Output = Result<InitializeResult>> + Send;
+    ) -> impl Future<Output = Result<ServerDescription>> + Send;
 }
 
 impl<C> ClientHttpExt for Client<C>
@@ -52,7 +52,7 @@ where
     async fn connect_http(
         &mut self,
         endpoint: impl Into<String> + Send,
-    ) -> Result<InitializeResult> {
+    ) -> Result<ServerDescription> {
         self.connect(Box::new(HttpClientTransport::new(endpoint)))
             .await?;
         self.init().await
@@ -62,7 +62,7 @@ where
         &mut self,
         endpoint: impl Into<String> + Send,
         headers: http::HeaderMap,
-    ) -> Result<InitializeResult> {
+    ) -> Result<ServerDescription> {
         let transport = HttpClientTransport::new(endpoint).with_static_headers(headers);
         self.connect(Box::new(transport)).await?;
         self.init().await
@@ -72,7 +72,7 @@ where
         &mut self,
         endpoint: impl Into<String> + Send,
         oauth_client: Arc<OAuth2Client>,
-    ) -> Result<InitializeResult> {
+    ) -> Result<ServerDescription> {
         let transport = HttpClientTransport::new(endpoint).with_oauth(oauth_client);
         self.connect(Box::new(transport)).await?;
         self.init().await
@@ -83,7 +83,7 @@ where
         endpoint: impl Into<String> + Send,
         oauth_client: Arc<OAuth2Client>,
         headers: http::HeaderMap,
-    ) -> Result<InitializeResult> {
+    ) -> Result<ServerDescription> {
         let transport = HttpClientTransport::new(endpoint)
             .with_static_headers(headers)
             .with_oauth(oauth_client);

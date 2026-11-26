@@ -166,7 +166,7 @@ mod tests {
             .connect_http(&format!("http://{bound_addr}"))
             .await
             .unwrap();
-        assert_eq!(init.server_info.name, "http-echo-server");
+        assert_eq!(init.server_info.as_ref().unwrap().name, "http-echo-server");
         assert_eq!(init.protocol_version.as_str(), "2025-06-18");
 
         let mut args = HashMap::new();
@@ -281,7 +281,7 @@ mod tests {
             .connect_http(format!("http://{endpoint_addr}"))
             .await
             .unwrap();
-        assert_eq!(init.server_info.name, "http-echo-server");
+        assert_eq!(init.server_info.as_ref().unwrap().name, "http-echo-server");
 
         let mut args = HashMap::new();
         args.insert("message".to_string(), json!("hello"));
@@ -323,7 +323,7 @@ mod tests {
 
         let mut client = Client::new("http-test-client", "0.1.0");
         let init = client.connect_http(format!("http://{addr}")).await.unwrap();
-        assert_eq!(init.server_info.name, "http-echo-server");
+        assert_eq!(init.server_info.as_ref().unwrap().name, "http-echo-server");
 
         let health = HttpClient::new()
             .get(format!("http://{addr}/healthz"))

@@ -257,7 +257,7 @@ mod tests {
             .unwrap();
 
         // Check server info is valid
-        assert!(!init_result.server_info.name.is_empty());
+        assert!(!init_result.server_info.as_ref().unwrap().name.is_empty());
 
         // List tools from rmcp server
         let tools = client.list_tools(None).await.unwrap();

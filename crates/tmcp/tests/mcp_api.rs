@@ -177,7 +177,7 @@ mod tests {
             .expect("connect");
         let initialize = client.init().await.expect("initialize");
 
-        let api = inspect_client(&client, initialize)
+        let api = inspect_client(&client, &initialize)
             .await
             .expect("inspect client");
 
@@ -232,7 +232,7 @@ mod tests {
             .expect("connect");
             let initialize = client.init().await.expect("initialize");
 
-            let error = inspect_client(&client, initialize)
+            let error = inspect_client(&client, &initialize)
                 .await
                 .expect_err("pagination cycle");
 
