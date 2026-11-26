@@ -110,10 +110,14 @@ mod codec;
 mod connection;
 /// Client/server context types.
 mod context;
-/// Custom requests from a server to its client.
+/// Custom requests between a server and its client.
 mod custom;
+/// Era routing of server connections.
+mod era;
 /// JSON-RPC message definitions.
 mod jsonrpc;
+/// Operations of the legacy era only.
+pub mod legacy;
 /// Inspection of MCP APIs from server handlers and connected clients.
 mod mcp_api_inspect;
 /// Request/response routing and tracking.
@@ -131,6 +135,7 @@ pub use client::{Client, ClientRequestHandle, SpawnedServer};
 pub use connection::{ClientHandler, ServerHandler};
 pub use context::{ClientCtx, ServerCtx};
 pub use custom::{CUSTOM_PAYLOAD_LIMIT, CustomRequest};
+pub use era::RequestContext;
 pub use mcp_api_inspect::{
     collect_client_prompts, collect_client_resource_templates, collect_client_resources,
     collect_client_tools, inspect_client, inspect_server, inspect_server_with,

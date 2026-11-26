@@ -19,14 +19,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for EchoServer {
-        async fn initialize(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("unix-echo"))
+        async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("unix-echo"))
         }
     }
 

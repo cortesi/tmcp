@@ -1343,6 +1343,9 @@ pub mod schema {
         /// Create a new ListTools request
         pub fn list_tools(cursor: Option<Cursor>) -> Self;
 
+        /// Return the request `_meta`, if present.
+        pub fn meta(&self) -> Option<&RequestMeta>;
+
         /// Return the request `_meta`, creating it when absent.
         pub fn meta_mut(&mut self) -> &mut RequestMeta;
 
@@ -3475,6 +3478,8 @@ pub mod schema {
         /// request as modern.
         #[serde(
             rename = "io.modelcontextprotocol/protocolVersion",
+            default,
+            deserialize_with = "lenient",
             skip_serializing_if = "Option::is_none"
         )]
         pub protocol_version: Option<ProtocolVersion>,
@@ -3482,12 +3487,16 @@ pub mod schema {
         /// request.
         #[serde(
             rename = "io.modelcontextprotocol/clientCapabilities",
+            default,
+            deserialize_with = "lenient",
             skip_serializing_if = "Option::is_none"
         )]
         pub client_capabilities: Option<Box<ClientCapabilities>>,
         /// The client software of a modern request, self-reported.
         #[serde(
             rename = "io.modelcontextprotocol/clientInfo",
+            default,
+            deserialize_with = "lenient",
             skip_serializing_if = "Option::is_none"
         )]
         pub client_info: Option<Box<Implementation>>,
@@ -3495,6 +3504,8 @@ pub mod schema {
         /// Without it, the server sends no log messages for the request.
         #[serde(
             rename = "io.modelcontextprotocol/logLevel",
+            default,
+            deserialize_with = "lenient",
             skip_serializing_if = "Option::is_none"
         )]
         pub log_level: Option<LoggingLevel>,
@@ -4043,6 +4054,15 @@ pub mod schema {
 
         /// Set the server software.
         pub fn with_server_info(self, server_info: Implementation) -> Self;
+
+        /// Enable the legacy task-augmented `tools/call` capability.
+        pub fn with_task_tools_call(self) -> Self;
+
+        /// Enable the legacy task cancellation capability.
+        pub fn with_tasks_cancel(self) -> Self;
+
+        /// Enable the legacy task listing capability.
+        pub fn with_tasks_list(self) -> Self;
 
         /// Enable the tools capability, with optional list change notifications.
         pub fn with_tools(self, list_changed: Option<bool>) -> Self;

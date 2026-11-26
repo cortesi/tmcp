@@ -14,7 +14,7 @@ mod tests {
     use serde_json::json;
     use tmcp::{
         Arguments, Error, Result, ServerCtx, ServerHandler,
-        schema::{self, ProtocolVersion},
+        schema::{self},
         testutils::run_wire_fixture,
     };
 
@@ -24,14 +24,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for GoldenServer {
-        async fn initialize(
-            &self,
-            _ctx: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: schema::ClientCapabilities,
-            _client_info: schema::Implementation,
-        ) -> Result<schema::InitializeResult> {
-            Ok(schema::InitializeResult::new("golden-server")
+        async fn describe(&self, _ctx: &ServerCtx) -> Result<schema::ServerDescription> {
+            Ok(schema::ServerDescription::new("golden-server")
                 .with_version("1.0.0")
                 .with_instructions("Golden wire-format test server.")
                 .with_capabilities(

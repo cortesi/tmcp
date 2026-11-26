@@ -21,10 +21,11 @@ mod tests {
     use tmcp::{
         Arguments, Client, ClientCtx, ClientHandler, CustomRequest, Error, Result, Server,
         ServerCtx, ServerHandle, ServerHandler, handle_request,
+        legacy::LegacyCtx,
         schema::{
             CallToolResponse, CallToolResult, ClientCapabilities, ClientRequest, GetPromptResult,
-            Implementation, InitializeResult, ListRootsResult, LoggingLevel, ProtocolVersion,
-            RequestId, Root, ServerNotification, TaskMetadata,
+            Implementation, InitializeResult, ListRootsResult, LoggingLevel, RequestId, Root,
+            ServerDescription, ServerNotification, TaskMetadata,
         },
         testutils::{connected_client_and_server_with_conn, make_duplex_pair},
     };
@@ -75,14 +76,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for Relay {
-        async fn initialize(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("relay").with_tools(None))
+        async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("relay").with_tools(None))
         }
 
         async fn call_tool(
@@ -100,7 +95,7 @@ mod tests {
                         .map_err(|error| Error::InvalidParams(error.to_string()))?;
                     relay(context, args).await
                 }
-                "ping" => context.ping().await.map(|()| json!({})),
+                "ping" => legacy(context)?.ping().await.map(|()| json!({})),
                 "roots" => context
                     .list_roots()
                     .await
@@ -126,14 +121,15 @@ mod tests {
         if let Some(limit) = args.limit {
             request = request.with_payload_limit(limit);
         }
+        let legacy = legacy(context)?;
         match args.abandon_after_ms {
             Some(abandon_after_ms) => tokio::select! {
-                result = context.send_request(request) => result,
+                result = legacy.send_request(request) => result,
                 () = sleep(Duration::from_millis(abandon_after_ms)) => Err(Error::Cancelled {
                     request_id: "abandoned".to_owned(),
                 }),
             },
-            None => context.send_request(request).await,
+            None => legacy.send_request(request).await,
         }
     }
 
@@ -591,14 +587,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for Saturator {
-        async fn initialize(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("saturator")
+        async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("saturator")
                 .with_tools(None)
                 .with_logging())
         }
@@ -617,7 +607,8 @@ mod tests {
                 }
                 "abandon" => {
                     let request = CustomRequest::new("test/wait", ())?.without_timeout();
-                    let mut send = Box::pin(context.send_request::<Value>(request));
+                    let legacy = legacy(context)?;
+                    let mut send = Box::pin(legacy.send_request::<Value>(request));
                     tokio::select! {
                         result = &mut send => panic!("the client answered: {result:?}"),
                         () = self.abandon.cancelled() => {}
@@ -753,14 +744,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for Tools {
-        async fn initialize(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("tools")
+        async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("tools")
                 .with_tools(None)
                 .with_prompts(None))
         }
@@ -812,16 +797,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for Middleware {
-        async fn initialize(
-            &self,
-            context: &ServerCtx,
-            protocol_version: ProtocolVersion,
-            capabilities: ClientCapabilities,
-            client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            self.inner
-                .initialize(context, protocol_version, capabilities, client_info)
-                .await
+        async fn describe(&self, context: &ServerCtx) -> Result<ServerDescription> {
+            self.inner.describe(context).await
         }
 
         async fn handle_request(
@@ -943,5 +920,12 @@ mod tests {
             matches!(result, Err(Error::InvalidRequest(_))),
             "{result:?}"
         );
+    }
+
+    /// Return the legacy operations of a context on a legacy connection.
+    fn legacy(context: &ServerCtx) -> Result<LegacyCtx<'_>> {
+        context
+            .legacy()
+            .ok_or_else(|| Error::RequiresLegacy("custom requests".to_owned()))
     }
 }

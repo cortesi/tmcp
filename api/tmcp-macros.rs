@@ -10,7 +10,7 @@
 //! Using the `#[mcp_server]` macro on an impl block, this crate picks up all
 //! methods marked with `#[tool]` and derives the necessary
 //! `ServerHandler::call_tool`, `ServerHandler::list_tools` and
-//! `ServerHandler::initialize` methods. Resource callbacks can be wired into
+//! `ServerHandler::describe` methods. Resource callbacks can be wired into
 //! the same generated `ServerHandler` implementation for servers whose
 //! resources are discovered dynamically. The name of the server is derived from
 //! the name of the struct converted to snake_case (e.g., MyServer becomes
@@ -18,7 +18,7 @@
 //! block. The version defaults to the consuming crate's `CARGO_PKG_VERSION`.
 //!
 //! The macro supports customization through attributes:
-//! - `initialize_fn`: Specify a custom initialize function instead of using the
+//! - `describe_fn`: Specify a custom describe function instead of using the
 //!   default
 //! - `name`: Override the server name used in initialization
 //! - `version`: Override the server version used in initialization
@@ -140,36 +140,16 @@
 //! }
 //! ```
 //!
-//! Example with custom initialize function:
+//! Example with custom describe function:
 //!
 //! ```ignore
-//! #[mcp_server(initialize_fn = my_custom_initialize)]
+//! #[mcp_server(describe_fn = my_describe)]
 //! impl MyServer {
-//!     async fn my_custom_initialize(
-//!         &self,
-//!         context: &ServerCtx,
-//!         protocol_version: schema::ProtocolVersion,
-//!         capabilities: schema::ClientCapabilities,
-//!         client_info: schema::Implementation,
-//!     ) -> Result<schema::InitializeResult> {
-//!         Ok(schema::InitializeResult {
-//!             protocol_version,
-//!             capabilities: schema::ServerCapabilities {
-//!                 tools: Some(schema::ToolsCapability {
-//!                     list_changed: Some(true),
-//!                 }),
-//!                 ..Default::default()
-//!             },
-//!             server_info: schema::Implementation::new("my_custom_server", "2.0.0"),
-//!             instructions: Some("Custom server with advanced features".to_string()),
-//!             _meta: None,
-//!             _extra: Default::default(),
-//!         })
-//!     }
-//!
-//!     #[tool]
-//!     async fn my_tool(&self, context: &ServerCtx, params: MyParams) -> Result<schema::CallToolResult> {
-//!         // Tool implementation
+//!     async fn my_describe(&self, context: &ServerCtx) -> Result<schema::ServerDescription> {
+//!         Ok(schema::ServerDescription::new("my_custom_server")
+//!             .with_version("2.0.0")
+//!             .with_tools(Some(true))
+//!             .with_instructions("Custom server with advanced features"))
 //!     }
 //! }
 //! ```

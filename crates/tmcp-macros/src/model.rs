@@ -330,8 +330,8 @@ impl Parse for ToolStateParam {
 #[derive(Debug, Default)]
 /// Parsed macro arguments for #[mcp_server].
 pub struct ServerMacroArgs {
-    /// Optional custom initialize function name.
-    pub initialize_fn: Option<syn::Ident>,
+    /// Optional custom describe function name.
+    pub describe_fn: Option<syn::Ident>,
     /// Configured `*_fn` forwarder callbacks in declaration order.
     pub forwarders: Vec<ForwarderBinding>,
     /// Optional server name override.
@@ -373,9 +373,9 @@ impl Parse for ServerMacroArgs {
                 }
                 let fn_name: syn::Ident = input.parse()?;
                 args.forwarders.push(ForwarderBinding { spec, fn_name });
-            } else if ident == "initialize_fn" {
+            } else if ident == "describe_fn" {
                 let fn_name: syn::Ident = input.parse()?;
-                args.initialize_fn = Some(fn_name);
+                args.describe_fn = Some(fn_name);
             } else if ident == "name" {
                 let expr: syn::Expr = input.parse()?;
                 args.name = Some(expr);

@@ -8,7 +8,7 @@ mod tests {
     use serde_json::json;
     use tmcp::{
         Error, Result, Server, ServerCtx, ServerHandle, ServerHandler,
-        schema::{self, ProtocolVersion},
+        schema::{self},
         testutils::{connected_client_and_server, make_duplex_pair},
     };
     use tokio::{
@@ -63,14 +63,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for CancellationServer {
-        async fn initialize(
-            &self,
-            _ctx: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: schema::ClientCapabilities,
-            _client_info: schema::Implementation,
-        ) -> Result<schema::InitializeResult> {
-            Ok(schema::InitializeResult::new("cancellation-server").with_tools(Some(false)))
+        async fn describe(&self, _ctx: &ServerCtx) -> Result<schema::ServerDescription> {
+            Ok(schema::ServerDescription::new("cancellation-server").with_tools(Some(false)))
         }
 
         async fn call_tool(

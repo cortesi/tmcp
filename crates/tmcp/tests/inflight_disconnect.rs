@@ -7,9 +7,8 @@ mod tests {
     use tmcp::{
         Arguments, Result, Server, ServerCtx, ServerHandler,
         schema::{
-            CallToolResponse, CallToolResult, ClientCapabilities, Cursor, Implementation,
-            InitializeResult, ListToolsResult, ProtocolVersion, ServerCapabilities, TaskMetadata,
-            Tool, ToolSchema,
+            CallToolResponse, CallToolResult, Cursor, ListToolsResult, ServerCapabilities,
+            ServerDescription, TaskMetadata, Tool, ToolSchema,
         },
         testutils::make_duplex_pair,
     };
@@ -22,14 +21,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for SlowToolServer {
-        async fn initialize(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("slow-tool-server")
+        async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("slow-tool-server")
                 .with_version("0.1.0")
                 .with_capabilities(ServerCapabilities::default().with_tools(None)))
         }

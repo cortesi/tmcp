@@ -1215,14 +1215,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandlerTrait for TestConnection {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: ClientCapabilities,
-                _client_info: Implementation,
-            ) -> Result<InitializeResult> {
-                Ok(InitializeResult::new("test-server").with_version("1.0.0"))
+            async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+                Ok(ServerDescription::new("test-server").with_version("1.0.0"))
             }
         }
 
@@ -1279,15 +1273,9 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandlerTrait for DummyServerHandler {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: ClientCapabilities,
-                _client_info: Implementation,
-            ) -> Result<InitializeResult> {
+            async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
                 // Return capabilities that include tools with list_changed
-                Ok(InitializeResult::new("test-server")
+                Ok(ServerDescription::new("test-server")
                     .with_version("1.0.0")
                     .with_tools(Some(true)))
             }
@@ -1356,14 +1344,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandlerTrait for DummyServerHandler {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: ClientCapabilities,
-                _client_info: Implementation,
-            ) -> Result<InitializeResult> {
-                Ok(InitializeResult::new("test-server"))
+            async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+                Ok(ServerDescription::new("test-server"))
             }
         }
 
@@ -1406,14 +1388,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandlerTrait for NotifyServerHandler {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: ClientCapabilities,
-                _client_info: Implementation,
-            ) -> Result<InitializeResult> {
-                Ok(InitializeResult::new("test-server").with_version("1.0.0"))
+            async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+                Ok(ServerDescription::new("test-server").with_version("1.0.0"))
             }
 
             async fn notification(
@@ -1570,14 +1546,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandlerTrait for TestStreamHandler {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: ClientCapabilities,
-                _client_info: Implementation,
-            ) -> Result<InitializeResult> {
-                Ok(InitializeResult::new("test-server")
+            async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+                Ok(ServerDescription::new("test-server")
                     .with_version("1.0.0")
                     .with_tools(Some(true)))
             }
@@ -1682,14 +1652,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandlerTrait for TestConnection {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: ClientCapabilities,
-                _client_info: Implementation,
-            ) -> Result<InitializeResult> {
-                Ok(InitializeResult::new("test-server").with_version("1.0.0"))
+            async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+                Ok(ServerDescription::new("test-server").with_version("1.0.0"))
             }
         }
 
@@ -1860,14 +1824,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandlerTrait for ErrorConnection {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: ClientCapabilities,
-                _client_info: Implementation,
-            ) -> Result<InitializeResult> {
-                Ok(InitializeResult::new("test-server").with_version("1.0.0"))
+            async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+                Ok(ServerDescription::new("test-server").with_version("1.0.0"))
             }
 
             async fn call_tool(

@@ -431,6 +431,31 @@ impl ClientRequest {
         }
     }
 
+    /// Return the request `_meta`, if present.
+    pub fn meta(&self) -> Option<&RequestMeta> {
+        match self {
+            Self::Discover { _meta, .. }
+            | Self::SubscriptionsListen { _meta, .. }
+            | Self::Ping { _meta }
+            | Self::Initialize { _meta, .. }
+            | Self::Complete { _meta, .. }
+            | Self::SetLevel { _meta, .. }
+            | Self::GetPrompt { _meta, .. }
+            | Self::ListPrompts { _meta, .. }
+            | Self::ListResources { _meta, .. }
+            | Self::ListResourceTemplates { _meta, .. }
+            | Self::ReadResource { _meta, .. }
+            | Self::Subscribe { _meta, .. }
+            | Self::Unsubscribe { _meta, .. }
+            | Self::CallTool { _meta, .. }
+            | Self::ListTools { _meta, .. }
+            | Self::GetTask { _meta, .. }
+            | Self::GetTaskPayload { _meta, .. }
+            | Self::ListTasks { _meta, .. }
+            | Self::CancelTask { _meta, .. } => _meta.as_ref(),
+        }
+    }
+
     /// Return the request `_meta`, creating it when absent.
     pub fn meta_mut(&mut self) -> &mut RequestMeta {
         let meta = match self {

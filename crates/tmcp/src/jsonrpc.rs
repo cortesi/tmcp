@@ -156,16 +156,18 @@ impl NotificationTrait for schema::ClientNotification {
     }
 }
 
-/// Convert a Result<T> to a JSONRPC response message
-pub fn result_to_jsonrpc_response<T>(id: RequestId, result: Result<T>) -> JSONRPCMessage
+/// Convert a Result<T> to the JSON-RPC response that a transport carries,
+/// with the error codes of the legacy era.
+pub fn jsonrpc_response<T>(id: RequestId, result: Result<T>) -> JSONRPCResponse
 where
     T: serde::Serialize,
 {
-    JSONRPCMessage::Response(jsonrpc_response(id, result))
+    jsonrpc_response_in(Era::Legacy, id, result)
 }
 
-/// Convert a Result<T> to the JSON-RPC response that a transport carries.
-pub fn jsonrpc_response<T>(id: RequestId, result: Result<T>) -> JSONRPCResponse
+/// Convert a Result<T> to the JSON-RPC response that a transport carries,
+/// with the error codes of `era`.
+pub fn jsonrpc_response_in<T>(era: Era, id: RequestId, result: Result<T>) -> JSONRPCResponse
 where
     T: serde::Serialize,
 {
@@ -187,16 +189,53 @@ where
         Err(error) => JSONRPCResponse::Error(JSONRPCErrorResponse {
             jsonrpc: JSONRPC_VERSION.to_string(),
             id: Some(id),
-            error: error_object(&error),
+            error: error_object(era, &error),
         }),
     }
 }
 
-/// Map an error to its JSON-RPC error object.
+/// Map an error to its JSON-RPC error object in `era`.
 ///
-/// Errors without a specific protocol code use `INTERNAL_ERROR`.
-fn error_object(error: &Error) -> ErrorObject {
+/// A missing resource is `-32002` in the legacy era and invalid params in the
+/// modern era, with the URI in `data` in both. Errors without a specific
+/// protocol code use `INTERNAL_ERROR`.
+pub fn error_object(era: Era, error: &Error) -> ErrorObject {
     let (code, message, data) = match error {
+        Error::ResourceNotFound { uri } => (
+            match era {
+                Era::Legacy => RESOURCE_NOT_FOUND,
+                Era::Modern => INVALID_PARAMS,
+            },
+            "Resource not found".to_string(),
+            Some(serde_json::json!({ "uri": uri })),
+        ),
+        Error::UnsupportedProtocolVersion {
+            supported,
+            requested,
+        } => (
+            UNSUPPORTED_PROTOCOL_VERSION,
+            format!(
+                "Unsupported protocol version {requested}; supported versions: {}",
+                supported.join(", ")
+            ),
+            serde_json::to_value(UnsupportedProtocolVersionData {
+                supported: supported.clone(),
+                requested: requested.clone(),
+            })
+            .ok(),
+        ),
+        Error::MissingClientCapability(capabilities) => (
+            MISSING_REQUIRED_CLIENT_CAPABILITY,
+            error.to_string(),
+            serde_json::to_value(MissingClientCapabilityData {
+                required_capabilities: capabilities.as_ref().clone(),
+            })
+            .ok(),
+        ),
+        Error::HeaderMismatch(message) => {
+            (HEADER_MISMATCH, format!("Header mismatch: {message}"), None)
+        }
+        Error::InputExpired(_) => (INVALID_PARAMS, error.to_string(), None),
         Error::ToolNotFound(tool_name) => {
             (INVALID_PARAMS, format!("Unknown tool: {tool_name}"), None)
         }
@@ -204,11 +243,6 @@ fn error_object(error: &Error) -> ErrorObject {
             INVALID_PARAMS,
             format!("Unknown prompt: {prompt_name}"),
             None,
-        ),
-        Error::ResourceNotFound { uri } => (
-            RESOURCE_NOT_FOUND,
-            "Resource not found".to_string(),
-            Some(serde_json::json!({ "uri": uri })),
         ),
         Error::MethodNotFound(method_name) => (
             METHOD_NOT_FOUND,

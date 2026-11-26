@@ -29,7 +29,7 @@ use tmcp::{
     Arguments, Error, Result, Server, ServerCtx, ServerHandler,
     schema::{
         self, CallToolResult, ClientCapabilities, CreateMessageParams, ElicitRequestParams,
-        Implementation, InitializeResult, ListToolsResult, ProtocolVersion, Tool, ToolSchema,
+        Implementation, InitializeResult, ServerDescription, ListToolsResult, ProtocolVersion, Tool, ToolSchema,
     },
 };
 use tokio::signal::ctrl_c;
@@ -55,13 +55,7 @@ struct ClientCallsServer;
 
 #[async_trait]
 impl ServerHandler for ClientCallsServer {
-    async fn initialize(
-        &self,
-        _context: &ServerCtx,
-        _protocol_version: ProtocolVersion,
-        capabilities: ClientCapabilities,
-        client_info: Implementation,
-    ) -> Result<InitializeResult> {
+    async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
         info!(
             "Client connected: {} v{}",
             client_info.name, client_info.version
@@ -78,7 +72,7 @@ impl ServerHandler for ClientCallsServer {
             info!("  - Client supports elicitation (user input)");
         }
 
-        Ok(InitializeResult::new("server-client-calls-demo")
+        Ok(ServerDescription::new("server-client-calls-demo")
             .with_version(env!("CARGO_PKG_VERSION"))
             .with_tools(Some(true)))
     }

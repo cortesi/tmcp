@@ -184,33 +184,26 @@ enum ToolCapability {
     Dynamic,
 }
 
-/// Generate the ServerHandler::initialize implementation.
+/// Generate the ServerHandler::describe implementation.
 ///
-/// Toolset-backed servers run the registration guard before initializing and
-/// advertise a dynamic tool list. A custom `initialize_fn` replaces the
-/// default initializer entirely.
-pub fn generate_initialize(
-    info: &ServerInfo,
-    args: &ServerMacroArgs,
-    toolset: bool,
-) -> TokenStream {
+/// Toolset-backed servers run the registration guard before describing and
+/// advertise a dynamic tool list. A custom `describe_fn` replaces the
+/// default description entirely.
+pub fn generate_describe(info: &ServerInfo, args: &ServerMacroArgs, toolset: bool) -> TokenStream {
     let prologue = if toolset {
         quote! { self.__ensure_tools_registered()?; }
     } else {
         quote! {}
     };
 
-    if let Some(init_fn) = &args.initialize_fn {
+    if let Some(describe_fn) = &args.describe_fn {
         return quote! {
-            async fn initialize(
+            async fn describe(
                 &self,
                 context: &::tmcp::ServerCtx,
-                protocol_version: ::tmcp::schema::ProtocolVersion,
-                capabilities: ::tmcp::schema::ClientCapabilities,
-                client_info: ::tmcp::schema::Implementation,
-            ) -> ::tmcp::Result<::tmcp::schema::InitializeResult> {
+            ) -> ::tmcp::Result<::tmcp::schema::ServerDescription> {
                 #prologue
-                self.#init_fn(context, protocol_version, capabilities, client_info).await
+                self.#describe_fn(context).await
             }
         };
     }
@@ -222,11 +215,11 @@ pub fn generate_initialize(
     } else {
         ToolCapability::Static
     };
-    generate_default_initialize(info, args, tools_capability, &prologue)
+    generate_default_describe(info, args, tools_capability, &prologue)
 }
 
-/// Generate the default initialize implementation with a custom prologue.
-fn generate_default_initialize(
+/// Generate the default describe implementation with a custom prologue.
+fn generate_default_describe(
     info: &ServerInfo,
     args: &ServerMacroArgs,
     tools_capability: ToolCapability,
@@ -303,15 +296,12 @@ fn generate_default_initialize(
     };
 
     quote! {
-        async fn initialize(
+        async fn describe(
             &self,
             _context: &::tmcp::ServerCtx,
-            protocol_version: ::tmcp::schema::ProtocolVersion,
-            _capabilities: ::tmcp::schema::ClientCapabilities,
-            _client_info: ::tmcp::schema::Implementation,
-        ) -> ::tmcp::Result<::tmcp::schema::InitializeResult> {
+        ) -> ::tmcp::Result<::tmcp::schema::ServerDescription> {
             #prologue
-            let mut init = ::tmcp::schema::InitializeResult::new(#name_expr)
+            let mut init = ::tmcp::schema::ServerDescription::new(#name_expr)
                 .with_version(#version_expr);
             #tools_capability_setter
             #resources_capability_setter
@@ -319,7 +309,6 @@ fn generate_default_initialize(
             #task_list_setter
             #task_cancel_setter
             #instructions_setter
-            init = init.with_mcp_version(protocol_version);
             Ok(init)
         }
     }

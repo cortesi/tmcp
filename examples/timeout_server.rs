@@ -18,7 +18,7 @@ use std::{
 use async_trait::async_trait;
 use tmcp::{
     Error, Result, Server, ServerCtx, ServerHandler,
-    schema::{self, ProtocolVersion},
+    schema::{self},
 };
 use tokio::{signal::ctrl_c, time::sleep};
 use tracing::{info, warn};
@@ -57,14 +57,8 @@ impl TimeoutTestConnection {
 
 #[async_trait]
 impl ServerHandler for TimeoutTestConnection {
-    async fn initialize(
-        &self,
-        _context: &ServerCtx,
-        _protocol_version: ProtocolVersion,
-        _capabilities: schema::ClientCapabilities,
-        _client_info: schema::Implementation,
-    ) -> Result<schema::InitializeResult> {
-        Ok(schema::InitializeResult::new(&self.server_info.name)
+    async fn describe(&self, _context: &ServerCtx) -> Result<schema::ServerDescription> {
+        Ok(schema::ServerDescription::new(&self.server_info.name)
             .with_version(&self.server_info.version)
             .with_capabilities(self.capabilities.clone()))
     }

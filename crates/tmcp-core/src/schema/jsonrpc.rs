@@ -380,6 +380,8 @@ pub struct RequestMeta {
     /// request as modern.
     #[serde(
         rename = "io.modelcontextprotocol/protocolVersion",
+        default,
+        deserialize_with = "lenient",
         skip_serializing_if = "Option::is_none"
     )]
     pub protocol_version: Option<ProtocolVersion>,
@@ -387,12 +389,16 @@ pub struct RequestMeta {
     /// request.
     #[serde(
         rename = "io.modelcontextprotocol/clientCapabilities",
+        default,
+        deserialize_with = "lenient",
         skip_serializing_if = "Option::is_none"
     )]
     pub client_capabilities: Option<Box<ClientCapabilities>>,
     /// The client software of a modern request, self-reported.
     #[serde(
         rename = "io.modelcontextprotocol/clientInfo",
+        default,
+        deserialize_with = "lenient",
         skip_serializing_if = "Option::is_none"
     )]
     pub client_info: Option<Box<Implementation>>,
@@ -400,12 +406,28 @@ pub struct RequestMeta {
     /// Without it, the server sends no log messages for the request.
     #[serde(
         rename = "io.modelcontextprotocol/logLevel",
+        default,
+        deserialize_with = "lenient",
         skip_serializing_if = "Option::is_none"
     )]
     pub log_level: Option<LoggingLevel>,
     /// Additional metadata fields preserved from the wire.
     #[serde(flatten)]
     pub other: Map<String, Value>,
+}
+
+/// Decode an optional `_meta` field, and treat a malformed value as absent.
+///
+/// A malformed protocol field must not fail the decoding of the whole
+/// message: the server then answers the request with invalid params, as for a
+/// missing field.
+fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: de::DeserializeOwned,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
 impl RequestMeta {
@@ -680,6 +702,19 @@ mod tests {
             meta.other.get("traceparent").and_then(Value::as_str),
             Some("00-abc-def-01")
         );
+    }
+
+    #[test]
+    fn malformed_protocol_fields_read_as_absent() {
+        let meta: RequestMeta = serde_json::from_value(serde_json::json!({
+            "io.modelcontextprotocol/protocolVersion": "not-a-date",
+            "io.modelcontextprotocol/clientCapabilities": 7,
+            "io.modelcontextprotocol/logLevel": "loud"
+        }))
+        .unwrap();
+        assert!(meta.protocol_version.is_none());
+        assert!(meta.client_capabilities.is_none());
+        assert!(meta.log_level.is_none());
     }
 
     #[test]

@@ -7,7 +7,7 @@ mod tests {
     use async_trait::async_trait;
     use tmcp::{
         ClientCtx, ClientHandler, Result, ServerCtx, ServerHandler,
-        schema::{self, ProtocolVersion},
+        schema::{self},
         testutils::{connected_client_and_server_with_conn, shutdown_client_and_server},
     };
     use tokio::{
@@ -67,16 +67,10 @@ mod tests {
             Ok(())
         }
 
-        async fn initialize(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: schema::ClientCapabilities,
-            _client_info: schema::Implementation,
-        ) -> Result<schema::InitializeResult> {
+        async fn describe(&self, _context: &ServerCtx) -> Result<schema::ServerDescription> {
             // Notifications are gated by negotiated capabilities, so the
             // tool list-changed capability must be advertised.
-            Ok(schema::InitializeResult::new("notifying-server")
+            Ok(schema::ServerDescription::new("notifying-server")
                 .with_version("0.1.0")
                 .with_tools(Some(true)))
         }

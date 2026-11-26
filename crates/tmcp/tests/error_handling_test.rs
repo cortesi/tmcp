@@ -9,7 +9,7 @@ mod tests {
 
     use tmcp::{
         Arguments, Error, Result, ServerCtx, ServerHandler, ToolError,
-        schema::{self, ProtocolVersion},
+        schema::{self},
         testutils,
     };
     use tokio::sync::mpsc;
@@ -27,14 +27,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandler for MinimalConnection {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: schema::ClientCapabilities,
-                _client_info: schema::Implementation,
-            ) -> Result<schema::InitializeResult> {
-                Ok(schema::InitializeResult::new("test-server").with_version("1.0.0"))
+            async fn describe(&self, _context: &ServerCtx) -> Result<schema::ServerDescription> {
+                Ok(schema::ServerDescription::new("test-server").with_version("1.0.0"))
             }
         }
 
@@ -64,14 +58,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandler for ConnectionWithValidation {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: schema::ClientCapabilities,
-                _client_info: schema::Implementation,
-            ) -> Result<schema::InitializeResult> {
-                Ok(schema::InitializeResult::new("test-server")
+            async fn describe(&self, _context: &ServerCtx) -> Result<schema::ServerDescription> {
+                Ok(schema::ServerDescription::new("test-server")
                     .with_version("1.0.0")
                     .with_tools(Some(false)))
             }
@@ -189,14 +177,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandler for ConnectionWithTools {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: schema::ClientCapabilities,
-                _client_info: schema::Implementation,
-            ) -> Result<schema::InitializeResult> {
-                Ok(schema::InitializeResult::new("test-server")
+            async fn describe(&self, _context: &ServerCtx) -> Result<schema::ServerDescription> {
+                Ok(schema::ServerDescription::new("test-server")
                     .with_version("1.0.0")
                     .with_tools(Some(false))
                     .with_resources(Some(true), Some(false)))
@@ -243,17 +225,12 @@ mod tests {
 
         // Test successful initialization
         let context = create_test_context();
-        let init_result = conn
-            .initialize(
-                &context,
-                "2025-11-25".parse().unwrap(),
-                schema::ClientCapabilities::default(),
-                schema::Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
+        let init_result = conn.describe(&context).await.unwrap();
 
-        assert_eq!(init_result.server_info.name, "test-server");
+        assert_eq!(
+            init_result.server_info.as_ref().unwrap().name,
+            "test-server"
+        );
         assert!(init_result.capabilities.tools.is_some());
         assert!(init_result.capabilities.resources.is_some());
 
@@ -279,13 +256,7 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandler for FaultyConnection {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: schema::ClientCapabilities,
-                _client_info: schema::Implementation,
-            ) -> Result<schema::InitializeResult> {
+            async fn describe(&self, _context: &ServerCtx) -> Result<schema::ServerDescription> {
                 // Simulate an internal error during initialization
                 Err(Error::InternalError("Connection failed".to_string()))
             }
@@ -315,14 +286,7 @@ mod tests {
 
         // Test initialization error
         let context = create_test_context();
-        let init_result = conn
-            .initialize(
-                &context,
-                "2025-11-25".parse().unwrap(),
-                schema::ClientCapabilities::default(),
-                schema::Implementation::new("test-client", "1.0.0"),
-            )
-            .await;
+        let init_result = conn.describe(&context).await;
 
         match init_result {
             Err(Error::InternalError(msg)) => {

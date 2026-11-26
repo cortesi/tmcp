@@ -67,18 +67,24 @@ fn methods(delegate: &Expr) -> Vec<(&'static str, TokenStream)> {
             },
         ),
         (
-            "initialize",
+            "describe",
             quote! {
-                async fn initialize(
+                async fn describe(
                     &self,
                     context: &::tmcp::ServerCtx,
-                    protocol_version: ::tmcp::schema::ProtocolVersion,
-                    capabilities: ::tmcp::schema::ClientCapabilities,
-                    client_info: ::tmcp::schema::Implementation,
-                ) -> ::tmcp::Result<::tmcp::schema::InitializeResult> {
-                    (#delegate)
-                        .initialize(context, protocol_version, capabilities, client_info)
-                        .await
+                ) -> ::tmcp::Result<::tmcp::schema::ServerDescription> {
+                    (#delegate).describe(context).await
+                }
+            },
+        ),
+        (
+            "on_legacy_initialize",
+            quote! {
+                async fn on_legacy_initialize(
+                    &self,
+                    context: &::tmcp::ServerCtx,
+                ) -> ::tmcp::Result<()> {
+                    (#delegate).on_legacy_initialize(context).await
                 }
             },
         ),

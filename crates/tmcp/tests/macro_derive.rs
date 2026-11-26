@@ -164,15 +164,7 @@ mod tests {
         };
         let ctx = TestServerContext::new();
 
-        let init = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
+        let init = server.describe(ctx.ctx()).await.unwrap();
         assert!(init.capabilities.tasks.is_some());
 
         let tools = server.list_tools(ctx.ctx(), None).await.unwrap();
@@ -236,15 +228,7 @@ mod tests {
             <DelegatedTools as ToolGroup>::NAMES,
             ["delegated_echo", "delegated_upper"]
         );
-        let init = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
+        let init = server.describe(ctx.ctx()).await.unwrap();
         assert!(init.capabilities.tasks.is_some());
         let tools = server.list_tools(ctx.ctx(), None).await.unwrap();
         assert_eq!(tools.tools.len(), 2);
@@ -382,16 +366,8 @@ mod tests {
     async fn delegated_handler_forwards_omitted_methods_and_keeps_overrides() {
         let server = DelegatingHandler { inner: TestServer };
         let ctx = TestServerContext::new();
-        let init = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(init.server_info.name, "test_server");
+        let init = server.describe(ctx.ctx()).await.unwrap();
+        assert_eq!(init.server_info.as_ref().unwrap().name, "test_server");
         assert!(
             server
                 .list_tools(ctx.ctx(), None)
@@ -414,19 +390,11 @@ mod tests {
         let server = TestServer;
         let ctx = TestServerContext::new();
 
-        let result = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
+        let result = server.describe(ctx.ctx()).await.unwrap();
 
         assert_eq!(TestServer::NAMES, ["echo", "add", "multiply", "ping"]);
 
-        assert_eq!(result.server_info.name, "test_server");
+        assert_eq!(result.server_info.as_ref().unwrap().name, "test_server");
         assert_eq!(
             result.instructions,
             Some("Test server with echo and add tools".to_string())
@@ -570,17 +538,11 @@ mod tests {
     #[derive(Debug, Default)]
     struct CustomInitServer;
 
-    #[mcp_server(initialize_fn = custom_init)]
+    #[mcp_server(describe_fn = custom_init)]
     /// Server with custom initialization
     impl CustomInitServer {
-        async fn custom_init(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("custom_init_server")
+        async fn custom_init(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("custom_init_server")
                 .with_version("2.0.0")
                 .with_tools(Some(true))
                 .with_instructions("Custom initialized server"))
@@ -598,20 +560,14 @@ mod tests {
         let server = CustomInitServer;
         let ctx = TestServerContext::new();
 
-        let result = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
+        let result = server.describe(ctx.ctx()).await.unwrap();
 
         // Verify custom initialization was used
-        assert_eq!(result.server_info.name, "custom_init_server");
-        assert_eq!(result.server_info.version, "2.0.0");
-        assert_eq!(result.protocol_version.as_str(), "2025-11-25");
+        assert_eq!(
+            result.server_info.as_ref().unwrap().name,
+            "custom_init_server"
+        );
+        assert_eq!(result.server_info.as_ref().unwrap().version, "2.0.0");
         assert_eq!(
             result.instructions,
             Some("Custom initialized server".to_string())
@@ -714,15 +670,7 @@ mod tests {
         let server = DynamicResourceServer::default();
         let ctx = TestServerContext::new();
 
-        let init = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
+        let init = server.describe(ctx.ctx()).await.unwrap();
 
         assert!(init.capabilities.tools.is_none());
         let resources_cap = init.capabilities.resources.unwrap();
@@ -861,16 +809,8 @@ mod tests {
         let server = inner::PathServer;
         let ctx = TestServerContext::new();
 
-        let init = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(init.server_info.name, "path_server");
+        let init = server.describe(ctx.ctx()).await.unwrap();
+        assert_eq!(init.server_info.as_ref().unwrap().name, "path_server");
 
         let tools = server.list_tools(ctx.ctx(), None).await.unwrap();
         assert!(tools.tools.iter().any(|t| t.name == "hello"));
@@ -904,15 +844,7 @@ mod tests {
         let server = UndocumentedServer;
         let ctx = TestServerContext::new();
 
-        let init = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
+        let init = server.describe(ctx.ctx()).await.unwrap();
         assert_eq!(init.instructions, None);
     }
 
@@ -938,15 +870,7 @@ mod tests {
         let server = ParagraphServer;
         let ctx = TestServerContext::new();
 
-        let init = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
+        let init = server.describe(ctx.ctx()).await.unwrap();
         assert_eq!(
             init.instructions,
             Some("First paragraph.\n\nSecond paragraph.".to_string())
@@ -979,16 +903,8 @@ mod tests {
         let server = GenericServer::<u8>::default();
         let ctx = TestServerContext::new();
 
-        let init = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(init.server_info.name, "generic_server");
+        let init = server.describe(ctx.ctx()).await.unwrap();
+        assert_eq!(init.server_info.as_ref().unwrap().name, "generic_server");
 
         let mut args = HashMap::new();
         args.insert("message".to_string(), serde_json::json!("hi"));

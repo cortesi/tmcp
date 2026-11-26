@@ -23,6 +23,8 @@ use crate::{
     client::handle_server_request,
     connection::ClientHandler,
     custom::{CustomRequest, check_payload},
+    era::RequestContext,
+    legacy::LegacyCtx,
     request_handler::{
         CancelSender, DEFAULT_TIMEOUT_MS, NO_TIMEOUT_MS, RequestHandler, TransportSink,
         request_body, timeout_millis,
@@ -217,6 +219,9 @@ pub struct ServerCtx {
     in_flight: InFlight,
     /// Connection input ended or the server stopped this connection.
     connection_closed: CancellationToken,
+    /// The protocol context of the current request, if this context handles
+    /// one.
+    request: Option<Arc<RequestContext>>,
 }
 
 /// The client that receives the requests of a server.
@@ -366,6 +371,7 @@ impl ServerCtx {
             progress_counter: None,
             in_flight: InFlight::default(),
             connection_closed: CancellationToken::new(),
+            request: None,
         }
     }
 
@@ -400,7 +406,81 @@ impl ServerCtx {
         ctx.progress_token = None;
         ctx.progress_counter = None;
         ctx.request_meta = None;
+        ctx.request = None;
         ctx
+    }
+
+    /// Create a new context for a request with the protocol context
+    /// `request`.
+    ///
+    /// A transport sets it for each request. A host that drives a handler
+    /// without a transport sets it to serve a modern request.
+    #[must_use]
+    pub fn with_request_context(&self, request: RequestContext) -> Self {
+        let mut ctx = self.clone();
+        ctx.request = Some(Arc::new(request));
+        ctx
+    }
+
+    /// Return the protocol context of the current request: its version and
+    /// the client capabilities and identity that apply to it.
+    #[must_use]
+    pub fn request_context(&self) -> Option<&RequestContext> {
+        self.request.as_deref()
+    }
+
+    /// Return the era of the current request. A context without a request
+    /// context, such as a connection context or an in-process host that sets
+    /// none, is legacy.
+    #[must_use]
+    pub fn era(&self) -> schema::Era {
+        self.request
+            .as_ref()
+            .map_or(schema::Era::Legacy, |request| request.era())
+    }
+
+    /// Return the capabilities that the client declared for the current
+    /// request, if known.
+    #[must_use]
+    pub fn client_capabilities(&self) -> Option<&schema::ClientCapabilities> {
+        self.request
+            .as_ref()
+            .map(|request| &request.client_capabilities)
+    }
+
+    /// Return whether the client declared the extension `id` for the current
+    /// request.
+    #[must_use]
+    pub fn client_supports_extension(&self, id: &str) -> bool {
+        self.client_capabilities()
+            .is_some_and(|capabilities| capabilities.supports_extension(id))
+    }
+
+    /// Check that the client declared `required` for the current request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::MissingClientCapability`] with the capabilities that
+    /// the client lacks. A context without a request context lacks nothing.
+    pub fn require_client_capability(&self, required: &schema::ClientCapabilities) -> Result<()> {
+        match self
+            .client_capabilities()
+            .and_then(|capabilities| capabilities.missing(required))
+        {
+            Some(missing) => Err(Error::MissingClientCapability(Box::new(missing))),
+            None => Ok(()),
+        }
+    }
+
+    /// Return the legacy-only operations of this context, or `None` on a
+    /// modern request.
+    ///
+    /// The legacy era lets a server send requests to its client. The modern
+    /// era does not, so a caller handles the `None` case. The legacy-only
+    /// operations go away with the support for the legacy era.
+    #[must_use]
+    pub fn legacy(&self) -> Option<LegacyCtx<'_>> {
+        (self.era() == schema::Era::Legacy).then(|| LegacyCtx::new(self))
     }
 
     /// Create a new context with a specific request ID that cannot be
@@ -538,12 +618,22 @@ impl ServerCtx {
     }
 
     /// Serialize and emit one structured logging notification.
+    ///
+    /// A modern request receives log messages only at or above the log level
+    /// that it set, and none without one. The connection filters a legacy
+    /// connection by its `logging/setLevel` level.
     fn send_log_inner(
         &self,
         level: schema::LoggingLevel,
         logger: Option<String>,
         data: impl Serialize,
     ) -> Result<()> {
+        if let Some(request) = &self.request
+            && request.era() == schema::Era::Modern
+            && request.log_level.is_none_or(|minimum| level < minimum)
+        {
+            return Ok(());
+        }
         let data = serde_json::to_value(data).map_err(|err| Error::JsonParse {
             message: err.to_string(),
         })?;
@@ -569,10 +659,13 @@ impl ServerCtx {
     }
 
     /// Create the context of one request, and track the request so that a
-    /// cancellation notification reaches it.
+    /// cancellation notification reaches it. The request keeps the protocol
+    /// context of this context.
     pub(crate) fn begin_request(&self, request_id: &schema::RequestId) -> Self {
         let cancel = self.in_flight.begin(request_id);
-        self.for_request(request_id.clone(), cancel)
+        let mut ctx = self.for_request(request_id.clone(), cancel);
+        ctx.request.clone_from(&self.request);
+        ctx
     }
 
     /// Stop tracking the request of this context, and return whether the
@@ -610,6 +703,9 @@ impl ServerCtx {
     where
         T: DeserializeOwned + Send + 'static,
     {
+        if self.era() == schema::Era::Modern {
+            return Err(Error::RequiresLegacy(request.method().to_owned()));
+        }
         match &self.peer {
             ClientPeer::Remote { requests, .. } => {
                 let (_, pending) = requests
@@ -648,7 +744,7 @@ impl ServerCtx {
     /// Returns [`Error::PayloadTooLarge`] when the params or the result are
     /// larger than the payload limit of the request. The server does not send
     /// params over the limit.
-    pub async fn send_request<T>(&self, request: CustomRequest) -> Result<T>
+    pub(crate) async fn send_custom_request<T>(&self, request: CustomRequest) -> Result<T>
     where
         T: DeserializeOwned,
     {
@@ -707,7 +803,7 @@ impl ServerCtx {
     // These methods allow a server to make requests to the connected client.
 
     /// Send a ping request to the client and wait for the response.
-    pub async fn ping(&self) -> Result<()> {
+    pub(crate) async fn ping_client(&self) -> Result<()> {
         let _: schema::EmptyResult = self.request(schema::ServerRequest::ping()).await?;
         Ok(())
     }
@@ -886,7 +982,7 @@ mod tests {
         assert!(notification_rx.recv().await.is_some());
 
         assert!(matches!(
-            ctx.ping().await,
+            ctx.legacy().expect("a connection context is legacy").ping().await,
             Err(Error::Transport(message)) if message == "Not connected"
         ));
     }

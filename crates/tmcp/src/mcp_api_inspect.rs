@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use tokio::sync::mpsc;
 
 use crate::{
-    Client, ClientHandler, McpApi, McpApiOptions, Result, ServerCtx, ServerHandler,
+    Client, ClientHandler, McpApi, McpApiOptions, RequestContext, Result, ServerCtx, ServerHandler,
     schema::{
         ClientRequest, Cursor, InitializeResult, ListPromptsResult, ListResourceTemplatesResult,
         ListResourcesResult, ListToolsResult, Prompt, Resource, ResourceTemplate,
@@ -41,15 +41,16 @@ pub async fn inspect_server_with(
     // notify during initialize or listing do not fail on a closed channel.
     let (ctx, _notification_rx) = inspection_context();
     let protocol_version = options.protocol_version;
-    let mut initialize = handler
-        .initialize(
-            &ctx,
-            protocol_version.clone(),
-            options.client_capabilities,
-            options.client_info,
-        )
-        .await?;
-    initialize.protocol_version = protocol_version;
+    let ctx = ctx.with_request_context(RequestContext {
+        protocol_version: protocol_version.clone(),
+        client_capabilities: options.client_capabilities,
+        client_info: Some(options.client_info),
+        log_level: None,
+    });
+    let initialize = handler
+        .describe(&ctx)
+        .await?
+        .to_initialize_result(protocol_version);
     let tools = if initialize.capabilities.tools.is_some() {
         collect_tools(handler, &ctx).await?
     } else {

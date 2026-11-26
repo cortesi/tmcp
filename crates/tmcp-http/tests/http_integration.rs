@@ -41,14 +41,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for EchoConnection {
-        async fn initialize(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("http-echo-server")
+        async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("http-echo-server")
                 .with_version("0.1.0")
                 .with_capabilities(ServerCapabilities::default().with_tools(None)))
         }
@@ -350,14 +344,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for NotifyServer {
-        async fn initialize(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("notify-server")
+        async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("notify-server")
                 .with_version("0.1.0")
                 .with_capabilities(ServerCapabilities::default().with_tools(Some(true))))
         }

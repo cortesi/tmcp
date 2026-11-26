@@ -22,9 +22,8 @@ use async_trait::async_trait;
 use tmcp::{
     Arguments, Result, Server, ServerCtx, ServerHandler,
     schema::{
-        CallToolResponse, CallToolResult, ClientCapabilities, Cursor, Implementation,
-        InitializeResult, ListToolsResult, ProtocolVersion, ServerCapabilities, TaskMetadata, Tool,
-        ToolSchema,
+        CallToolResponse, CallToolResult, Cursor, ListToolsResult, ServerCapabilities,
+        ServerDescription, TaskMetadata, Tool, ToolSchema,
     },
 };
 use tmcp_http::{
@@ -60,14 +59,8 @@ struct AppMcpServer;
 
 #[async_trait]
 impl ServerHandler for AppMcpServer {
-    async fn initialize(
-        &self,
-        _context: &ServerCtx,
-        _protocol_version: ProtocolVersion,
-        _capabilities: ClientCapabilities,
-        _client_info: Implementation,
-    ) -> Result<InitializeResult> {
-        Ok(InitializeResult::new("app-mcp")
+    async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+        Ok(ServerDescription::new("app-mcp")
             .with_version("0.1.0")
             .with_capabilities(ServerCapabilities::default().with_tools(Some(false)))
             .with_instructions("Example MCP server with bearer-token auth."))

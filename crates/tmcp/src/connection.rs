@@ -10,9 +10,9 @@ use crate::{
     custom::CUSTOM_PAYLOAD_LIMIT,
     schema::{
         self, CallToolResponse, CallToolResult, ClientRequest, Cursor, ElicitRequestParams,
-        ElicitResult, GetPromptResult, InitializeResult, ListPromptsResult,
-        ListResourceTemplatesResult, ListResourcesResult, ListRootsResult, ListTasksResult,
-        ListToolsResult, LoggingLevel, ReadResourceResult, ServerRequest,
+        ElicitResult, GetPromptResult, ListPromptsResult, ListResourceTemplatesResult,
+        ListResourcesResult, ListRootsResult, ListTasksResult, ListToolsResult, LoggingLevel,
+        ReadResourceResult, ServerDescription, ServerRequest,
     },
 };
 
@@ -117,7 +117,9 @@ pub trait ClientHandler: Send + Sync {
 
     /// Handle a request from the server with a method outside the MCP schema.
     ///
-    /// A server sends it with [`ServerCtx::send_request`]. `params` holds the
+    /// A legacy server sends it with
+    /// [`LegacyCtx::send_request`](crate::legacy::LegacyCtx::send_request). The
+    /// modern era has no requests from server to client. `params` holds the
     /// params object of the request, with its `_meta`, or `None` for a
     /// request without params. Return a JSON object: the server decodes it as
     /// the result. An error goes to the server as a JSON-RPC error.
@@ -226,8 +228,8 @@ pub trait ClientHandler: Send + Sync {
 /// For simple servers with just tools, consider the
 /// [`#[mcp_server]`](crate::mcp_server) macro which generates the trait
 /// implementation automatically. Use this trait directly when you need:
-/// - Custom [`initialize`](Self::initialize) logic (capability negotiation,
-///   client validation)
+/// - A custom [`describe`](Self::describe) (capabilities that depend on the
+///   server's state)
 /// - Per-connection state beyond what the macro provides
 /// - Resources, prompts, or other MCP features beyond tools
 /// - Fine-grained control over error handling
@@ -247,14 +249,25 @@ pub trait ServerHandler: Send + Sync {
         Ok(())
     }
 
-    /// Handle initialize request
-    async fn initialize(
-        &self,
-        _context: &ServerCtx,
-        _protocol_version: schema::ProtocolVersion,
-        _capabilities: schema::ClientCapabilities,
-        _client_info: schema::Implementation,
-    ) -> Result<InitializeResult>;
+    /// Describe the server: its software, its capabilities, and its
+    /// instructions.
+    ///
+    /// The framework answers `server/discover` and the legacy `initialize`
+    /// handshake from the description, and sets its protocol versions. The
+    /// request context of `context` gives the version and the client
+    /// capabilities of the request that asks.
+    async fn describe(&self, context: &ServerCtx) -> Result<ServerDescription>;
+
+    /// Called during the legacy `initialize` handshake, after
+    /// [`Self::describe`] and before the response.
+    ///
+    /// The request context of `context` holds the negotiated version and the
+    /// client capabilities and identity. An error fails the handshake. The
+    /// modern era has no handshake, so this hook goes away with the legacy
+    /// era.
+    async fn on_legacy_initialize(&self, _context: &ServerCtx) -> Result<()> {
+        Ok(())
+    }
 
     /// Respond to a ping request from the client
     async fn pong(&self, _context: &ServerCtx) -> Result<()> {
@@ -438,15 +451,14 @@ pub trait ServerHandler: Send + Sync {
         request: ClientRequest,
     ) -> Result<serde_json::Value> {
         match request {
-            // Initialization is handled by the connection loop, which needs
-            // to capture the negotiated capabilities; it never reaches this
-            // dispatch, and repeated initializations are rejected there.
-            ClientRequest::Initialize { .. } => Err(Error::InvalidRequest(
-                "initialize is handled by the connection".into(),
-            )),
-            ClientRequest::Discover { .. } | ClientRequest::SubscriptionsListen { .. } => {
-                Err(Error::MethodNotFound(request.method().to_owned()))
-            }
+            // The connection answers the handshake, discovery, and
+            // subscriptions itself; they never reach this dispatch.
+            ClientRequest::Initialize { .. }
+            | ClientRequest::Discover { .. }
+            | ClientRequest::SubscriptionsListen { .. } => Err(Error::InvalidRequest(format!(
+                "{} is handled by the connection",
+                request.method()
+            ))),
             ClientRequest::Ping { .. } => {
                 info!("Server received ping request, sending automatic response");
                 empty_result(self.pong(context).await)

@@ -22,7 +22,7 @@ use crate::{
         ToolTaskSupport,
     },
     parse::{is_call_tool_result_type, parse_free_tool_function, parse_impl_block},
-    validate::{validate_custom_initialize_fn, validate_server_forwarders, validate_tool_state_fn},
+    validate::{validate_custom_describe_fn, validate_server_forwarders, validate_tool_state_fn},
 };
 
 /// Add the declared state parameter to one delegated tool schema.
@@ -592,9 +592,9 @@ pub fn expand_mcp_server(attr: TokenStream, input: &TokenStream) -> Result<Token
         ));
     }
 
-    // Validate custom initialize function if provided
-    if let Some(ref init_fn) = args.initialize_fn {
-        validate_custom_initialize_fn(&impl_block, init_fn)?;
+    // Validate custom describe function if provided
+    if let Some(ref describe_fn) = args.describe_fn {
+        validate_custom_describe_fn(&impl_block, describe_fn)?;
     }
     validate_server_forwarders(&impl_block, &args)?;
     if let Some(tool_state_fn) = &args.tool_state_fn {
@@ -614,7 +614,7 @@ pub fn expand_mcp_server(attr: TokenStream, input: &TokenStream) -> Result<Token
     } else {
         server::generate_list_tools(&info, &args)
     };
-    let initialize = server::generate_initialize(&info, &args, toolset_field.is_some());
+    let initialize = server::generate_describe(&info, &args, toolset_field.is_some());
     let server_forwarders = server::generate_server_forwarders(&args);
     let flat_structs = generate_flat_arg_structs(&info);
     let inherent_names = info.tools.iter().map(|tool| &tool.name);
