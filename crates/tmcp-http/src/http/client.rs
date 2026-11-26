@@ -16,6 +16,7 @@ use std::{
 
 use async_trait::async_trait;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use dashmap::DashMap;
 use eventsource_stream::Eventsource;
 use futures::{Sink, Stream, StreamExt, channel::mpsc};
 use reqwest::Client as HttpClient;
@@ -24,19 +25,20 @@ use tmcp::{
     transport::{IncomingMessage, Transport, TransportStream},
 };
 use tokio::{
-    sync::{Mutex, Notify, Semaphore},
-    task::JoinHandle,
+    sync::{Mutex, Notify, Semaphore, oneshot},
+    task::{AbortHandle, JoinHandle},
     time::sleep,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
+use super::modern::{encode_header_value, mirrored_name};
 use crate::{
     auth::{OAuth2Client, util::bearer_header},
     http::is_loopback_http_url,
     schema::{
         AUTHORIZATION_FAILED, ErrorObject, INTERNAL_ERROR, JSONRPC_VERSION, JSONRPCErrorResponse,
-        JSONRPCMessage, JSONRPCResponse, ProtocolVersion,
+        JSONRPCMessage, JSONRPCNotification, JSONRPCResponse, ProtocolVersion, RequestId,
     },
 };
 
@@ -103,6 +105,9 @@ struct OutboundContext {
     oauth_client: Option<Arc<OAuth2Client>>,
     /// Channel delivering inbound messages to the connection loop.
     sender: mpsc::UnboundedSender<JSONRPCMessage>,
+    /// The POSTs of modern requests in flight. Closing one cancels its
+    /// request on the server.
+    inflight: Arc<DashMap<RequestId, AbortHandle>>,
 }
 
 /// Stream wrapper for HTTP transport
@@ -142,6 +147,35 @@ async fn update_session_id(is_initialize: bool, headers: &HeaderMap, ctx: &Outbo
     debug!("Got session ID: {}", sid_str);
     drop(guard);
     ctx.session_set.notify_one();
+}
+
+/// Return the protocol version in the `_meta` of a modern message.
+fn modern_version(message: &JSONRPCMessage) -> Option<ProtocolVersion> {
+    let JSONRPCMessage::Request(request) = message else {
+        return None;
+    };
+    request
+        .request
+        .params
+        .as_ref()?
+        ._meta
+        .as_ref()?
+        .protocol_version
+        .clone()
+}
+
+/// Return the request that a `notifications/cancelled` names.
+fn cancelled_request(notification: &JSONRPCNotification) -> Option<RequestId> {
+    if notification.notification.method != "notifications/cancelled" {
+        return None;
+    }
+    let id = notification
+        .notification
+        .params
+        .as_ref()?
+        .other
+        .get("requestId")?;
+    serde_json::from_value(id.clone()).ok()
 }
 
 /// Return true if the message expects a JSON-RPC response body.
@@ -310,6 +344,17 @@ async fn handle_http_response(
     let status = response.status();
     if !status.is_success() {
         error!("HTTP request failed with status: {}", status);
+        // A modern server explains a refused request with a JSON-RPC error in
+        // the body, such as an unsupported protocol version: forward it.
+        if status != StatusCode::UNAUTHORIZED
+            && let Ok(message @ JSONRPCMessage::Response(JSONRPCResponse::Error(_))) =
+                response.json::<JSONRPCMessage>().await
+        {
+            if ctx.sender.unbounded_send(message).is_err() {
+                error!("Failed to forward the error response");
+            }
+            return;
+        }
         forward_status_error(msg, status, &ctx.sender);
         return;
     }
@@ -659,6 +704,7 @@ impl Transport for HttpClientTransport {
             protocol_version: self.protocol_version.clone(),
             oauth_client: self.oauth_client.clone(),
             sender,
+            inflight: Arc::new(DashMap::new()),
         };
 
         let shutdown = self.shutdown.clone();
@@ -670,14 +716,42 @@ impl Transport for HttpClientTransport {
         let dispatch_task = tokio::spawn(async move {
             while let Some(msg) = http_rx.next().await {
                 let task_ctx = ctx.clone();
+                // Closing the POST of a modern request cancels it; the modern
+                // era sends no cancellation notification over HTTP.
+                if let JSONRPCMessage::Notification(notification) = &msg
+                    && let Some(id) = cancelled_request(notification)
+                    && let Some((_, post)) = ctx.inflight.remove(&id)
+                {
+                    post.abort();
+                    continue;
+                }
                 if expects_response(&msg) {
                     let Ok(permit) = semaphore.clone().acquire_owned().await else {
                         break;
                     };
-                    tokio::spawn(async move {
+                    let modern_id = match &msg {
+                        JSONRPCMessage::Request(request) if modern_version(&msg).is_some() => {
+                            Some(request.id.clone())
+                        }
+                        _ => None,
+                    };
+                    let inflight = Arc::clone(&ctx.inflight);
+                    let done_id = modern_id.clone();
+                    // The task starts after its registration, so that its
+                    // removal always comes after the insertion.
+                    let (registered_tx, registered_rx) = oneshot::channel::<()>();
+                    let post = tokio::spawn(async move {
                         let _permit = permit;
+                        drop(registered_rx.await);
                         send_outbound(task_ctx, msg).await;
+                        if let Some(id) = done_id {
+                            inflight.remove(&id);
+                        }
                     });
+                    if let Some(id) = modern_id {
+                        ctx.inflight.insert(id, post.abort_handle());
+                    }
+                    registered_tx.send(()).ok();
                 } else {
                     // Notifications and responses bypass the request limit so
                     // cancellations are never stuck behind slow calls.
@@ -721,6 +795,26 @@ async fn outbound_post_request(
         header::ACCEPT,
         HeaderValue::from_static("application/json, text/event-stream"),
     );
+    // A modern request mirrors its version, method, and name into headers,
+    // and has no session.
+    if let Some(version) = modern_version(message)
+        && let JSONRPCMessage::Request(request) = message
+    {
+        let header_value = |value: &str| {
+            HeaderValue::from_str(value)
+                .map_err(|_| Error::Protocol(format!("invalid header value `{value}`")))
+        };
+        headers.insert("MCP-Protocol-Version", header_value(version.as_str())?);
+        headers.insert("Mcp-Method", header_value(&request.request.method)?);
+        if let Some(name) = mirrored_name(request) {
+            headers.insert("Mcp-Name", header_value(&encode_header_value(&name))?);
+        }
+        let access_token = attach_bearer(ctx, &mut headers).await?;
+        return Ok(OutboundPostRequest {
+            headers,
+            access_token,
+        });
+    }
     let version = match requested_protocol_version(message) {
         Some(version) => Some(version),
         None => ctx.protocol_version.lock().await.clone(),

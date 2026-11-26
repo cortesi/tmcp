@@ -33,7 +33,7 @@ Macros to make defining MCP servers easier
 - Workspace dependencies: tmcp-core, tmcp-macros
 - Workspace dependents: tmcp-examples, tmcp-http
 - Unnameable: crate::request_handler::Pending
-- Items: 274
+- Items: 284
 - Exposes: futures, futures-core, futures-sink, http, serde, serde_core, serde_json, tmcp-core, tokio, tokio-util
 
 ## tmcp-examples
@@ -54,5 +54,5 @@ Example programs for tmcp.
 - Workspace dependencies: tmcp
 - Workspace dependents: tmcp-examples (dev)
 - Unnameable: crate::auth::server::middleware::BearerAuthMiddleware
-- Items: 117
+- Items: 118
 - Exposes: axum, http, jsonwebtoken, reqwest, serde_core, serde_json, tmcp, tmcp-core, tokio, tower-layer, url

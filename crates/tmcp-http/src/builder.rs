@@ -1,6 +1,8 @@
 //! The HTTP builder of a server, and the extension of [`Server`] that starts
 //! it.
 
+use std::time::Duration;
+
 use axum::Router;
 use tmcp::{Error, Result, Server, ServerHandle};
 
@@ -59,7 +61,12 @@ pub struct HttpBuilder {
     routes: Option<Router>,
     /// Cross-origin policy for the MCP routes.
     cors: CorsPolicy,
+    /// How often a long-lived modern response stream sends a keep-alive.
+    keep_alive: Duration,
 }
+
+/// The default keep-alive interval of a long-lived modern response stream.
+const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(15);
 
 /// Result of embedding tmcp HTTP routes into an existing Axum application.
 pub struct EmbeddedHttpServer {
@@ -82,7 +89,19 @@ impl HttpBuilder {
             middleware: None,
             routes: None,
             cors: CorsPolicy::default(),
+            keep_alive: DEFAULT_KEEP_ALIVE,
         }
+    }
+
+    /// Set how often a long-lived modern response stream sends a keep-alive
+    /// comment. The default is 15 seconds.
+    ///
+    /// A server learns that a client closed its stream, which cancels the
+    /// request, when a write fails, so the interval also bounds how long a
+    /// cancelled request runs on.
+    pub fn with_keep_alive(mut self, interval: Duration) -> Self {
+        self.keep_alive = interval;
+        self
     }
 
     /// Override the public endpoint path where the MCP handlers are mounted.
@@ -140,7 +159,8 @@ impl HttpBuilder {
             )
         })?;
         let (factory, protocol_versions) = self.server.into_factory();
-        let http = HttpServer::new(factory, protocol_versions, self.cors);
+        let http =
+            HttpServer::new(factory, protocol_versions, self.cors).with_keep_alive(self.keep_alive);
         let EmbeddedHttpRoutes {
             mcp_router,
             aux_routes,
@@ -158,7 +178,8 @@ impl HttpBuilder {
     pub async fn into_router(self) -> Result<EmbeddedHttpServer> {
         let endpoint_path = self.endpoint_path;
         let (factory, protocol_versions) = self.server.into_factory();
-        let http = HttpServer::new(factory, protocol_versions, self.cors);
+        let http =
+            HttpServer::new(factory, protocol_versions, self.cors).with_keep_alive(self.keep_alive);
         let EmbeddedHttpRoutes {
             mcp_router,
             aux_routes,

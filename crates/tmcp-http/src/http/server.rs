@@ -37,7 +37,8 @@ use axum::{
 use dashmap::DashMap;
 use futures::{Sink, SinkExt, Stream, StreamExt, channel::mpsc};
 use tmcp::{
-    Error, HandlerFactory, NotificationFanout, Result, Server, ServerHandle,
+    Error, HandlerFactory, ModernEndpoint, NotificationFanout, Result, Server, ServerHandle,
+    error_response,
     transport::{IncomingMessage, Transport, TransportStream},
 };
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::interval};
@@ -46,14 +47,17 @@ use tower_http::cors::{Any, CorsLayer};
 use tracing::{debug, error, info};
 use uuid::Uuid;
 
-use super::validation::{
-    parse_jsonrpc_body, read_json_body, validate_json_content_type, validate_origin,
-    validate_protocol_version,
+use super::{
+    modern,
+    validation::{
+        parse_jsonrpc_body, read_json_body, validate_json_content_type, validate_origin,
+        validate_protocol_version,
+    },
 };
 use crate::{
     auth::server::AuthInfo,
     schema::{
-        JSONRPCMessage, JSONRPCNotification, JSONRPCResponse, ProtocolVersion, RequestId,
+        Era, JSONRPCMessage, JSONRPCNotification, JSONRPCResponse, ProtocolVersion, RequestId,
         SupportedProtocolVersions,
     },
 };
@@ -138,6 +142,10 @@ struct HttpServerState {
     shutdown: CancellationToken,
     /// Cross-origin policy applied to all MCP requests.
     cors: Arc<CorsPolicy>,
+    /// The shared endpoint that serves every modern request.
+    endpoint: Arc<ModernEndpoint>,
+    /// How often a long-lived modern response stream sends a keep-alive.
+    keep_alive: Duration,
 }
 
 /// A single client session and its running connection loop.
@@ -362,16 +370,26 @@ impl HttpServer {
         protocol_versions: SupportedProtocolVersions,
         cors: CorsPolicy,
     ) -> Self {
+        let endpoint = Arc::new(ModernEndpoint::new(&factory, protocol_versions.clone()));
         let state = HttpServerState {
             sessions: Arc::new(DashMap::new()),
             factory,
             protocol_versions,
             shutdown: CancellationToken::new(),
             cors: Arc::new(cors),
+            endpoint,
+            keep_alive: Duration::from_secs(15),
         };
         spawn_session_cleanup(&state);
         spawn_shutdown_watchdog(&state);
         Self { state }
+    }
+
+    /// Set how often a long-lived modern response stream sends a keep-alive
+    /// comment.
+    pub fn with_keep_alive(mut self, interval: Duration) -> Self {
+        self.state.keep_alive = interval;
+        self
     }
 
     /// Build the MCP routers mounted at `mcp_route_path`.
@@ -410,10 +428,14 @@ impl HttpServer {
     /// subject to each session's negotiated capabilities.
     pub fn notification_fanout(&self) -> NotificationFanout {
         let sessions = self.state.sessions.clone();
+        let endpoint = Arc::clone(&self.state.endpoint);
         Box::new(move |notification| {
             for entry in sessions.iter() {
                 entry.value().handle.send_server_notification(notification);
             }
+            // The subscriptions of modern clients receive their copies on
+            // their own streams.
+            endpoint.route_notification(notification);
         })
     }
 
@@ -591,13 +613,42 @@ async fn handle_post(State(state): State<HttpServerState>, request: Request) -> 
 
     debug!("HTTP server received POST {}", message.summary());
 
+    // A server without legacy versions has no sessions, and ignores a session
+    // ID that an older client sends.
+    let legacy = state.protocol_versions.supports_era(Era::Legacy);
+    let session_header = session_id_header(&headers).filter(|_| legacy);
+
+    // A request with a modern protocol version, outside a session, is served
+    // statelessly on the shared endpoint.
+    if session_header.is_none()
+        && let JSONRPCMessage::Request(request) = &message
+        && request.request.method != "initialize"
+        && let Some(routed) = state.endpoint.route(request)
+    {
+        let principal = auth_subject(&extensions);
+        return modern::serve(
+            Arc::clone(&state.endpoint),
+            &headers,
+            request.clone(),
+            routed,
+            extensions,
+            principal,
+            state.keep_alive,
+        )
+        .await;
+    }
+
+    if !legacy {
+        return modern_only_post(&state, &message);
+    }
+
     // Initialize establishes a new session with its own connection loop. Any
     // client-supplied session id is ignored: session ids are server-generated.
     if matches!(&message, JSONRPCMessage::Request(req) if req.request.method == "initialize") {
         return handle_initialize_post(&state, message, extensions).await;
     }
 
-    let Some(session_id) = session_id_header(&headers) else {
+    let Some(session_id) = session_header else {
         return (StatusCode::BAD_REQUEST, "Missing session ID").into_response();
     };
     let Some(session) = state.sessions.get(&session_id).map(|s| s.clone()) else {
@@ -650,6 +701,46 @@ async fn handle_post(State(state): State<HttpServerState>, request: Request) -> 
             StatusCode::ACCEPTED.into_response()
         }
     }
+}
+
+/// Answer a POST that a server without legacy versions cannot serve.
+///
+/// A notification is accepted. An `initialize` gets an error that names the
+/// supported versions, the only diagnostic that a legacy client can show.
+/// Any other request lacks the modern protocol fields.
+fn modern_only_post(state: &HttpServerState, message: &JSONRPCMessage) -> Response {
+    let JSONRPCMessage::Request(request) = message else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    let error = if request.request.method == "initialize" {
+        let requested = request
+            .request
+            .params
+            .as_ref()
+            .and_then(|params| params.other.get("protocolVersion"))
+            .and_then(|version| version.as_str())
+            .unwrap_or("none")
+            .to_owned();
+        Error::UnsupportedProtocolVersion {
+            supported: state
+                .protocol_versions
+                .as_slice()
+                .iter()
+                .map(|version| version.as_str().to_owned())
+                .collect(),
+            requested,
+        }
+    } else {
+        Error::InvalidParams(
+            "the request has no io.modelcontextprotocol/protocolVersion in _meta".to_owned(),
+        )
+    };
+    let response = error_response(Era::Modern, request.id.clone(), error);
+    (
+        StatusCode::BAD_REQUEST,
+        Json(JSONRPCMessage::Response(response)),
+    )
+        .into_response()
 }
 
 /// Establish a new session for an initialize request.
@@ -737,6 +828,9 @@ async fn handle_initialize_post(
 
 /// Handle inbound HTTP GET requests for the standing SSE stream.
 async fn handle_get(State(state): State<HttpServerState>, request: Request) -> Response {
+    if !state.protocol_versions.supports_era(Era::Legacy) {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
     let (parts, _) = request.into_parts();
     let headers = parts.headers;
     let extensions = parts.extensions;
@@ -803,6 +897,9 @@ async fn handle_get(State(state): State<HttpServerState>, request: Request) -> R
 
 /// Handle session termination via HTTP DELETE.
 async fn handle_delete(State(state): State<HttpServerState>, request: Request) -> Response {
+    if !state.protocol_versions.supports_era(Era::Legacy) {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
     let (parts, _) = request.into_parts();
     let headers = parts.headers;
     let extensions = parts.extensions;

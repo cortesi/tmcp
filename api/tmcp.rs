@@ -131,11 +131,12 @@ use tmcp_core::schema::{
     ClientNotification, ClientRequest, CompleteContext, CompleteResult, CreateMessageParams,
     CreateMessageResult, Cursor, ElicitRequestParams, ElicitResult, Era, GetPromptResult,
     GetTaskPayloadResult, GetTaskResult, Implementation, InitializeResult, InputResponses,
-    JSONRPCMessage, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
-    ListRootsResult, ListTasksResult, ListToolsResult, LoggingLevel, ProgressToken, Prompt,
-    ProtocolVersion, ReadResourceResult, Reference, RequestId, RequestMeta, Resource,
-    ResourceTemplate, ServerDescription, ServerNotification, ServerRequest, SubscriptionFilter,
-    SupportedProtocolVersions, TaskMetadata, Tool,
+    JSONRPCMessage, JSONRPCRequest, JSONRPCResponse, ListPromptsResult,
+    ListResourceTemplatesResult, ListResourcesResult, ListRootsResult, ListTasksResult,
+    ListToolsResult, LoggingLevel, ProgressToken, Prompt, ProtocolVersion, ReadResourceResult,
+    Reference, RequestId, RequestMeta, Resource, ResourceTemplate, ServerDescription,
+    ServerNotification, ServerRequest, SubscriptionFilter, SupportedProtocolVersions, TaskMetadata,
+    Tool,
 };
 pub use tmcp_core::{
     Arguments, Error, McpApi, McpApiOptions, McpApiRefreshSnapshot, McpApiRefreshState,
@@ -151,7 +152,7 @@ use tokio::{
     Child, Command, Stdin, Stdout,
     io::{async_read::AsyncRead, async_write::AsyncWrite},
     net::addr::ToSocketAddrs,
-    sync::mpsc::bounded::Sender,
+    sync::mpsc::{bounded::Sender, unbounded::UnboundedSender},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -1258,6 +1259,46 @@ pub struct GroupInfo {
 #[doc(hidden)]
 pub type HandlerFactory = Arc<dyn Fn() -> Box<dyn ServerHandler> + Send + Sync>;
 
+/// The endpoint of a server that serves modern requests that each arrive on
+/// their own, such as the POST requests of the HTTP transport.
+///
+/// One handler instance serves every request of the endpoint, and its held
+/// handlers and subscriptions span the requests. A hook for the HTTP
+/// transport of `tmcp-http`. Not a stable API.
+#[doc(hidden)]
+#[doc(hidden)]
+pub struct ModernEndpoint {/* private fields */}
+
+impl ModernEndpoint {
+    /// Create an endpoint with one handler from `factory`.
+    pub fn new(factory: &HandlerFactory, versions: SupportedProtocolVersions) -> Self;
+
+    /// Route a request: `None` for a request without a modern protocol
+    /// version, and else its request context or the error that answers it.
+    pub fn route(&self, request: &JSONRPCRequest) -> Option<crate::Result<RequestContext>>;
+
+    /// Route a notification to the open subscriptions, and return the copies
+    /// for the stream that carries it: an acknowledgment opens its
+    /// subscription and goes to its own stream.
+    pub fn route_notification(&self, notification: &ServerNotification) -> Vec<ServerNotification>;
+
+    /// Serve one modern request with the protocol context `request_context`.
+    ///
+    /// The notifications of the request go to `notifications`. `cancel`
+    /// cancels the request, as a client that closes its response stream does.
+    pub async fn serve(
+        &self,
+        request: JSONRPCRequest,
+        request_context: RequestContext,
+        extensions: Extensions,
+        cancel: CancellationToken,
+        notifications: Sender<ServerNotification>,
+    ) -> JSONRPCResponse;
+
+    /// Return the protocol versions of the endpoint.
+    pub fn versions(&self) -> &SupportedProtocolVersions;
+}
+
 /// Fan-out delivering a server notification to every active session.
 #[doc(hidden)]
 pub type NotificationFanout = Box<dyn Fn(&ServerNotification) + Send + Sync>;
@@ -1295,6 +1336,14 @@ impl RequestContext {
         client_capabilities: ClientCapabilities,
     ) -> Self;
 }
+
+/// The authenticated principal of a request.
+///
+/// A transport that authenticates its requests puts it into their
+/// extensions. The request state of a held handler then binds to it, so that
+/// only the same principal can resume the handler.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RequestPrincipal(pub String);
 
 /// MCP Server implementation
 pub struct Server {/* private fields */}
@@ -1787,6 +1836,17 @@ impl Stream for Subscription {
 
 impl !Sync for Subscription {}
 
+/// The stream of one subscription, for a transport whose requests each have
+/// their own response stream.
+///
+/// A transport puts it into the extensions of a `subscriptions/listen`
+/// request; the change notifications of the subscription then go to it. A
+/// hook for the HTTP transport of `tmcp-http`. Not a stable API.
+#[derive(Clone)]
+#[doc(hidden)]
+#[doc(hidden)]
+pub struct SubscriptionSink(pub UnboundedSender<ServerNotification>);
+
 /// Handle for controlling a running TCP MCP server
 ///
 /// Unlike [`ServerHandle`] which manages a single connection, `TcpServerHandle`
@@ -1997,6 +2057,13 @@ pub async fn collect_client_tools<C>(client: &Client<C>) -> crate::Result<Vec<To
 where
     C: 'static + ClientHandler + Send;
 
+/// Return the JSON-RPC response that answers a request with `error`, with the
+/// error codes of `era`. A hook for the HTTP transport of `tmcp-http`. Not a
+/// stable API.
+#[doc(hidden)]
+#[doc(hidden)]
+pub fn error_response(era: Era, id: RequestId, error: Error) -> JSONRPCResponse;
+
 /// Handle one custom request with a server handler, without a transport.
 ///
 /// The request takes the path of a custom request on a connection: tmcp
@@ -2083,6 +2150,12 @@ pub async fn inspect_server_with(
     handler: &(impl ?Sized + ServerHandler),
     options: McpApiOptions,
 ) -> crate::Result<McpApi>;
+
+/// Return the wire message of a server notification. A hook for the HTTP
+/// transport of `tmcp-http`. Not a stable API.
+#[doc(hidden)]
+#[doc(hidden)]
+pub fn notification_message(notification: &ServerNotification) -> JSONRPCMessage;
 
 #[doc(hidden)]
 pub mod __private {

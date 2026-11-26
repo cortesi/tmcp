@@ -114,7 +114,21 @@ struct Entry {
     /// Whether the acknowledgment has gone out; no notification goes before
     /// it.
     acknowledged: bool,
+    /// The stream of a subscription that has its own, such as the response
+    /// stream of an HTTP request; `None` on a stream transport, whose
+    /// connection carries the notifications.
+    sink: Option<mpsc::UnboundedSender<ServerNotification>>,
 }
+
+/// The stream of one subscription, for a transport whose requests each have
+/// their own response stream.
+///
+/// A transport puts it into the extensions of a `subscriptions/listen`
+/// request; the change notifications of the subscription then go to it. A
+/// hook for the HTTP transport of `tmcp-http`. Not a stable API.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct SubscriptionSink(pub mpsc::UnboundedSender<ServerNotification>);
 
 /// The open subscriptions of a server connection.
 #[derive(Default)]
@@ -125,14 +139,21 @@ pub struct SubscriptionHub {
 }
 
 impl SubscriptionHub {
-    /// Open the subscription `id` with the accepted `filter`. It receives no
-    /// notification before its acknowledgment goes out.
-    pub fn open(&self, id: RequestId, filter: SubscriptionFilter) {
+    /// Open the subscription `id` with the accepted `filter`, delivered to
+    /// `sink` or to the connection. It receives no notification before its
+    /// acknowledgment goes out.
+    pub fn open(
+        &self,
+        id: RequestId,
+        filter: SubscriptionFilter,
+        sink: Option<mpsc::UnboundedSender<ServerNotification>>,
+    ) {
         self.entries.lock().expect("subscription hub lock").insert(
             id,
             Entry {
                 filter,
                 acknowledged: false,
+                sink,
             },
         );
     }
@@ -158,10 +179,11 @@ impl SubscriptionHub {
         uris
     }
 
-    /// Return the wire messages of a notification for the open
-    /// subscriptions: the acknowledgment of one subscription, or a change
-    /// notification tagged for each acknowledged subscription that asked for
-    /// it.
+    /// Route a notification to the open subscriptions, and return the copies
+    /// for the connection: the acknowledgment of one subscription, or a
+    /// change notification tagged for each acknowledged subscription that
+    /// asked for it. A subscription with its own sink receives its copy
+    /// there.
     pub fn route(&self, notification: &ServerNotification) -> Vec<ServerNotification> {
         let mut entries = self.entries.lock().expect("subscription hub lock");
         if let ServerNotification::SubscriptionsAcknowledged { _meta, .. } = notification {
@@ -175,11 +197,18 @@ impl SubscriptionHub {
                 None => Vec::new(),
             };
         }
-        entries
-            .iter()
-            .filter(|(_, entry)| entry.acknowledged && matches(&entry.filter, notification))
-            .map(|(id, _)| tagged(notification, id))
-            .collect()
+        let mut copies = Vec::new();
+        for (id, entry) in entries.iter() {
+            if !entry.acknowledged || !matches(&entry.filter, notification) {
+                continue;
+            }
+            let copy = tagged(notification, id);
+            match &entry.sink {
+                Some(sink) => drop(sink.send(copy)),
+                None => copies.push(copy),
+            }
+        }
+        copies
     }
 }
 
@@ -409,8 +438,10 @@ impl Drop for Subscription {
     }
 }
 
-/// Return the wire message of a server notification.
-pub fn wire(notification: &ServerNotification) -> JSONRPCMessage {
+/// Return the wire message of a server notification. A hook for the HTTP
+/// transport of `tmcp-http`. Not a stable API.
+#[doc(hidden)]
+pub fn notification_message(notification: &ServerNotification) -> JSONRPCMessage {
     JSONRPCMessage::Notification(create_jsonrpc_notification(notification))
 }
 
@@ -446,6 +477,7 @@ mod tests {
         hub.open(
             id.clone(),
             SubscriptionFilter::default().with_tools_list_changed(),
+            None,
         );
         let change = ServerNotification::tool_list_changed();
         assert!(hub.route(&change).is_empty());

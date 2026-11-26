@@ -7,6 +7,8 @@
 
 mod client;
 mod endpoint;
+/// The modern request path of the HTTP server.
+mod modern;
 mod server;
 mod validation;
 

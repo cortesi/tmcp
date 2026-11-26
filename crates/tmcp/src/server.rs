@@ -39,7 +39,7 @@ use crate::{
     },
     request_handler::RequestHandler,
     schema::*,
-    subscriptions::{self, SubscriptionHub},
+    subscriptions::{self, SubscriptionHub, SubscriptionSink},
     transport::{GenericDuplex, StdioTransport, StreamTransport, Transport},
 };
 
@@ -921,7 +921,7 @@ fn route_notification(
     let mut messages: Vec<_> = hub
         .route(notification)
         .iter()
-        .map(subscriptions::wire)
+        .map(subscriptions::notification_message)
         .collect();
     if !matches!(
         notification,
@@ -931,6 +931,91 @@ fn route_notification(
         messages.push(message);
     }
     messages
+}
+
+/// The authenticated principal of a request.
+///
+/// A transport that authenticates its requests puts it into their
+/// extensions. The request state of a held handler then binds to it, so that
+/// only the same principal can resume the handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestPrincipal(pub String);
+
+/// The endpoint of a server that serves modern requests that each arrive on
+/// their own, such as the POST requests of the HTTP transport.
+///
+/// One handler instance serves every request of the endpoint, and its held
+/// handlers and subscriptions span the requests. A hook for the HTTP
+/// transport of `tmcp-http`. Not a stable API.
+#[doc(hidden)]
+pub struct ModernEndpoint {
+    /// The handler that serves every request.
+    handler: Arc<dyn ServerHandler>,
+    /// The dispatch state that the requests share.
+    dispatch: Arc<Dispatch>,
+}
+
+impl ModernEndpoint {
+    /// Create an endpoint with one handler from `factory`.
+    pub fn new(factory: &HandlerFactory, versions: SupportedProtocolVersions) -> Self {
+        Self {
+            handler: Arc::from(factory()),
+            dispatch: Arc::new(Dispatch::new(versions)),
+        }
+    }
+
+    /// Return the protocol versions of the endpoint.
+    pub fn versions(&self) -> &SupportedProtocolVersions {
+        &self.dispatch.versions
+    }
+
+    /// Route a request: `None` for a request without a modern protocol
+    /// version, and else its request context or the error that answers it.
+    pub fn route(&self, request: &JSONRPCRequest) -> Option<Result<RequestContext>> {
+        if request_era(request) != Era::Modern {
+            return None;
+        }
+        Some(
+            era::route(request, None, &self.dispatch.versions).map(|routed| match routed {
+                Routed::Request(context) => *context,
+                Routed::Initialize => unreachable!("initialize carries no modern protocol version"),
+            }),
+        )
+    }
+
+    /// Serve one modern request with the protocol context `request_context`.
+    ///
+    /// The notifications of the request go to `notifications`. `cancel`
+    /// cancels the request, as a client that closes its response stream does.
+    pub async fn serve(
+        &self,
+        request: JSONRPCRequest,
+        request_context: RequestContext,
+        extensions: http::Extensions,
+        cancel: CancellationToken,
+        notifications: mpsc::Sender<ServerNotification>,
+    ) -> JSONRPCResponse {
+        let context = ServerCtx::notification_only(notifications)
+            .with_extensions(extensions)
+            .for_request(request.id.clone(), cancel)
+            .with_request_context(request_context);
+        dispatch_request(&self.handler, request, &context, &self.dispatch).await
+    }
+
+    /// Route a notification to the open subscriptions, and return the copies
+    /// for the stream that carries it: an acknowledgment opens its
+    /// subscription and goes to its own stream.
+    pub fn route_notification(&self, notification: &ServerNotification) -> Vec<ServerNotification> {
+        self.dispatch.hub.route(notification)
+    }
+}
+
+/// Return the JSON-RPC response that answers a request with `error`, with the
+/// error codes of `era`. A hook for the HTTP transport of `tmcp-http`. Not a
+/// stable API.
+#[doc(hidden)]
+pub fn error_response(era: Era, id: RequestId, error: Error) -> JSONRPCResponse {
+    jsonrpc_response_in::<()>(era, id, Err(error))
 }
 
 /// The request dispatch state that the requests of a connection share.
@@ -1215,7 +1300,11 @@ async fn dispatch_request(
         }
         Ok(client_request) if era::accepts_input_required(&method) => match era {
             Era::Modern => {
-                let binding = StateBinding::new(&method, params_map.as_ref(), None);
+                let principal = context
+                    .extensions()
+                    .get::<RequestPrincipal>()
+                    .map(|principal| principal.0.as_str());
+                let binding = StateBinding::new(&method, params_map.as_ref(), principal);
                 held_round(
                     connection,
                     client_request,
@@ -1260,7 +1349,11 @@ async fn listen<H: ServerHandler + ?Sized>(
     let description = connection.describe(context).await?;
     let accepted = subscriptions::accept(requested, &description.capabilities);
     let follows_resources = accepted.resource_subscriptions.is_some();
-    hub.open(id.clone(), accepted.clone());
+    let sink = context
+        .extensions()
+        .get::<SubscriptionSink>()
+        .map(|sink| sink.0.clone());
+    hub.open(id.clone(), accepted.clone(), sink);
     if follows_resources {
         connection
             .resource_subscriptions_changed(context, &hub.resource_uris())
