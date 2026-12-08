@@ -17,8 +17,8 @@ doctest = false
 workspace = true
 
 [dependencies]
-base64 = "0.22"
-jsonschema = { version = "0.48.1", default-features = false }
+base64 = "0.23"
+jsonschema = { version = "0.60", default-features = false }
 mime_guess = "2.0"
 owo-colors = "4.3.0"
 schemars = "1.1"
