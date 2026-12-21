@@ -65,15 +65,21 @@ mod tests {
 
     #[tokio::test]
     async fn request_response_survives_client_write_disconnect() {
-        response_after_eof("slow_echo").await;
+        responses_after_eof("slow_echo", 1).await;
     }
 
     #[tokio::test]
     async fn handler_can_observe_eof_and_still_respond() {
-        response_after_eof("until_eof").await;
+        responses_after_eof("until_eof", 1).await;
     }
 
-    async fn response_after_eof(tool: &str) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn eof_drains_more_responses_than_the_outbound_queue_can_hold() {
+        // Every handler returns at EOF. Some must wait for queue space.
+        responses_after_eof("until_eof", 65).await;
+    }
+
+    async fn responses_after_eof(tool: &str, count: u64) {
         let server = Server::new(|| SlowToolServer);
         let (server_reader, server_writer, client_reader, mut client_writer) = make_duplex_pair();
         let server_handle = tmcp::ServerHandle::from_stream(server, server_reader, server_writer)
@@ -95,7 +101,7 @@ mod tests {
             "method": "notifications/initialized",
             "params": {}
         });
-        let call = json!({
+        let mut call = json!({
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/call",
@@ -106,15 +112,22 @@ mod tests {
         });
 
         client_writer
-            .write_all(format!("{initialize}\n{initialized}\n{call}\n").as_bytes())
+            .write_all(format!("{initialize}\n{initialized}\n").as_bytes())
             .await
-            .expect("requests written");
+            .expect("initialization written");
+        for id in 2..count + 2 {
+            call["id"] = json!(id);
+            client_writer
+                .write_all(format!("{call}\n").as_bytes())
+                .await
+                .unwrap();
+        }
         client_writer.flush().await.expect("requests flushed");
         client_writer.shutdown().await.expect("writer shutdown");
         drop(client_writer);
 
         let mut reader = BufReader::new(client_reader);
-        let mut lines = Vec::new();
+        let mut received = Vec::new();
         let deadline = Duration::from_secs(2);
 
         timeout(deadline, async {
@@ -131,24 +144,21 @@ mod tests {
                 if line.is_empty() {
                     continue;
                 }
-                lines.push(line.to_string());
                 let value: Value = serde_json::from_str(line).expect("valid json-rpc");
-                if value.get("id") == Some(&json!(2)) {
+                if let Some(id) = value["id"].as_u64().filter(|id| *id != 1) {
                     let text = value["result"]["content"][0]["text"]
                         .as_str()
                         .expect("tool text response");
                     assert!(text.contains("\"success\":true") || text == "ok");
-                    break;
+                    received.push(id);
                 }
             }
         })
         .await
         .expect("response received before timeout");
 
-        assert!(
-            lines.iter().any(|line| line.contains("\"id\":2")),
-            "server must send the in-flight response after client EOF"
-        );
+        received.sort_unstable();
+        assert_eq!(received, (2..count + 2).collect::<Vec<_>>());
 
         timeout(Duration::from_secs(2), server_handle.join())
             .await

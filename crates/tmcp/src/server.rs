@@ -6,10 +6,7 @@ use std::{
 };
 use std::{
     net::SocketAddr,
-    sync::{
-        Arc, RwLock,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, RwLock},
 };
 
 use futures::{SinkExt, StreamExt};
@@ -407,7 +404,9 @@ impl ServerHandle {
         // Track whether we've called on_connect after initialization
         let mut initialized = false;
         let mut client_disconnected = false;
-        let in_flight_requests = Arc::new(AtomicUsize::new(0));
+        // Only the loop can retire a request. A finished handler may still
+        // be waiting to enqueue its response when the client closes input.
+        let mut in_flight_requests = 0_usize;
 
         // Start the main server loop in a background task
         let handle = tokio::spawn(async move {
@@ -479,16 +478,12 @@ impl ServerHandle {
                                         );
                                         context.handle_client_response(response).await;
                                     }
-                                    other => {
-                                        if let Err(e) = handle_message_with_connection(
-                                            connection.clone(),
-                                            other,
-                                            outbound_tx.clone(),
-                                            in_flight_requests.clone(),
-                                            &context,
-                                        )
-                                        .await
-                                        {
+                                    JSONRPCMessage::Request(request) => {
+                                        in_flight_requests += 1;
+                                        spawn_request_handler(&connection, request, outbound_tx.clone(), &context);
+                                    }
+                                    JSONRPCMessage::Notification(notification) => {
+                                        if let Err(e) = handle_notification(&*connection, notification, &context).await {
                                             error!("Error handling message: {}", e);
                                         }
                                     }
@@ -540,9 +535,12 @@ impl ServerHandle {
                         }
                     }
 
-                    // Transmit queued outbound traffic in order. None marks a
-                    // suppressed (cancelled) response and only wakes the loop.
+                    // Both a response and a cancellation marker finish one
+                    // request. Notifications share the queue, but have no request.
                     Some(item) = outbound_rx.recv() => {
+                        if matches!(&item, Some(JSONRPCMessage::Response(_)) | None) {
+                            in_flight_requests -= 1;
+                        }
                         if let Some(message) = item {
                             let mut sink = sink_tx.lock().await;
                             if let Err(e) = sink.send(message).await {
@@ -566,7 +564,7 @@ impl ServerHandle {
                 }
 
                 if client_disconnected
-                    && in_flight_requests.load(Ordering::SeqCst) == 0
+                    && in_flight_requests == 0
                     && outbound_rx.is_empty()
                     && cancel_rx.is_empty()
                 {
@@ -834,37 +832,6 @@ fn notification_permitted(caps: &ServerCapabilities, notification: &ServerNotifi
     }
 }
 
-/// Handle a message using the Connection trait
-async fn handle_message_with_connection(
-    connection: Arc<dyn ServerHandler>,
-    message: JSONRPCMessage,
-    outbound_tx: mpsc::Sender<Option<JSONRPCMessage>>,
-    in_flight_requests: Arc<AtomicUsize>,
-    context: &ServerCtx,
-) -> Result<()> {
-    match message {
-        JSONRPCMessage::Notification(notification) => {
-            handle_notification(&*connection, notification, context).await
-        }
-        JSONRPCMessage::Request(request) => {
-            in_flight_requests.fetch_add(1, Ordering::SeqCst);
-            spawn_request_handler(
-                &connection,
-                request,
-                outbound_tx,
-                in_flight_requests,
-                context,
-            );
-            Ok(())
-        }
-        JSONRPCMessage::Response(_) => {
-            // Response handling is done in the main message loop
-            debug!("Response handling delegated to main loop");
-            Ok(())
-        }
-    }
-}
-
 /// Spawn a task to handle a request and queue its outcome.
 ///
 /// Every request queues exactly one item: its response, or None when the
@@ -874,7 +841,6 @@ fn spawn_request_handler(
     connection: &Arc<dyn ServerHandler>,
     request: JSONRPCRequest,
     outbound_tx: mpsc::Sender<Option<JSONRPCMessage>>,
-    in_flight_requests: Arc<AtomicUsize>,
     context: &ServerCtx,
 ) {
     let conn = connection.clone();
@@ -887,7 +853,6 @@ fn spawn_request_handler(
         let request_id = request.id.clone();
         let response = dispatch_request(&*conn, request, &ctx).await;
         let suppressed = ctx.finish_request();
-        in_flight_requests.fetch_sub(1, Ordering::SeqCst);
 
         let payload = if suppressed {
             tracing::info!("Server suppressing response for cancelled request: {request_id:?}");
