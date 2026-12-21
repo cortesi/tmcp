@@ -3,7 +3,7 @@
 // Package: tmcp
 // Publish: crates.io
 // Workspace dependencies: tmcp-core, tmcp-macros
-// Workspace dependents: tmcp-examples, tmcp-http
+// Workspace dependents: tmcp-examples (dev), tmcp-http
 // Unnameable: crate::request_handler::Pending
 
 //! # tmcp

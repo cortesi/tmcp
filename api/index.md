@@ -5,6 +5,16 @@
 Capture features: default. Each crate follows its workspace dependencies. Dependents outside
 this workspace are not listed.
 
+## tmcp-examples
+
+Example programs for tmcp.
+
+- Publish: no
+- Workspace dependencies: none
+- Workspace dependents: none
+- Items: 0
+- Exposes: none
+
 ## tmcp-macros
 
 Macros to make defining MCP servers easier
@@ -31,7 +41,7 @@ Macros to make defining MCP servers easier
 
 - Publish: crates.io
 - Workspace dependencies: tmcp-core, tmcp-macros
-- Workspace dependents: tmcp-examples, tmcp-http
+- Workspace dependents: tmcp-examples (dev), tmcp-http
 - Unnameable: crate::request_handler::Pending
 - Items: 242
 - Exposes: futures, futures-core, futures-sink, http, serde, serde_core, serde_json, tmcp-core, tokio, tokio-util
@@ -42,17 +52,7 @@ Macros to make defining MCP servers easier
 
 - Publish: crates.io
 - Workspace dependencies: tmcp
-- Workspace dependents: tmcp-examples
+- Workspace dependents: tmcp-examples (dev)
 - Unnameable: crate::auth::server::middleware::BearerAuthMiddleware
 - Items: 117
 - Exposes: axum, http, jsonwebtoken, reqwest, serde_core, serde_json, tmcp, tmcp-core, tokio, tower-layer, url
-
-## tmcp-examples
-
-Example programs for tmcp.
-
-- Publish: no
-- Workspace dependencies: tmcp, tmcp-http
-- Workspace dependents: none
-- Items: 0
-- Exposes: none

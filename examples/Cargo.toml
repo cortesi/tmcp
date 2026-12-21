@@ -7,7 +7,7 @@ publish = false
 [lints]
 workspace = true
 
-[dependencies]
+[dev-dependencies]
 tmcp = { path = "../crates/tmcp" }
 tmcp-http = { path = "../crates/tmcp-http" }
 async-trait = "0.1"
