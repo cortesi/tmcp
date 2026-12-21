@@ -37,7 +37,11 @@ struct InFlight(Arc<Mutex<HashMap<schema::RequestId, CancellationToken>>>);
 impl InFlight {
     /// Record that a request has started, and return its cancellation token.
     fn begin(&self, request_id: &schema::RequestId) -> CancellationToken {
-        let token = CancellationToken::new();
+        self.track(request_id, CancellationToken::new())
+    }
+
+    /// Register a request with its cancellation token.
+    fn track(&self, request_id: &schema::RequestId, token: CancellationToken) -> CancellationToken {
         self.0
             .lock()
             .expect("in-flight request lock")
@@ -116,8 +120,7 @@ impl ClientCtx {
         self.request_id.as_ref()
     }
 
-    /// Return whether the server cancelled the request that this context
-    /// handles.
+    /// Return whether the request that this context handles was cancelled.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancel
@@ -125,13 +128,13 @@ impl ClientCtx {
             .is_some_and(CancellationToken::is_cancelled)
     }
 
-    /// Wait until the server cancels the request that this context handles.
+    /// Wait for cancellation of the request that this context handles.
     ///
-    /// A server across a transport cancels a request with
-    /// `notifications/cancelled`, and the client then sends no response. A
-    /// server in the same process (see [`ServerCtx::in_process`]) cancels a
-    /// request when it stops waiting for the response. A context without a
-    /// request never resolves this future.
+    /// A request across a transport is cancelled when the server sends
+    /// `notifications/cancelled` or the connection closes. The client sends
+    /// no response to a cancelled request. A server in the same process (see
+    /// [`ServerCtx::in_process`]) cancels a request when it stops waiting for
+    /// the response. A context without a request never resolves this future.
     pub async fn cancelled(&self) {
         match &self.cancel {
             Some(token) => token.cancelled().await,
@@ -151,10 +154,15 @@ impl ClientCtx {
         ctx
     }
 
-    /// Create the context of one server request, and track the request so
-    /// that a cancellation notification reaches it.
-    pub(crate) fn begin_request(&self, request_id: &schema::RequestId) -> Self {
-        let cancel = self.in_flight.begin(request_id);
+    /// Track a request until the server cancels it or the connection closes.
+    pub(crate) fn begin_request(
+        &self,
+        request_id: &schema::RequestId,
+        connection_closed: &CancellationToken,
+    ) -> Self {
+        let cancel = self
+            .in_flight
+            .track(request_id, connection_closed.child_token());
         self.for_request(request_id.clone(), cancel)
     }
 
@@ -948,8 +956,9 @@ mod tests {
     async fn client_cancellation_reaches_only_its_request() {
         let (notification_tx, _notification_rx) = mpsc::channel(1);
         let connection = ClientCtx::new(notification_tx);
-        let first = connection.begin_request(&schema::RequestId::Number(1));
-        let second = connection.begin_request(&schema::RequestId::Number(2));
+        let closed = CancellationToken::new();
+        let first = connection.begin_request(&schema::RequestId::Number(1), &closed);
+        let second = connection.begin_request(&schema::RequestId::Number(2), &closed);
 
         connection.mark_cancelled(&schema::RequestId::Number(1));
 

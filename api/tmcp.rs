@@ -1005,17 +1005,16 @@ impl ClientCtx {
     /// Send a cancellation notification for the current request
     pub fn cancel(&self, reason: Option<String>) -> crate::Result<()>;
 
-    /// Wait until the server cancels the request that this context handles.
+    /// Wait for cancellation of the request that this context handles.
     ///
-    /// A server across a transport cancels a request with
-    /// `notifications/cancelled`, and the client then sends no response. A
-    /// server in the same process (see [`ServerCtx::in_process`]) cancels a
-    /// request when it stops waiting for the response. A context without a
-    /// request never resolves this future.
+    /// A request across a transport is cancelled when the server sends
+    /// `notifications/cancelled` or the connection closes. The client sends
+    /// no response to a cancelled request. A server in the same process (see
+    /// [`ServerCtx::in_process`]) cancels a request when it stops waiting for
+    /// the response. A context without a request never resolves this future.
     pub async fn cancelled(&self);
 
-    /// Return whether the server cancelled the request that this context
-    /// handles.
+    /// Return whether the request that this context handles was cancelled.
     #[must_use]
     pub fn is_cancelled(&self) -> bool;
 

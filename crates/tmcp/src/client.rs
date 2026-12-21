@@ -13,6 +13,7 @@ use tokio::{
     sync::{Mutex, mpsc},
     task::JoinHandle,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::{
@@ -24,7 +25,7 @@ use crate::{
         create_jsonrpc_notification, jsonrpc_response, params_object, parse_typed_notification,
         parse_typed_request,
     },
-    request_handler::{Pending, RequestHandler, timeout_millis},
+    request_handler::{Pending, RequestHandler, TransportSink, timeout_millis},
     schema::*,
     transport::{
         GenericDuplex, StdioTransport, StreamTransport, TcpClientTransport, Transport,
@@ -589,6 +590,9 @@ where
         // Spawn a task to handle incoming messages
         let handle = tokio::spawn(async move {
             debug!("Message handler started");
+            // Aborting the loop must wake the handlers of this connection too.
+            let closed = CancellationToken::new();
+            let cancel_requests = closed.clone().drop_guard();
 
             loop {
                 tokio::select! {
@@ -611,27 +615,10 @@ where
                                         }
                                     }
                                     JSONRPCMessage::Request(request) => {
-                                        tracing::info!("Client received request from server: {:?}", request.id);
-                                        // Handle server-initiated requests (elicitation,
-                                        // sampling, …) on their own task: they can take
-                                        // arbitrarily long and must not stall response
-                                        // dispatch for the client's own requests. Track the
-                                        // request before the loop reads the next message, so
-                                        // that a cancellation notification reaches it.
-                                        let conn = connection.clone();
-                                        let ctx = context.begin_request(&request.id);
-                                        let sink = tx.clone();
-                                        tokio::spawn(async move {
-                                            let response = handle_server_request(conn.as_ref(), &ctx, request).await;
-                                            if ctx.finish_request() {
-                                                info!("Client suppressing response for cancelled request: {:?}", ctx.request_id());
-                                                return;
-                                            }
-                                            let mut sink = sink.lock().await;
-                                            if let Err(e) = sink.send(JSONRPCMessage::Response(response)).await {
-                                                error!("Failed to send response to server: {}", e);
-                                            }
-                                        });
+                                        // Register the request before the next read so a
+                                        // cancellation can reach it before the task starts.
+                                        let ctx = context.begin_request(&request.id, &closed);
+                                        spawn_server_request(connection.clone(), ctx, request, &tx);
                                     }
                                 }
                             }
@@ -683,6 +670,7 @@ where
             }
 
             request_handler.shutdown();
+            drop(cancel_requests);
 
             // Clean up connection
             if let Err(e) = connection.on_shutdown(&context).await {
@@ -1031,6 +1019,48 @@ where
         self.request_and_wait(ClientRequest::cancel_task(task_id))
             .await
     }
+}
+
+/// Run a server request without blocking the client's response dispatch.
+/// A handler can outlive its connection while it finishes its work, so it
+/// borrows the transport only to send its answer.
+fn spawn_server_request<C: ClientHandler + 'static>(
+    connection: Arc<C>,
+    context: ClientCtx,
+    request: JSONRPCRequest,
+    sink: &TransportSink,
+) {
+    info!("Client received request from server: {:?}", request.id);
+    let sink = Arc::downgrade(sink);
+    tokio::spawn(async move {
+        let response = handle_server_request(connection.as_ref(), &context, request).await;
+        if context.finish_request() {
+            info!(
+                "Client suppressing response for cancelled request: {:?}",
+                context.request_id()
+            );
+            return;
+        }
+        let Some(sink) = sink.upgrade() else {
+            return;
+        };
+        // The peer can leave while the response waits for the writer or for
+        // space in the transport. Release the writer in either case.
+        let send = async {
+            sink.lock()
+                .await
+                .send(JSONRPCMessage::Response(response))
+                .await
+        };
+        let result = tokio::select! {
+            biased;
+            () = context.cancelled() => return,
+            result = send => result,
+        };
+        if let Err(e) = result {
+            error!("Failed to send response to server: {}", e);
+        }
+    });
 }
 
 /// Handle a request from the server using the ClientHandler trait.
