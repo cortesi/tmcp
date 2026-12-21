@@ -635,9 +635,6 @@ fn well_known_insert_url(base: &Url, suffix: &str, path_suffix: Option<&str>) ->
 fn well_known_append_url(base: &Url, suffix: &str) -> Url {
     let mut url = base.clone();
     let mut path = base.path().trim_end_matches('/').to_string();
-    if path.is_empty() {
-        path = String::new();
-    }
     if !path.starts_with('/') {
         path.insert(0, '/');
     }
