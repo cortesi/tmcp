@@ -29,7 +29,7 @@ mod tests {
         testutils::{connected_client_and_server_with_conn, make_duplex_pair},
     };
     use tokio::{
-        io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex},
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex},
         sync::mpsc,
         time::{sleep, timeout},
     };
@@ -567,6 +567,87 @@ mod tests {
             late.is_err(),
             "the client answered a cancelled request: {late:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_the_connection_cancels_server_requests_and_releases_the_writer() {
+        enum Close {
+            Peer,
+            Disconnect,
+            Drop,
+        }
+
+        for close in [Close::Peer, Close::Disconnect, Close::Drop] {
+            let (server_reader, mut server_writer, client_reader, client_writer) =
+                make_duplex_pair();
+            let (answerer, mut events) = Answerer::new();
+            let mut client = Client::new("test-client", "1.0.0").with_handler(answerer);
+            client
+                .connect_stream_raw(client_reader, client_writer)
+                .await
+                .expect("connect");
+            server_writer
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"test/wait\"}\n")
+                .await
+                .expect("write");
+            assert_eq!(next_event(&mut events).await, "called test/wait");
+
+            // A handler that must finish its work can outlive the transport.
+            server_writer
+                .write_all(concat!(
+                    r#"{"jsonrpc":"2.0","id":2,"method":"test/echo","params":{"delay_ms":60000}}"#,
+                    "\n",
+                ).as_bytes())
+                .await
+                .expect("write");
+            assert_eq!(next_event(&mut events).await, "called test/echo");
+
+            match close {
+                Close::Peer => drop(server_writer),
+                Close::Disconnect => client.disconnect().await,
+                Close::Drop => drop(client),
+            }
+
+            assert_eq!(next_event(&mut events).await, "cancelled test/wait");
+            let line = timeout(
+                EVENT_WAIT,
+                BufReader::new(server_reader).lines().next_line(),
+            )
+            .await
+            .expect("the client released its writer")
+            .expect("read");
+            assert_eq!(line, None, "the client answered a cancelled request");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_stops_a_blocked_response_write() {
+        let (client_reader, mut server_writer) = duplex(1024);
+        let (mut server_reader, client_writer) = duplex(1);
+        let (answerer, _events) = Answerer::new();
+        let mut client = Client::new("test-client", "1.0.0").with_handler(answerer);
+        client
+            .connect_stream_raw(client_reader, client_writer)
+            .await
+            .expect("connect");
+        server_writer
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"test/echo\"}\n")
+            .await
+            .expect("write");
+        timeout(EVENT_WAIT, server_reader.read_u8())
+            .await
+            .expect("the response started")
+            .expect("read");
+
+        client.disconnect().await;
+
+        // Only the byte already in the pipe can reach the reader.
+        let mut rest = Vec::new();
+        timeout(EVENT_WAIT, server_reader.read_to_end(&mut rest))
+            .await
+            .expect("the client released its writer")
+            .expect("read");
+        assert!(rest.len() <= 1, "the response continued after disconnect");
     }
 
     /// The number of `hold` calls of the saturation test: more than the
