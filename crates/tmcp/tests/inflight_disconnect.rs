@@ -51,9 +51,9 @@ mod tests {
         ) -> Result<CallToolResponse> {
             match name.as_str() {
                 "slow_echo" => sleep(Duration::from_millis(50)).await,
-                "until_eof" => {
+                "until_eof" | "cancelled" => {
                     context.connection_closed().await;
-                    assert!(!context.is_cancelled());
+                    assert_eq!(context.is_cancelled(), name == "cancelled");
                 }
                 _ => panic!("unexpected tool: {name}"),
             }
@@ -65,21 +65,26 @@ mod tests {
 
     #[tokio::test]
     async fn request_response_survives_client_write_disconnect() {
-        responses_after_eof("slow_echo", 1).await;
+        responses_after_eof(&["slow_echo"]).await;
     }
 
     #[tokio::test]
     async fn handler_can_observe_eof_and_still_respond() {
-        responses_after_eof("until_eof", 1).await;
+        responses_after_eof(&["until_eof"]).await;
+    }
+
+    #[tokio::test]
+    async fn eof_drains_a_live_request_alongside_a_cancelled_one() {
+        responses_after_eof(&["cancelled", "until_eof"]).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn eof_drains_more_responses_than_the_outbound_queue_can_hold() {
-        // Every handler returns at EOF. Some must wait for queue space.
-        responses_after_eof("until_eof", 65).await;
+        // EOF releases more handlers than the queue can hold at once.
+        responses_after_eof(&["until_eof"; 65]).await;
     }
 
-    async fn responses_after_eof(tool: &str, count: u64) {
+    async fn responses_after_eof(tools: &[&str]) {
         let server = Server::new(|| SlowToolServer);
         let (server_reader, server_writer, client_reader, mut client_writer) = make_duplex_pair();
         let server_handle = tmcp::ServerHandle::from_stream(server, server_reader, server_writer)
@@ -101,64 +106,60 @@ mod tests {
             "method": "notifications/initialized",
             "params": {}
         });
-        let mut call = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": tool,
-                "arguments": {}
-            }
-        });
-
         client_writer
             .write_all(format!("{initialize}\n{initialized}\n").as_bytes())
             .await
             .expect("initialization written");
-        for id in 2..count + 2 {
-            call["id"] = json!(id);
+
+        let mut expected = vec![1];
+        for (id, &tool) in (2_u64..).zip(tools) {
+            let call = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": {} }
+            });
             client_writer
                 .write_all(format!("{call}\n").as_bytes())
                 .await
-                .unwrap();
+                .expect("tool call written");
+            if tool == "cancelled" {
+                let cancel = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": { "requestId": id }
+                });
+                client_writer
+                    .write_all(format!("{cancel}\n").as_bytes())
+                    .await
+                    .expect("cancellation written");
+            } else {
+                expected.push(id);
+            }
         }
         client_writer.flush().await.expect("requests flushed");
         client_writer.shutdown().await.expect("writer shutdown");
         drop(client_writer);
 
-        let mut reader = BufReader::new(client_reader);
+        let mut lines = BufReader::new(client_reader).lines();
         let mut received = Vec::new();
-        let deadline = Duration::from_secs(2);
-
-        timeout(deadline, async {
-            loop {
-                let mut line = String::new();
-                let n = reader
-                    .read_line(&mut line)
-                    .await
-                    .expect("read response line");
-                if n == 0 {
-                    break;
+        timeout(Duration::from_secs(2), async {
+            while let Some(line) = lines.next_line().await.expect("read response line") {
+                let value: Value = serde_json::from_str(&line).expect("valid json-rpc");
+                let id = value["id"].as_u64().expect("numeric response ID");
+                if id == 1 {
+                    assert_eq!(value["result"]["serverInfo"]["name"], "slow-tool-server");
+                } else {
+                    assert_eq!(value["result"]["content"][0]["text"], "ok");
                 }
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let value: Value = serde_json::from_str(line).expect("valid json-rpc");
-                if let Some(id) = value["id"].as_u64().filter(|id| *id != 1) {
-                    let text = value["result"]["content"][0]["text"]
-                        .as_str()
-                        .expect("tool text response");
-                    assert!(text.contains("\"success\":true") || text == "ok");
-                    received.push(id);
-                }
+                received.push(id);
             }
         })
         .await
-        .expect("response received before timeout");
+        .expect("server closed the stream after draining requests");
 
         received.sort_unstable();
-        assert_eq!(received, (2..count + 2).collect::<Vec<_>>());
+        assert_eq!(received, expected);
 
         timeout(Duration::from_secs(2), server_handle.join())
             .await
