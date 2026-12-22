@@ -8,14 +8,21 @@ mod tests {
     };
 
     use async_trait::async_trait;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use serde_json::json;
     use tmcp::{Client, Result, Server, ServerCtx, ServerHandler, schema::*, testutils::*};
     use tmcp_http::{ClientHttpExt, ServerHttpExt};
     use tokio::{
-        net::TcpListener,
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
         sync::{Mutex, Notify},
         task::yield_now,
         time::{Duration, timeout},
     };
+    use tower::ServiceExt;
 
     /// Test server that tracks lifecycle events
     #[derive(Debug, Clone)]
@@ -240,6 +247,62 @@ mod tests {
             http_server.stop().await.unwrap();
             assert_eq!(server_impl.shutdown_count.load(Ordering::SeqCst), handlers);
         }
+    }
+
+    #[tokio::test]
+    async fn a_half_sent_request_does_not_hold_the_stop() {
+        for half in [
+            "POST / HTTP/1.1\r\nHost: x",
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+             Content-Length: 100\r\n\r\n{",
+        ] {
+            let server_impl = LifecycleTestServer::default();
+            let handler = server_impl.clone();
+            let server = Server::new(move || handler.clone())
+                .serve_http("127.0.0.1:0")
+                .await
+                .unwrap();
+            let mut client = TcpStream::connect(server.bound_addr.as_ref().unwrap())
+                .await
+                .unwrap();
+            // The answer to the first request shows that the server has read
+            // the start of the second one, too.
+            let requests = format!("GET /none HTTP/1.1\r\nHost: localhost\r\n\r\n{half}");
+            client.write_all(requests.as_bytes()).await.unwrap();
+            client.read_u8().await.unwrap();
+            timeout(Duration::from_secs(5), server.stop())
+                .await
+                .expect("the server stops")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_embedded_endpoint_lives_as_long_as_its_router() {
+        let server_impl = LifecycleTestServer::default();
+        let handler = server_impl.clone();
+        let embedded = Server::new(move || handler.clone()).http().into_router();
+        drop(embedded.handle);
+        let request = json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "raw", "version": "1"},
+            },
+        });
+        let request = Request::post("/")
+            .header("Content-Type", "application/json")
+            .body(Body::from(request.to_string()))
+            .unwrap();
+        let response = embedded.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(server_impl.shutdown_count.load(Ordering::SeqCst), 0);
+
+        drop(embedded.router);
+        timeout(Duration::from_secs(5), server_impl.shut_down.notified())
+            .await
+            .expect("the endpoint ends with its router");
     }
 
     #[tokio::test]

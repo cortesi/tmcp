@@ -183,7 +183,7 @@ mod tests {
     #[tokio::test]
     async fn test_http_builder_middleware_and_routes() {
         let server_handle = Server::new(EchoConnection::default)
-            .http("127.0.0.1:0")
+            .http()
             .with_middleware(|router| {
                 router.layer(middleware::from_fn(|request, next| async move {
                     response_header_middleware(request, next, "x-layer-one", "one").await
@@ -195,7 +195,7 @@ mod tests {
                 }))
             })
             .with_routes(Router::new().route("/custom", get(|| async { StatusCode::OK })))
-            .serve()
+            .serve("127.0.0.1:0")
             .await
             .unwrap();
 
@@ -228,11 +228,11 @@ mod tests {
     #[tokio::test]
     async fn test_http_request_extensions_propagate_to_server_ctx() {
         let server_handle = Server::new(EchoConnection::default)
-            .http("127.0.0.1:0")
+            .http()
             .with_middleware(|router| {
                 router.layer(middleware::from_fn(extension_injection_middleware))
             })
-            .serve()
+            .serve("127.0.0.1:0")
             .await
             .unwrap();
 
@@ -271,9 +271,9 @@ mod tests {
     #[tokio::test]
     async fn test_http_builder_endpoint_addr_includes_endpoint_path() {
         let server_handle = Server::new(EchoConnection::default)
-            .http("127.0.0.1:0")
+            .http()
             .with_endpoint_path("/mcp")
-            .serve()
+            .serve("127.0.0.1:0")
             .await
             .unwrap();
 
@@ -301,12 +301,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_http_embed_default_root_router_merges() {
-        let embedded = Server::new(EchoConnection::default)
-            .http_embed()
-            .into_router()
-            .await
-            .unwrap();
+    async fn an_embedded_router_merges_at_the_root() {
+        let embedded = Server::new(EchoConnection::default).http().into_router();
         let tmcp_http::EmbeddedHttpServer { router, handle } = embedded;
 
         let shutdown = CancellationToken::new();
@@ -557,9 +553,9 @@ mod tests {
     #[tokio::test]
     async fn an_allowed_host_reaches_a_loopback_server() {
         let handle = Server::new(EchoConnection::default)
-            .http("127.0.0.1:0")
+            .http()
             .with_allowed_hosts(["mcp.example.com"])
-            .serve()
+            .serve("127.0.0.1:0")
             .await
             .unwrap();
         let base = format!("http://{}", handle.bound_addr.as_ref().unwrap());
@@ -587,11 +583,9 @@ mod tests {
             (vec!["mcp.example.com"], StatusCode::FORBIDDEN),
         ] {
             let embedded = Server::new(EchoConnection::default)
-                .http_embed()
+                .http()
                 .with_allowed_hosts(hosts)
-                .into_router()
-                .await
-                .unwrap();
+                .into_router();
             let request = || {
                 Request::post("http://app.example.com/")
                     .header("Content-Type", "application/json")
@@ -616,14 +610,14 @@ mod tests {
             CorsPolicy::Permissive,
         ] {
             let handle = Server::new(EchoConnection::default)
-                .http("127.0.0.1:0")
+                .http()
                 .with_middleware(|router| {
                     router.layer(middleware::from_fn(|_: Request, _: Next| async {
                         (StatusCode::UNAUTHORIZED, [("WWW-Authenticate", "Bearer")])
                     }))
                 })
                 .with_cors(cors)
-                .serve()
+                .serve("127.0.0.1:0")
                 .await
                 .unwrap();
             let base = format!("http://{}", handle.bound_addr.as_ref().unwrap());
@@ -705,9 +699,9 @@ mod tests {
     #[tokio::test]
     async fn only_the_same_subject_resumes_a_modern_request() {
         let handle = Server::new(|| AskingServer)
-            .http("127.0.0.1:0")
+            .http()
             .with_middleware(|router| router.layer(middleware::from_fn(authenticate)))
-            .serve()
+            .serve("127.0.0.1:0")
             .await
             .unwrap();
         let base = format!("http://{}", handle.bound_addr.as_ref().unwrap());

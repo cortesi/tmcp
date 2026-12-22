@@ -111,12 +111,13 @@ async fn main() -> Result<()> {
     // AuthConfig carries the public base URL so that WWW-Authenticate
     // challenges and protected resource metadata contain absolute URIs
     // (required by RFC 9728).
-    let auth_config = AuthConfig::new("https://example.com", validator).with_endpoint_path("/mcp");
+    let auth_config = AuthConfig::new("https://example.com", validator);
 
     let handle = Server::new(|| AppMcpServer)
-        .http("127.0.0.1:8080")
+        .http()
+        .with_endpoint_path("/mcp")
         .with_auth(&auth_config)
-        .serve()
+        .serve("127.0.0.1:8080")
         .await?;
 
     tracing::info!("MCP server listening on http://127.0.0.1:8080/mcp");

@@ -14,12 +14,8 @@ struct MyClientHandler {
 
 #[async_trait]
 impl ClientHandler for MyClientHandler {
-    async fn on_connect(&self, context: &ClientCtx) -> Result<()> {
+    async fn on_connect(&self, _context: &ClientCtx) -> Result<()> {
         println!("Client connection established for: {}", self.name);
-
-        // Example: Send a notification when connected
-        context.notify(schema::ClientNotification::initialized())?;
-
         Ok(())
     }
 

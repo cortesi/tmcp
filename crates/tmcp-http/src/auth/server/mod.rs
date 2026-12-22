@@ -37,8 +37,6 @@ const WELL_KNOWN_PROTECTED_RESOURCE_PATH: &str = "/.well-known/oauth-protected-r
 pub struct AuthConfig {
     /// Validator used to authenticate bearer tokens.
     pub validator: Arc<dyn TokenValidator>,
-    /// External endpoint path for the protected MCP routes.
-    pub endpoint_path: String,
     /// Externally visible base URL used to construct absolute metadata URIs.
     ///
     /// Required by RFC 9728. When the server runs behind a reverse proxy, this
@@ -81,7 +79,6 @@ impl AuthConfig {
         let base_url = base_url.into();
         Self {
             validator,
-            endpoint_path: "/".to_string(),
             authorization_servers: vec![base_url.clone()],
             base_url,
             trust_forwarded_headers: false,
@@ -97,12 +94,6 @@ impl AuthConfig {
     /// otherwise clients can spoof the advertised resource URL.
     pub fn with_trusted_forwarded_headers(mut self) -> Self {
         self.trust_forwarded_headers = true;
-        self
-    }
-
-    /// Override the externally visible MCP endpoint path.
-    pub fn with_endpoint_path(mut self, endpoint_path: impl Into<String>) -> Self {
-        self.endpoint_path = normalize_endpoint_path(endpoint_path.into());
         self
     }
 
@@ -243,17 +234,19 @@ struct ProtectedResourceState {
     bearer_methods_supported: Vec<String>,
 }
 
-/// Return an RFC 9728 protected resource metadata router for the endpoint path.
+/// Return an RFC 9728 protected resource metadata router for the external path
+/// of the protected endpoint, such as `/mcp`.
 ///
 /// The metadata document is built from the configured `base_url`. When the
 /// config opts into trusting forwarded headers, request-time `X-Forwarded-Host`
 /// and `X-Forwarded-Proto` headers take precedence so the document reflects the
 /// externally visible URL behind a reverse proxy.
-pub fn protected_resource_handler(config: &AuthConfig) -> Router {
+pub fn protected_resource_handler(config: &AuthConfig, endpoint_path: &str) -> Router {
+    let endpoint_path = normalize_endpoint_path(endpoint_path);
     let state = ProtectedResourceState {
         base_url: config.base_url.trim_end_matches('/').to_string(),
         trust_forwarded_headers: config.trust_forwarded_headers,
-        endpoint_path: normalize_endpoint_path(&config.endpoint_path),
+        endpoint_path: endpoint_path.clone(),
         authorization_servers: config.authorization_servers.clone(),
         scopes_supported: config.scopes_supported.clone(),
         bearer_methods_supported: config.bearer_methods_supported.clone(),
@@ -264,7 +257,6 @@ pub fn protected_resource_handler(config: &AuthConfig) -> Router {
         get(serve_protected_resource_metadata),
     );
 
-    let endpoint_path = normalize_endpoint_path(&config.endpoint_path);
     if endpoint_path != "/" {
         let path = resource_metadata_relative_uri(&endpoint_path);
         router = router.route(&path, get(serve_protected_resource_metadata));
@@ -375,8 +367,8 @@ mod tests {
 
     use super::*;
 
-    fn test_config(endpoint_path: &str) -> AuthConfig {
-        AuthConfig::new("https://example.com", stub_validator()).with_endpoint_path(endpoint_path)
+    fn test_config() -> AuthConfig {
+        AuthConfig::new("https://example.com", stub_validator())
     }
 
     fn stub_validator() -> Arc<dyn TokenValidator> {
@@ -394,7 +386,7 @@ mod tests {
 
     /// Return the metadata that a server at `/` publishes.
     async fn root_metadata(config: &AuthConfig) -> Value {
-        let response = protected_resource_handler(config)
+        let response = protected_resource_handler(config, "/")
             .oneshot(
                 Request::builder()
                     .uri(WELL_KNOWN_PROTECTED_RESOURCE_PATH)
@@ -410,7 +402,7 @@ mod tests {
 
     #[tokio::test]
     async fn root_metadata_names_the_origin_and_only_configured_scopes() {
-        let config = test_config("/");
+        let config = test_config();
         assert_eq!(
             root_metadata(&config).await,
             json!({
@@ -425,7 +417,7 @@ mod tests {
 
     #[tokio::test]
     async fn protected_resource_handler_serves_path_specific_metadata() {
-        let response = protected_resource_handler(&test_config("/mcp"))
+        let response = protected_resource_handler(&test_config(), "/mcp")
             .oneshot(
                 Request::builder()
                     .uri("/.well-known/oauth-protected-resource/mcp")
@@ -439,8 +431,8 @@ mod tests {
 
     #[tokio::test]
     async fn protected_resource_metadata_uses_forwarded_headers_when_trusted() {
-        let config = test_config("/mcp").with_trusted_forwarded_headers();
-        let response = protected_resource_handler(&config)
+        let config = test_config().with_trusted_forwarded_headers();
+        let response = protected_resource_handler(&config, "/mcp")
             .oneshot(
                 Request::builder()
                     .uri("/.well-known/oauth-protected-resource/mcp")
@@ -466,7 +458,7 @@ mod tests {
 
     #[tokio::test]
     async fn protected_resource_metadata_ignores_forwarded_headers_by_default() {
-        let response = protected_resource_handler(&test_config("/mcp"))
+        let response = protected_resource_handler(&test_config(), "/mcp")
             .oneshot(
                 Request::builder()
                     .uri("/.well-known/oauth-protected-resource/mcp")

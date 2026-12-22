@@ -73,12 +73,13 @@ impl Rules {
 }
 
 impl BearerAuthLayer {
-    /// Create a layer that applies `config`.
-    pub fn new(config: &AuthConfig) -> Self {
+    /// Create a layer that applies `config` to the endpoint at the external
+    /// path `endpoint_path`, such as `/mcp`.
+    pub fn new(config: &AuthConfig, endpoint_path: &str) -> Self {
         Self {
             rules: Arc::new(Rules {
                 validator: config.validator.clone(),
-                resource_metadata_path: resource_metadata_relative_uri(&config.endpoint_path),
+                resource_metadata_path: resource_metadata_relative_uri(endpoint_path),
                 base_url: config.base_url.clone(),
                 trust_forwarded_headers: config.trust_forwarded_headers,
                 scope: config.scopes_supported.join(" "),

@@ -20,7 +20,7 @@ use std::{
     result::Result as StdResult,
     sync::{self, Arc, MutexGuard},
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -40,7 +40,7 @@ use tmcp::{
     },
     transport::{IncomingMessage, RequestStream, Transport, TransportStream, error_response},
 };
-use tokio::time::{interval, timeout};
+use tokio::time::{Instant, interval, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error};
 use uuid::Uuid;
@@ -59,7 +59,7 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(3600);
 /// How often the server looks for inactive sessions.
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Maximum number of concurrent sessions before initialize is refused.
+/// Maximum number of concurrent sessions. A new one then ends the idlest.
 const MAX_SESSIONS: usize = 1024;
 
 /// Messages queued towards a session's connection loop before POSTs wait.
@@ -124,6 +124,16 @@ struct HttpSession {
 }
 
 impl HttpSession {
+    /// Return the time of the last observed activity.
+    fn last_activity(&self) -> Instant {
+        *self.last_activity.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Record activity.
+    fn touch(&self) {
+        *self.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
     /// Forward a message to the session's connection loop.
     ///
     /// Returns false if the connection loop has shut down.
@@ -185,22 +195,41 @@ impl LegacySessions {
         sessions
     }
 
-    /// End the sessions without recent activity. A stream that a client reads
-    /// keeps its session.
+    /// End the sessions without recent activity. A client that waits for a
+    /// response or reads a stream is active.
     fn remove_inactive(&self) {
         self.sessions.retain(|id, open| {
-            let last_activity = *open
-                .session
-                .last_activity
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let keep = last_activity.elapsed() <= SESSION_TIMEOUT || open.session.routes.is_read();
+            if open.session.routes.is_read() {
+                open.session.touch();
+            }
+            let keep = open.session.last_activity().elapsed() <= SESSION_TIMEOUT;
             if !keep {
                 debug!("Removing expired session: {id}");
                 open.session.routes.close();
             }
             keep
         });
+    }
+
+    /// Make room for a new session. At the limit, end the session that was
+    /// idle longest. Returns false when every session is in use.
+    fn make_room(&self) -> bool {
+        if self.sessions.len() < MAX_SESSIONS {
+            return true;
+        }
+        let idle = self
+            .sessions
+            .iter()
+            .filter(|open| !open.session.routes.is_read());
+        let idlest = idle
+            .map(|open| (open.session.last_activity(), open.key().clone()))
+            .min();
+        let Some((_, id)) = idlest else {
+            return false;
+        };
+        debug!("Ending the idlest session: {id}");
+        self.remove(&id);
+        true
     }
 
     /// End one session, and the requests that wait for it.
@@ -248,10 +277,7 @@ impl LegacySessions {
             .map(|open| open.session.clone())
             .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "Session not found"))?;
         session.check(parts)?;
-        *session
-            .last_activity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        session.touch();
         Ok((id.to_owned(), session))
     }
 
@@ -348,7 +374,7 @@ impl LegacySessions {
     /// Open a session for an initialize request. A request that fails, or
     /// whose client goes away, leaves none.
     async fn initialize(&self, request: JSONRPCRequest, extensions: http::Extensions) -> Response {
-        if self.sessions.len() >= MAX_SESSIONS {
+        if !self.make_room() {
             return (StatusCode::SERVICE_UNAVAILABLE, "Too many sessions").into_response();
         }
 
@@ -491,6 +517,8 @@ struct RouteState {
     last_event: u64,
     /// The recent events of all streams, for a client that resumes one.
     recent: VecDeque<StreamEvent>,
+    /// Whether the session has ended.
+    closed: bool,
 }
 
 /// A stream that can still get messages, with or without a client that reads
@@ -559,6 +587,7 @@ impl Default for RouteState {
             last_stream: STANDING,
             last_event: 0,
             recent: VecDeque::new(),
+            closed: false,
         }
     }
 }
@@ -606,7 +635,8 @@ impl SessionRoutes {
     /// events, or `None` while another request has this ID.
     ///
     /// The events end with the response, or without one when the client
-    /// cancels the request or the session ends.
+    /// cancels the request or the session ends. In a session that has ended,
+    /// they end at once.
     fn open(&self, id: RequestId) -> Option<(u64, mpsc::Receiver<StreamEvent>)> {
         let mut state = self.lock();
         if state.stream_of(&id).is_some() {
@@ -615,14 +645,16 @@ impl SessionRoutes {
         let (tx, events) = mpsc::channel(SSE_STREAM_CAPACITY);
         state.last_stream += 1;
         let number = state.last_stream;
-        state.streams.insert(
-            number,
-            OpenStream {
-                request: Some(id),
-                tx: Some(tx),
-                sent: 0,
-            },
-        );
+        if !state.closed {
+            state.streams.insert(
+                number,
+                OpenStream {
+                    request: Some(id),
+                    tx: Some(tx),
+                    sent: 0,
+                },
+            );
+        }
         Some((number, events))
     }
 
@@ -718,6 +750,7 @@ impl SessionRoutes {
     /// End every stream.
     fn close(&self) {
         let mut state = self.lock();
+        state.closed = true;
         state.streams.clear();
         state.recent.clear();
     }
@@ -809,6 +842,7 @@ mod tests {
         ServerCtx, ServerHandler,
         schema::{ServerDescription, SupportedProtocolVersions},
     };
+    use tokio::time::sleep;
 
     use super::*;
 
@@ -924,23 +958,75 @@ mod tests {
         sessions.post(parts, message(value)).await
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_silent_request_gets_a_stream_that_can_resume() {
+    /// Return the sessions of a legacy server.
+    fn quiet_sessions() -> LegacySessions {
         let server =
             Server::new(|| Quiet).with_protocol_versions(SupportedProtocolVersions::legacy_only());
-        let shutdown = CancellationToken::new();
-        let sessions = LegacySessions::new(server, shutdown, Duration::from_secs(15));
+        LegacySessions::new(server, CancellationToken::new(), Duration::from_secs(15))
+    }
+
+    /// Initialize a session of `version`, and return its ID.
+    async fn open_session(sessions: &LegacySessions, version: &str) -> String {
+        let initialize = json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {
+                "protocolVersion": version,
+                "capabilities": {},
+                "clientInfo": {"name": "raw", "version": "1"},
+            },
+        });
+        let response = post(sessions, "", initialize).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        response.headers()[SESSION_ID].to_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn a_closed_session_opens_no_stream() {
+        let routes = SessionRoutes::default();
+        routes.close();
+        let (_, mut events) = routes.open(RequestId::Number(7)).unwrap();
+        assert_eq!(drain(&mut events), (vec![], true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_session_replaces_the_idlest_one_at_the_limit() {
+        let sessions = quiet_sessions();
+        let mut ids = Vec::new();
+        for _ in 0..MAX_SESSIONS {
+            ids.push(open_session(&sessions, "2025-11-25").await);
+            sleep(Duration::from_millis(1)).await;
+        }
+        let read = sessions.sessions.get(&ids[0]).unwrap().session.clone();
+        let _events = read.routes.attach(None).unwrap();
+        open_session(&sessions, "2025-11-25").await;
+        assert_eq!(sessions.sessions.len(), MAX_SESSIONS);
+        assert!(sessions.sessions.contains_key(&ids[0]));
+        assert!(!sessions.sessions.contains_key(&ids[1]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_request_keeps_its_session() {
+        let sessions = quiet_sessions();
+        let busy = open_session(&sessions, "2025-06-18").await;
+        let idle = open_session(&sessions, "2025-06-18").await;
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "test/quiet"});
+        timeout(SESSION_TIMEOUT * 2, post(&sessions, &busy, request))
+            .await
+            .expect_err("the request still waits");
+        assert!(!sessions.sessions.contains_key(&idle));
+
+        // The time of the session starts again when the request ends.
+        sleep(SESSION_TIMEOUT / 2).await;
+        assert!(sessions.sessions.contains_key(&busy));
+        sleep(SESSION_TIMEOUT).await;
+        assert!(!sessions.sessions.contains_key(&busy));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_request_gets_a_stream_that_can_resume() {
+        let sessions = quiet_sessions();
         for (version, streams) in [("2025-11-25", true), ("2025-06-18", false)] {
-            let initialize = json!({
-                "jsonrpc": "2.0", "id": 0, "method": "initialize",
-                "params": {
-                    "protocolVersion": version,
-                    "capabilities": {},
-                    "clientInfo": {"name": "raw", "version": "1"},
-                },
-            });
-            let response = post(&sessions, "", initialize).await;
-            let session = response.headers()[SESSION_ID].to_str().unwrap().to_owned();
+            let session = open_session(&sessions, version).await;
             let request = json!({"jsonrpc": "2.0", "id": 1, "method": "test/quiet"});
             let response = post(&sessions, &session, request);
             // Older clients do not expect an event without a message.

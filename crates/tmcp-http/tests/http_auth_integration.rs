@@ -8,7 +8,12 @@ mod tests {
     };
 
     use async_trait::async_trait;
-    use axum::{Router, routing::get};
+    use axum::{
+        Router,
+        extract::Request,
+        middleware::{Next, from_fn},
+        routing::get,
+    };
     use jsonwebtoken::{
         Algorithm, EncodingKey, Header, encode,
         jwk::{Jwk, JwkSet, KeyAlgorithm},
@@ -145,13 +150,13 @@ mod tests {
             jwk_set,
         ));
         let server_handle = Server::new(|| AuthenticatedConnection)
-            .http("127.0.0.1:0")
+            .http()
+            .with_endpoint_path("/mcp")
             .with_auth(
                 &AuthConfig::new("https://example.com", validator)
-                    .with_endpoint_path("/mcp")
                     .with_scopes(["resources:read", "tools:call"]),
             )
-            .serve()
+            .serve("127.0.0.1:0")
             .await
             .unwrap();
 
@@ -300,13 +305,10 @@ mod tests {
             jwk_set,
         ));
         let embedded = Server::new(|| AuthenticatedConnection)
-            .http_embed()
-            .with_auth(
-                &AuthConfig::new("https://example.com", validator).with_endpoint_path("/mcp"),
-            )
-            .into_router()
-            .await
-            .unwrap();
+            .http()
+            .with_endpoint_path("/mcp")
+            .with_auth(&AuthConfig::new("https://example.com", validator))
+            .into_router();
         let tmcp_http::EmbeddedHttpServer { router, handle } = embedded;
 
         let shutdown = CancellationToken::new();
@@ -378,6 +380,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authorization_does_not_depend_on_the_order_of_the_builder_calls() {
+        /// Answer with the subject that the authorization found.
+        async fn subject(request: Request, _next: Next) -> String {
+            let info = request.extensions().get::<AuthInfo>();
+            info.map_or_else(String::new, |info| info.subject.clone())
+        }
+
+        let (encoding_key, jwk_set) = signing_key("kid-1");
+        let validator = Arc::new(JwtValidator::from_jwk_set(
+            "https://issuer.example.com",
+            ["tmcp"],
+            jwk_set,
+        ));
+        let config = AuthConfig::new("https://example.com", validator);
+        let builder = || Server::new(|| AuthenticatedConnection).http();
+        let middleware = |router: Router| router.layer(from_fn(subject));
+        for builder in [
+            builder()
+                .with_auth(&config)
+                .with_middleware(middleware)
+                .with_endpoint_path("/mcp"),
+            builder()
+                .with_endpoint_path("/mcp")
+                .with_middleware(middleware)
+                .with_auth(&config),
+        ] {
+            let server = builder.serve("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", server.bound_addr.as_ref().unwrap());
+            let client = HttpClient::new();
+            let endpoint = client.post(format!("{base}/mcp"));
+            let refused = endpoint.try_clone().unwrap().send().await.unwrap();
+            assert_eq!(refused.status(), reqwest::StatusCode::UNAUTHORIZED);
+            let challenge = refused.headers()["www-authenticate"].to_str().unwrap();
+            let metadata = "/.well-known/oauth-protected-resource/mcp";
+            assert!(challenge.contains(metadata), "{challenge}");
+
+            let token = token(&encoding_key, "kid-1", now() + 300);
+            let accepted = endpoint.bearer_auth(token).send().await.unwrap();
+            assert_eq!(accepted.text().await.unwrap(), "user-123");
+
+            let metadata = client
+                .get(format!("{base}{metadata}"))
+                .send()
+                .await
+                .unwrap();
+            let metadata: Value = metadata.json().await.unwrap();
+            assert_eq!(metadata["resource"], "https://example.com/mcp");
+            server.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn test_session_subject_binding() {
         fmt::try_init().ok();
 
@@ -388,11 +442,10 @@ mod tests {
             jwk_set,
         ));
         let server_handle = Server::new(|| AuthenticatedConnection)
-            .http("127.0.0.1:0")
-            .with_auth(
-                &AuthConfig::new("https://example.com", validator).with_endpoint_path("/mcp"),
-            )
-            .serve()
+            .http()
+            .with_endpoint_path("/mcp")
+            .with_auth(&AuthConfig::new("https://example.com", validator))
+            .serve("127.0.0.1:0")
             .await
             .unwrap();
 

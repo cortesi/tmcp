@@ -21,6 +21,6 @@ mod http;
 
 pub use builder::{EmbeddedHttpServer, HttpBuilder, ServerHttpExt};
 pub use connect::ClientHttpExt;
-pub use http::{CorsPolicy, HttpClientTransport};
+pub use http::{CorsPolicy, EmbeddedHandle, HttpClientTransport};
 // The protocol types, under the path that the transport modules use.
 use tmcp::schema;
