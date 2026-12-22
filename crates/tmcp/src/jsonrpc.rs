@@ -210,10 +210,11 @@ pub fn result_object(result: Value) -> Result<serde_json::Map<String, Value>> {
 /// Map an error to its JSON-RPC error object in `era`.
 ///
 /// A missing resource is `-32002` in the legacy era and invalid params in the
-/// modern era, with the URI in `data` in both. Errors without a specific
-/// protocol code use `INTERNAL_ERROR`.
+/// modern era, with the URI in `data` in both. An [`Error::Response`] is its
+/// own object. Errors without a specific protocol code use `INTERNAL_ERROR`.
 pub fn error_object(era: Era, error: &Error) -> ErrorObject {
     let (code, message, data) = match error {
+        Error::Response(error) => return error.as_ref().clone(),
         Error::ResourceNotFound { uri } => (
             match era {
                 Era::Legacy => legacy::RESOURCE_NOT_FOUND,

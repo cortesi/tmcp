@@ -13,7 +13,9 @@ use crate::macros::with_open_meta;
 pub enum CacheScope {
     /// The result holds no user-specific data, and any cache may share it.
     Public,
-    /// The result may be reused only within the same authorization context.
+    /// The result may be reused only within the same authorization context. An
+    /// unknown scope of a peer reads as this one.
+    #[serde(other)]
     Private,
 }
 

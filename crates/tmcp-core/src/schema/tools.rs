@@ -95,6 +95,9 @@ pub struct ToolAnnotations {
 }
 
 /// Definition for a tool the client can call.
+///
+/// Decoding drops the fields that this type, its annotations, and its icons do
+/// not define. A relay that must keep them forwards the JSON of the list.
 #[with_meta]
 #[with_basename]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,12 +192,6 @@ impl Tool {
         self
     }
 
-    /// Set the annotation title hint.
-    pub fn with_annotation_title(mut self, title: impl Into<String>) -> Self {
-        self.annotations.get_or_insert_with(Default::default).title = Some(title.into());
-        self
-    }
-
     /// Set the read-only hint.
     pub fn with_read_only_hint(mut self, read_only: bool) -> Self {
         self.annotations
@@ -269,6 +266,24 @@ mod tests {
         let parsed: ToolAnnotations = serde_json::from_value(value).unwrap();
         assert_eq!(parsed.read_only_hint, Some(true));
         assert_eq!(parsed.open_world_hint, Some(false));
+    }
+
+    #[test]
+    fn an_unknown_enum_value_does_not_fail_the_list() {
+        let result: ListToolsResult = serde_json::from_value(json!({
+            "tools": [{
+                "name": "a",
+                "inputSchema": {"type": "object"},
+                "icons": [{"src": "a", "theme": "sepia"}, {"src": "b", "theme": "dark"}]
+            }],
+            "ttlMs": 5,
+            "cacheScope": "tenant"
+        }))
+        .expect("list result");
+        assert_eq!(result.cache_scope, Some(CacheScope::Private));
+        let icons = result.tools[0].icons.as_ref().expect("icons");
+        assert!(icons[0].theme.is_none());
+        assert!(matches!(icons[1].theme, Some(IconTheme::Dark)));
     }
 
     #[test]

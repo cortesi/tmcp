@@ -61,7 +61,7 @@ fn expand_group_impl(input: &TokenStream) -> Result<TokenStream> {
                 context: &'a ::tmcp::ServerCtx,
                 name: &'a str,
                 arguments: Option<::tmcp::Arguments>,
-            ) -> ::tmcp::ToolCallFuture<'a> {
+            ) -> ::tmcp::__private::ToolCallFuture<'a> {
                 Box::pin(async move { #dispatch })
             }
         }

@@ -676,10 +676,8 @@ async fn structured_decodes_the_content_and_fails_on_a_tool_error() {
             _arguments: Option<crate::Arguments>,
         ) -> Result<CallToolResponse> {
             if name == "fail" {
-                // Return a tool error (isError: true) with structured
-                // content
+                // Return a tool error (isError: true).
                 Ok(CallToolResponse::Result(CallToolResult::error(
-                    "ERR",
                     "Tool failed details",
                 )))
             } else if name == "structured" {

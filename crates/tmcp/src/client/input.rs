@@ -11,12 +11,20 @@ use crate::{
 
 impl<C: ClientHandler + 'static> Client<C> {
     /// Answer input requests with the client handler, all at the same time.
+    ///
+    /// The handler sees none of them when one needs a capability that this
+    /// client did not declare.
     pub(super) async fn answer_requests(&self, requests: &InputRequests) -> Result<InputResponses> {
         let context = &self
             .connection
             .as_ref()
             .ok_or(Error::ConnectionClosed)?
             .context;
+        for ask in requests.0.values() {
+            if let Some(missing) = self.capabilities.missing(&ask.required_capabilities()) {
+                return Err(Error::MissingClientCapability(Box::new(missing)));
+            }
+        }
         let answers = requests.iter().map(|(key, ask)| async move {
             let answer = match ask {
                 InputRequest::Elicit(params) => {

@@ -105,7 +105,8 @@ mod tests {
                 Ok(value) => {
                     CallToolResult::new().with_structured_content(json!({ "result": value }))
                 }
-                Err(error) => CallToolResult::error(error_code(&error), error.to_string()),
+                Err(error) => CallToolResult::error(error.to_string())
+                    .with_structured_content(json!({"code": error_code(&error)})),
             };
             Ok(result.into())
         }
@@ -468,10 +469,7 @@ mod tests {
             let host = Host::start(route, Relay, answerer).await;
             let result = host.call("relay", json!({ "method": "test/fail" })).await;
             assert_eq!(relay_error(&result), "invalid_params", "{route:?}");
-            let message = result.structured_content.as_ref().expect("structured")["message"]
-                .as_str()
-                .expect("message")
-                .to_owned();
+            let message = result.text().expect("message");
             assert!(message.contains("the answerer refuses"), "{message}");
         }
     }
@@ -926,7 +924,7 @@ mod tests {
         // Invalid tool parameters become a tool error.
         let invalid: Value = serde_json::from_str(&outcomes[1]).expect("tool error");
         assert_eq!(invalid["isError"], true);
-        assert_eq!(invalid["structuredContent"]["code"], "INVALID_INPUT");
+        assert!(invalid.get("structuredContent").is_none(), "{invalid}");
         assert!(
             outcomes[2].contains("the middleware refuses blocked"),
             "{}",

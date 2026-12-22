@@ -560,8 +560,13 @@ pub struct ToolResultContent {
     /// The unstructured result content of the tool use.
     #[serde(default)]
     pub content: Vec<ContentBlock>,
-    /// An optional structured result object.
-    #[serde(rename = "structuredContent", skip_serializing_if = "Option::is_none")]
+    /// The structured result, if any. A JSON `null` is a result.
+    #[serde(
+        rename = "structuredContent",
+        default,
+        deserialize_with = "super::tool_result::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub structured_content: Option<Value>,
     /// Whether the tool use resulted in an error.
     #[serde(rename = "isError", skip_serializing_if = "Option::is_none")]
@@ -582,6 +587,17 @@ mod tests {
 
         let audio = ContentBlock::audio("data", "audio/mpeg");
         assert!(matches!(audio, ContentBlock::Audio(_)));
+    }
+
+    #[test]
+    fn a_tool_result_block_keeps_a_null_payload() {
+        for wire in [
+            serde_json::json!({"toolUseId": "1", "content": [], "structuredContent": null}),
+            serde_json::json!({"toolUseId": "1", "content": []}),
+        ] {
+            let block: ToolResultContent = serde_json::from_value(wire.clone()).expect("a block");
+            assert_eq!(serde_json::to_value(block).expect("serialize"), wire);
+        }
     }
 
     #[test]

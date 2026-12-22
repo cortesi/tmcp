@@ -17,7 +17,7 @@ use tmcp::{
     Client, ClientCtx, ClientHandler, Error, PendingRequest, Result,
     schema::{
         CallToolResponse, ClientCapabilities, ClientRequest, ElicitRequestParams, ElicitResult,
-        Era, ListToolsResult, ProgressToken,
+        Era, ListToolsResult,
     },
 };
 use tokio::{
@@ -161,7 +161,7 @@ async fn a_call_carries_its_metadata() {
     let (client, mut peer) = connected(Era::Modern).await;
     let call = client
         .call_tool("tool", json!({"a": 1}))
-        .with_progress_token(ProgressToken::String("progress".to_owned()))
+        .with_progress_token("progress")
         .with_meta("example.com/trace", "t1");
     let (result, request) = join!(call.into_future(), peer.serve("tools/call", done()));
     result.expect("call");
@@ -228,6 +228,37 @@ async fn the_deadline_of_a_call_covers_its_rounds() {
         "{error:?}"
     );
     assert_eq!(last["method"], "tools/call");
+}
+
+#[tokio::test]
+async fn a_client_refuses_an_input_request_that_it_did_not_declare() {
+    let (client, count) = asked(Answer::AcceptAfter(Duration::ZERO));
+    let (client, mut peer) = connect(client, Era::Modern, 64 * 1024).await;
+    for (method, params) in [
+        (
+            "elicitation/create",
+            json!({"mode": "url", "message": "m", "url": "https://example.com"}),
+        ),
+        (
+            "sampling/createMessage",
+            json!({"messages": [], "maxTokens": 5}),
+        ),
+    ] {
+        let input = json!({
+            "resultType": "input_required",
+            "inputRequests": {"ask": {"method": method, "params": params}}
+        });
+        let (result, _) = join!(
+            client.call_tool("ask", ()).into_future(),
+            peer.serve("tools/call", input)
+        );
+        let error = result.expect_err("the client did not declare it");
+        assert!(
+            matches!(error, Error::MissingClientCapability(_)),
+            "{method}: {error:?}"
+        );
+    }
+    assert_eq!(count.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]

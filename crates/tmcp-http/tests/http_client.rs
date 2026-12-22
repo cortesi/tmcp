@@ -180,7 +180,7 @@ mod tests {
             .await
             .expect("the request fails promptly")
             .expect_err("the server refused the request");
-        assert!(matches!(error, Error::Protocol(_)), "got {error:?}");
+        assert!(matches!(error, Error::Response(_)), "got {error:?}");
     }
 
     #[tokio::test]

@@ -97,8 +97,6 @@ pub struct ToolAttrs {
     pub input_schema: Option<syn::Expr>,
     /// Icon URLs for the tool.
     pub icons: Vec<String>,
-    /// Whether to apply default argument handling.
-    pub defaults: bool,
     /// Whether to force flat handling for single-argument tools.
     pub flat: bool,
     /// Whether the tool should always be visible when using ToolSet.

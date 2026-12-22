@@ -3,7 +3,9 @@ use std::{io, result::Result as StdResult};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::schema::{CallToolResult, ClientCapabilities, InputRequiredResult, MalformedMessage};
+use crate::schema::{
+    CallToolResult, ClientCapabilities, ErrorObject, InputRequiredResult, MalformedMessage,
+};
 
 #[derive(Error, Debug, Clone)]
 /// Error type for MCP operations.
@@ -46,6 +48,14 @@ pub enum Error {
     /// Internal error.
     #[error("Internal error: {0}")]
     InternalError(String),
+
+    /// A JSON-RPC error without a variant of its own, such as an error code of
+    /// the application.
+    ///
+    /// A request that the peer answers with such an error fails with it, and
+    /// a handler returns it to answer with a code and data of its own.
+    #[error("JSON-RPC error {}: {}", .0.code, .0.message)]
+    Response(Box<ErrorObject>),
 
     /// The connection to the peer is closed or was lost.
     #[error("Connection closed")]
@@ -204,10 +214,8 @@ impl From<InputRequiredResult> for Error {
 /// request stays that outcome: an input-required result, a missing client
 /// capability, a rejected input state, or a cancellation.
 #[derive(Debug, Clone, Error)]
-#[error("{code}: {message}")]
+#[error("{message}")]
 pub struct ToolError {
-    /// Error code identifier for the tool failure.
-    pub code: &'static str,
     /// Human-readable error message.
     pub message: String,
     /// Optional structured payload to return with the error.
@@ -216,50 +224,21 @@ pub struct ToolError {
     protocol: Option<Box<Error>>,
 }
 
-/// Standard error code for invalid input parameters.
-pub const TOOL_ERROR_INVALID_INPUT: &str = "INVALID_INPUT";
-/// Standard error code for resource not found.
-pub const TOOL_ERROR_NOT_FOUND: &str = "NOT_FOUND";
-/// Standard error code for operation timeout.
-pub const TOOL_ERROR_TIMEOUT: &str = "TIMEOUT";
-/// Standard error code for internal errors.
-pub const TOOL_ERROR_INTERNAL: &str = "INTERNAL";
-
 impl ToolError {
-    /// Build a new tool error with a code and message.
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+    /// Create a tool error with a message for the model.
+    pub fn new(message: impl Into<String>) -> Self {
         Self {
-            code,
             message: message.into(),
             structured: None,
             protocol: None,
         }
     }
 
-    /// Attach structured content to the tool error.
+    /// Attach structured content to the tool error. It must match the output
+    /// schema of a tool that has one.
     pub fn with_structured(mut self, structured: Value) -> Self {
         self.structured = Some(structured);
         self
-    }
-
-    /// Create an invalid input error for validation failures.
-    pub fn invalid_input(message: impl Into<String>) -> Self {
-        Self::new(TOOL_ERROR_INVALID_INPUT, message)
-    }
-
-    /// Create a not found error when a resource or target cannot be located.
-    pub fn not_found(message: impl Into<String>) -> Self {
-        Self::new(TOOL_ERROR_NOT_FOUND, message)
-    }
-
-    /// Create a timeout error when an operation exceeds its time limit.
-    pub fn timeout(message: impl Into<String>) -> Self {
-        Self::new(TOOL_ERROR_TIMEOUT, message)
-    }
-
-    /// Create an internal error for unexpected failures.
-    pub fn internal(message: impl Into<String>) -> Self {
-        Self::new(TOOL_ERROR_INTERNAL, message)
     }
 }
 
@@ -267,17 +246,15 @@ impl From<Error> for ToolError {
     fn from(error: Error) -> Self {
         let message = error.to_string();
         match error {
-            Error::InvalidParams(message) => Self::invalid_input(message),
-            Error::ResourceNotFound { .. } => Self::not_found(message),
-            Error::Timeout { .. } => Self::timeout(message),
+            Error::InvalidParams(message) => Self::new(message),
             Error::InputRequired(_)
             | Error::MissingClientCapability(_)
             | Error::InputRejected(_)
             | Error::Cancelled { .. } => Self {
                 protocol: Some(Box::new(error)),
-                ..Self::internal(message)
+                ..Self::new(message)
             },
-            _ => Self::internal(message),
+            _ => Self::new(message),
         }
     }
 }
@@ -299,7 +276,7 @@ impl TryFrom<ToolError> for CallToolResult {
         if let Some(protocol) = error.protocol {
             return Err(*protocol);
         }
-        let mut result = Self::error(error.code, error.message);
+        let mut result = Self::error(error.message);
         if let Some(structured) = error.structured {
             result = result.with_structured_content(structured);
         }
@@ -365,29 +342,14 @@ mod tests {
 
     #[test]
     fn failures_become_tool_errors() {
-        for (error, code) in [
-            (
-                Error::InvalidParams("bad".to_owned()),
-                TOOL_ERROR_INVALID_INPUT,
-            ),
-            (
-                Error::ResourceNotFound {
-                    uri: "file:///a".to_owned(),
-                },
-                TOOL_ERROR_NOT_FOUND,
-            ),
-            (
-                Error::Timeout {
-                    request_id: "1".to_owned(),
-                    timeout_ms: 5,
-                },
-                TOOL_ERROR_TIMEOUT,
-            ),
-            (Error::Transport("down".to_owned()), TOOL_ERROR_INTERNAL),
+        for (error, message) in [
+            (Error::InvalidParams("bad".to_owned()), "bad"),
+            (Error::Transport("down".to_owned()), "Transport error: down"),
         ] {
             let result = CallToolResult::try_from(ToolError::from(error)).expect("a tool result");
             assert!(result.is_error());
-            assert_eq!(result.structured_content.expect("structured")["code"], code);
+            assert_eq!(result.text(), Some(message));
+            assert_eq!(result.structured_content, None);
         }
     }
 

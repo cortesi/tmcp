@@ -3,9 +3,10 @@
 //! The fixed discriminators of the wire (`mode`, `type`) are private fields:
 //! the constructors set them, and the decoder checks them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as DeError};
+use serde_json::{Number, Value};
 
 use super::RequestMeta;
 use crate::macros::with_open_meta;
@@ -157,8 +158,9 @@ pub struct ElicitSchema {
     /// The schema type.
     #[serde(rename = "type")]
     schema_type: ObjectType,
-    /// Property schemas for each requested field.
-    pub properties: HashMap<String, PrimitiveSchemaDefinition>,
+    /// Property schemas for each requested field, by name. The order in which
+    /// the server added them is not kept.
+    pub properties: BTreeMap<String, PrimitiveSchemaDefinition>,
     /// Names of required properties.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub required: Option<Vec<String>>,
@@ -254,16 +256,37 @@ pub enum ElicitAction {
 pub enum ElicitValue {
     /// A string value.
     String(String),
-    /// A numeric value.
-    Number(f64),
+    /// A numeric value, as the client wrote it.
+    Number(Number),
     /// A boolean value.
     Boolean(bool),
     /// A list of strings, from multi-select fields.
     StringArray(Vec<String>),
 }
 
+/// Convert a Rust value into the variant of [`ElicitValue`] that holds it.
+macro_rules! value_conversion {
+    ($($from:ty => $variant:ident),* $(,)?) => {
+        $(impl From<$from> for ElicitValue {
+            fn from(value: $from) -> Self {
+                Self::$variant(value.into())
+            }
+        })*
+    };
+}
+
+value_conversion! {
+    &str => String,
+    String => String,
+    i64 => Number,
+    bool => Boolean,
+    Vec<String> => StringArray,
+}
+
 /// Restricted schema definitions that only allow primitive types.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Decoding ignores the keywords that a field schema does not have.
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum PrimitiveSchemaDefinition {
     /// An enumerated choice schema.
@@ -276,8 +299,37 @@ pub enum PrimitiveSchemaDefinition {
     Boolean(BooleanSchema),
 }
 
+impl<'de> Deserialize<'de> for PrimitiveSchemaDefinition {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let schema = Value::deserialize(deserializer)?;
+        let has = |keyword: &str| schema.get(keyword).is_some();
+        match schema["type"].as_str() {
+            Some("string") if has("enumNames") => {
+                LegacyTitledEnumSchema::deserialize(schema).map(Into::into)
+            }
+            Some("string") if has("enum") => {
+                UntitledSingleSelectEnumSchema::deserialize(schema).map(Into::into)
+            }
+            Some("string") if has("oneOf") => {
+                TitledSingleSelectEnumSchema::deserialize(schema).map(Into::into)
+            }
+            Some("string") => StringSchema::deserialize(schema).map(Into::into),
+            Some("number" | "integer") => NumberSchema::deserialize(schema).map(Into::into),
+            Some("boolean") => BooleanSchema::deserialize(schema).map(Into::into),
+            Some("array") if schema["items"].get("anyOf").is_some() => {
+                TitledMultiSelectEnumSchema::deserialize(schema).map(Into::into)
+            }
+            Some("array") => UntitledMultiSelectEnumSchema::deserialize(schema).map(Into::into),
+            _ => Err(DeError::custom(
+                "a form field has no type that a form allows",
+            )),
+        }
+        .map_err(D::Error::custom)
+    }
+}
+
 /// Schema for an enumerated form field.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum EnumSchema {
     /// Single-select enum.
@@ -289,7 +341,7 @@ pub enum EnumSchema {
 }
 
 /// Schema for a single-select enum form field.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum SingleSelectEnumSchema {
     /// Options without display titles.
@@ -299,7 +351,7 @@ pub enum SingleSelectEnumSchema {
 }
 
 /// Schema for a multi-select enum form field.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum MultiSelectEnumSchema {
     /// Options without display titles.
@@ -309,9 +361,12 @@ pub enum MultiSelectEnumSchema {
 }
 
 /// Define the builders that every field schema has, with the type of its
-/// default value.
+/// default value and the function that stores it.
 macro_rules! field_builders {
     ($default:ty) => {
+        field_builders!($default, Some);
+    };
+    ($default:ty, $store:expr) => {
         /// Set the display title of the field.
         pub fn with_title(mut self, title: impl Into<String>) -> Self {
             self.title = Some(title.into());
@@ -326,7 +381,7 @@ macro_rules! field_builders {
 
         /// Set the value of the field before the user changes it.
         pub fn with_default(mut self, default: impl Into<$default>) -> Self {
-            self.default = Some(default.into());
+            self.default = $store(default.into());
             self
         }
     };
@@ -378,7 +433,6 @@ field_conversion! {
 
 /// Schema for a string form field.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StringSchema {
     /// The schema type tag.
     #[serde(rename = "type")]
@@ -454,9 +508,26 @@ pub enum NumberSchemaType {
     Integer,
 }
 
+/// Return the JSON number of `value`: an integer when it is whole, so that the
+/// bounds and the default of an integer field are integers on the wire. An
+/// infinity bounds nothing, and has no number.
+fn number(value: f64) -> Option<Number> {
+    /// The largest range in which `f64` has every integer.
+    const EXACT: f64 = (1_i64 << 53) as f64;
+    if value.fract() == 0.0 && value.abs() <= EXACT {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "a whole number in the exact range"
+        )]
+        let whole = value as i64;
+        Some(whole.into())
+    } else {
+        Number::from_f64(value)
+    }
+}
+
 /// Schema for a numeric form field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct NumberSchema {
     /// Whether the field takes any number or only integers.
     #[serde(rename = "type")]
@@ -469,13 +540,13 @@ pub struct NumberSchema {
     pub description: Option<String>,
     /// Minimum allowed value.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub minimum: Option<f64>,
+    pub minimum: Option<Number>,
     /// Maximum allowed value.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub maximum: Option<f64>,
+    pub maximum: Option<Number>,
     /// Default value for the field.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub default: Option<f64>,
+    pub default: Option<Number>,
 }
 
 impl NumberSchema {
@@ -489,17 +560,17 @@ impl NumberSchema {
         Self::of_type(NumberSchemaType::Integer)
     }
 
-    field_builders!(f64);
+    field_builders!(f64, number);
 
     /// Set the smallest value.
     pub fn with_minimum(mut self, minimum: impl Into<f64>) -> Self {
-        self.minimum = Some(minimum.into());
+        self.minimum = number(minimum.into());
         self
     }
 
     /// Set the largest value.
     pub fn with_maximum(mut self, maximum: impl Into<f64>) -> Self {
-        self.maximum = Some(maximum.into());
+        self.maximum = number(maximum.into());
         self
     }
 
@@ -524,7 +595,6 @@ impl Default for NumberSchema {
 
 /// Schema for a boolean form field.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct BooleanSchema {
     /// The schema type tag.
     #[serde(rename = "type")]
@@ -576,7 +646,6 @@ fn strings(values: impl IntoIterator<Item = impl Into<String>>) -> Vec<String> {
 
 /// Single-select enum schema whose options have no display titles.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct UntitledSingleSelectEnumSchema {
     /// The schema type tag.
     #[serde(rename = "type")]
@@ -612,7 +681,6 @@ impl UntitledSingleSelectEnumSchema {
 
 /// Single-select enum schema whose options carry display titles.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TitledSingleSelectEnumSchema {
     /// The schema type tag.
     #[serde(rename = "type")]
@@ -821,7 +889,7 @@ mod tests {
                 "type": "object",
                 "properties": {
                     "ok": {"type": "boolean", "title": "Go on?"},
-                    "count": {"type": "integer", "minimum": 1.0, "default": 2.0}
+                    "count": {"type": "integer", "minimum": 1, "default": 2}
                 },
                 "required": ["ok"]
             }
@@ -931,11 +999,71 @@ mod tests {
     }
 
     #[test]
+    fn unknown_keywords_do_not_change_the_kind_of_a_field() {
+        for (mut field, extra) in [
+            (json!({"type": "string", "minLength": 1}), "pattern"),
+            (json!({"type": "integer", "minimum": 1}), "multipleOf"),
+            (json!({"type": "boolean"}), "x-vendor"),
+            (json!({"type": "string", "enum": ["a"]}), "x-vendor"),
+            (
+                json!({"type": "string", "oneOf": [{"const": "a", "title": "A"}]}),
+                "x-vendor",
+            ),
+            (
+                json!({"type": "string", "enum": ["a"], "enumNames": ["A"]}),
+                "x-vendor",
+            ),
+            (
+                json!({"type": "array", "items": {"type": "string", "enum": ["a"]}}),
+                "uniqueItems",
+            ),
+        ] {
+            let plain = field.clone();
+            field[extra] = json!("^a");
+            let decoded: PrimitiveSchemaDefinition =
+                serde_json::from_value(field).unwrap_or_else(|error| panic!("{plain}: {error}"));
+            assert_eq!(serde_json::to_value(decoded).unwrap(), plain);
+        }
+        for invalid in [
+            json!({"type": "object"}),
+            json!({"type": "string", "enum": [1]}),
+        ] {
+            assert!(serde_json::from_value::<PrimitiveSchemaDefinition>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn numbers_keep_their_wire_form() {
+        let wire = json!({
+            "action": "accept",
+            "content": {"age": 5, "big": 9_007_199_254_740_993_i64, "ratio": 0.5}
+        });
+        let result: ElicitResult = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_string(&result.content.as_ref().unwrap()["age"]).unwrap(),
+            "5"
+        );
+        assert_eq!(serde_json::to_value(result).unwrap(), wire);
+
+        let wire = json!({"type": "integer", "default": 2, "maximum": 9_007_199_254_740_993_i64});
+        let schema: NumberSchema = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(schema).unwrap(), wire);
+        let unbounded = NumberSchema::new().with_maximum(f64::INFINITY);
+        assert_eq!(
+            serde_json::to_value(unbounded).unwrap(),
+            json!({"type": "number"})
+        );
+    }
+
+    #[test]
     fn results_carry_content_only_when_accepted() {
-        let accepted = ElicitResult::accept([("ok".to_owned(), ElicitValue::Boolean(true))]);
+        let accepted = ElicitResult::accept([
+            ("ok".to_owned(), true.into()),
+            ("name".to_owned(), "a".into()),
+        ]);
         assert_eq!(
             serde_json::to_value(&accepted).unwrap(),
-            json!({"action": "accept", "content": {"ok": true}})
+            json!({"action": "accept", "content": {"ok": true, "name": "a"}})
         );
         assert_eq!(
             serde_json::to_value(ElicitResult::decline()).unwrap(),

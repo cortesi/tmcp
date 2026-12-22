@@ -7,11 +7,11 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{DeserializeOwned, Error as DeError},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use thiserror::Error;
 
 use super::*;
-use crate::macros::with_open_meta;
+use crate::{ToolResponse, macros::with_open_meta};
 
 /// The server's response to a tool call.
 #[with_open_meta]
@@ -35,7 +35,9 @@ pub struct CallToolResult {
 }
 
 /// Decode a field that is present, `null` included, as `Some`.
-fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+pub(super) fn present<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
     Value::deserialize(deserializer).map(Some)
 }
 
@@ -208,26 +210,21 @@ impl CallToolResult {
         }
     }
 
-    /// Create a tool result with structured content.
+    /// Create a tool result with structured content, and with the same JSON as
+    /// text for a client that reads only the content.
+    ///
+    /// A legacy revision allows only an object as structured content. A
+    /// legacy client gets any other value as the text alone.
     pub fn structured(content: impl Serialize) -> Result<Self, serde_json::Error> {
-        Ok(Self::new().with_structured_content(serde_json::to_value(content)?))
+        serde_json::to_value(content).map(ToolResponse::into_call_tool_result)
     }
 
-    /// Create a tool error result with a structured error payload.
+    /// Create a tool error result whose text is `message`.
     ///
-    /// `code` is a static identifier such as
-    /// [`crate::TOOL_ERROR_INVALID_INPUT`], matching the
-    /// [`crate::ToolError`] code convention.
-    pub fn error(code: &'static str, message: impl Into<String>) -> Self {
-        let message = message.into();
-        // Clients that read only text content still see why the call failed.
-        Self::new()
-            .with_is_error(true)
-            .with_text_content(message.clone())
-            .with_structured_content(json!({
-                "code": code,
-                "message": message,
-            }))
+    /// It has no structured content, which would have to match the output
+    /// schema of the tool.
+    pub fn error(message: impl Into<String>) -> Self {
+        Self::new().with_is_error(true).with_text_content(message)
     }
 
     /// Append a content item to the result.
@@ -267,7 +264,8 @@ impl CallToolResult {
         self.is_error.unwrap_or(false)
     }
 
-    /// Attach structured content to the result.
+    /// Attach structured content to the result, and leave the content as it is.
+    /// See [`Self::structured`] for a result with both.
     pub fn with_structured_content(mut self, content: Value) -> Self {
         self.structured_content = Some(content);
         self
@@ -470,24 +468,6 @@ fn parse_json_text(text: &str) -> Result<ExtractedToolResult<'static>, ToolResul
         })
 }
 
-/// Convert a response type into a tool result with structured content.
-pub trait ToolResponse {
-    /// Convert this response into a tool result.
-    fn into_call_tool_result(self) -> CallToolResult;
-}
-
-impl<T: ToolResponse> From<T> for CallToolResult {
-    fn from(value: T) -> Self {
-        value.into_call_tool_result()
-    }
-}
-
-impl ToolResponse for Value {
-    fn into_call_tool_result(self) -> CallToolResult {
-        CallToolResult::new().with_structured_content(self)
-    }
-}
-
 impl Default for CallToolResult {
     fn default() -> Self {
         Self::new()
@@ -673,16 +653,15 @@ mod tests {
 
         let result = CallToolResult::structured(Payload { value: 42 }).unwrap();
         assert_eq!(result.structured_content, Some(json!({ "value": 42 })));
+        assert_eq!(result.text(), Some(r#"{"value":42}"#));
         assert_eq!(result.is_error, None);
     }
 
     #[test]
     fn test_call_tool_result_error() {
-        let result = CallToolResult::error("BAD_INPUT", "oops");
-        assert_eq!(result.is_error, Some(true));
         assert_eq!(
-            result.structured_content,
-            Some(json!({ "code": "BAD_INPUT", "message": "oops" }))
+            serde_json::to_value(CallToolResult::error("oops")).unwrap(),
+            json!({"content": [{"type": "text", "text": "oops"}], "isError": true})
         );
     }
 

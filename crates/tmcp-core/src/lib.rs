@@ -21,15 +21,14 @@ mod mcp_api;
 mod mcp_api_render;
 /// Public schema types for MCP messages.
 pub mod schema;
+/// The conversion of a response type into a tool result.
+mod tool_response;
 
 pub use arguments::Arguments;
-pub use error::{
-    AuthChallenge, Error, Result, TOOL_ERROR_INTERNAL, TOOL_ERROR_INVALID_INPUT,
-    TOOL_ERROR_NOT_FOUND, TOOL_ERROR_TIMEOUT, ToolError, ToolResult,
-};
+pub use error::{AuthChallenge, Error, Result, ToolError, ToolResult};
 pub use mcp_api::{McpApi, McpApiRefreshSnapshot, McpApiRefreshState};
 pub use mcp_api_render::{McpApiRenderOptions, render_mcp_api};
-pub use schema::ToolResponse;
+pub use tool_response::ToolResponse;
 
 /// Re-exported macros module for internal use.
 mod macros {

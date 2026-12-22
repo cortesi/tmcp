@@ -7,11 +7,9 @@ use futures::future::BoxFuture;
 use tokio::sync::Mutex;
 
 use crate::{
+    __private::ToolCallFuture,
     Arguments, Error, Result, ServerCtx,
-    schema::{
-        CallToolResponse, CallToolResult, Cursor, Era, ListToolsResult, ServerNotification, Tool,
-        ToolSchema,
-    },
+    schema::{CallToolResult, Cursor, Era, ListToolsResult, ServerNotification, Tool, ToolSchema},
 };
 
 /// Read-only view used by visibility predicates.
@@ -25,10 +23,6 @@ pub struct ToolSetView<'a> {
 /// Boxed future returned by tool handlers registered with [`ToolSet::register`]
 /// and [`ToolSet::register_with_visibility`].
 pub type ToolFuture<'a> = BoxFuture<'a, Result<CallToolResult>>;
-
-/// Boxed future returned by tool-call dispatch, as used by
-/// [`ToolGroup::call`](crate::ToolGroup::call).
-pub type ToolCallFuture<'a> = BoxFuture<'a, Result<CallToolResponse>>;
 
 impl ToolSetView<'_> {
     /// Check whether a group is active in the current snapshot.
@@ -304,22 +298,6 @@ impl ToolSet {
             .collect::<Vec<_>>();
         tools.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(ListToolsResult::new().with_tools(tools))
-    }
-
-    /// Call a tool by name.
-    ///
-    /// Returns `ToolNotFound` if the tool doesn't exist or is not currently
-    /// visible.
-    pub async fn call_tool(
-        &self,
-        ctx: &ServerCtx,
-        name: &str,
-        arguments: Option<Arguments>,
-    ) -> Result<CallToolResult> {
-        let handler = self
-            .visible_handler(ctx, name)?
-            .ok_or_else(|| Error::ToolNotFound(name.to_string()))?;
-        handler(ctx, arguments).await
     }
 
     /// Register tool metadata without a handler (macro-only).
