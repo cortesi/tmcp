@@ -775,7 +775,8 @@ pub mod schema {
         /// but you still want to return content describing the failure.
         pub fn with_is_error(self, is_error: bool) -> Self;
 
-        /// Serialize data to JSON and append it as a text content item.
+        /// Serialize data to JSON and append it as a text content item. A result
+        /// of [`Self::structured`] has this item already.
         pub fn with_json_text(self, data: impl Serialize) -> Result<Self, serde_json::Error>;
 
         /// Attach structured content to the result, and leave the content as it is.

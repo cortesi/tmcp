@@ -758,9 +758,10 @@ impl<C: 'static + ClientHandler> Client<C> {
     ///
     /// Without it, [`Self::connect_process`] and [`Self::connect_child`] wait
     /// for the request timeout of the client, because a command can take long
-    /// to start. Every other connection waits 10 seconds, or the request
-    /// timeout when that is shorter. A client without a legacy version has no
-    /// fallback, and always waits for the request timeout.
+    /// to start, or 60 seconds when it has none. Every other connection waits
+    /// 10 seconds, or the request timeout when that is shorter. A client
+    /// without a legacy version has no fallback, and always waits for the
+    /// request timeout.
     pub fn with_discovery_timeout(self, timeout: Duration) -> Self;
 
     /// Set how many rounds of client input one request may run. The default is
@@ -815,7 +816,8 @@ impl<C: 'static + ClientHandler> Client<C> {
     /// starts the command once more, and uses the legacy handshake.
     ///
     /// The probe waits as long as any other request, because a command can
-    /// take long to start. [`Self::with_discovery_timeout`] sets another time.
+    /// take long to start, or 60 seconds for a client without a request
+    /// timeout. [`Self::with_discovery_timeout`] sets another time.
     ///
     /// Dropping the future kills the process.
     pub async fn connect_process(&mut self, command: Command) -> crate::Result<SpawnedServer>;
@@ -1523,7 +1525,7 @@ impl ServerCtx {
 
     /// Create a new context with a specific progress token.
     #[must_use]
-    pub fn with_progress_token(&self, token: ProgressToken) -> Self;
+    pub fn with_progress_token(&self, token: impl Into<ProgressToken>) -> Self;
 
     /// Create a new context for a request with the protocol context
     /// `request`.

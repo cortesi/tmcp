@@ -225,8 +225,9 @@ impl HttpClientTransport {
     /// Create a new HTTP client transport for the provided endpoint.
     pub fn new(endpoint: impl Into<String>) -> Self;
 
-    /// Attach a bearer token to every HTTP request. The connection fails when
-    /// a header cannot carry the token.
+    /// Attach a bearer token to every HTTP request. The endpoint must then use
+    /// HTTPS, or be on a loopback host. The connection fails when a header
+    /// cannot carry the token.
     pub fn with_bearer(self, token: impl Into<String>) -> Self;
 
     /// Attach an OAuth client used to fetch bearer tokens for requests. The
@@ -963,7 +964,7 @@ pub mod auth {
             ) -> Result<Self, tmcp::Error>;
 
             /// Override the JWKS cache TTL. While the endpoint fails, the validator
-            /// goes on with the keys that it has.
+            /// goes on with the keys that it has for one more hour.
             pub fn with_cache_ttl(self, cache_ttl: Duration) -> Self;
 
             /// Override the clock-skew leeway applied to `exp` and `nbf` validation
