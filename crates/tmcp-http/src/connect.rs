@@ -26,6 +26,14 @@ pub trait ClientHttpExt {
         headers: http::HeaderMap,
     ) -> impl Future<Output = Result<ServerDescription>> + Send;
 
+    /// Connect via HTTP or HTTPS with a bearer token and initialize the
+    /// connection. [`Self::connect_http_with_oauth`] can also refresh a token.
+    fn connect_http_with_bearer(
+        &mut self,
+        endpoint: impl Into<String> + Send,
+        token: impl Into<String> + Send,
+    ) -> impl Future<Output = Result<ServerDescription>> + Send;
+
     /// Connect via HTTP or HTTPS with OAuth authentication and initialize the
     /// connection. The OAuth client holds valid tokens, or is ready to run
     /// the OAuth flow.
@@ -64,6 +72,16 @@ where
         headers: http::HeaderMap,
     ) -> Result<ServerDescription> {
         let transport = HttpClientTransport::new(endpoint).with_static_headers(headers);
+        self.connect(Box::new(transport)).await?;
+        self.init().await
+    }
+
+    async fn connect_http_with_bearer(
+        &mut self,
+        endpoint: impl Into<String> + Send,
+        token: impl Into<String> + Send,
+    ) -> Result<ServerDescription> {
+        let transport = HttpClientTransport::new(endpoint).with_bearer(token);
         self.connect(Box::new(transport)).await?;
         self.init().await
     }

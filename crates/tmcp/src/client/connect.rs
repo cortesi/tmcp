@@ -69,7 +69,7 @@ enum Probe {
 /// What a client finds out about a server before any handshake.
 enum Discovery {
     /// The server is modern, and the connection is established.
-    Modern(Established),
+    Modern(Box<Established>),
     /// The client must use the legacy handshake. The error is what the server
     /// answered to the probe, if the client sent one and the answer named no
     /// versions.
@@ -185,7 +185,7 @@ impl<C: ClientHandler + 'static> Client<C> {
     /// probe.
     async fn negotiate(&self, timeout: Option<Duration>) -> (Result<Established>, Option<Error>) {
         let reason = match self.discover(timeout).await {
-            Ok(Discovery::Modern(established)) => return (Ok(established), None),
+            Ok(Discovery::Modern(established)) => return (Ok(*established), None),
             Ok(Discovery::Legacy(reason)) => reason,
             Err(error) => return (Err(error), None),
         };
@@ -197,7 +197,7 @@ impl<C: ClientHandler + 'static> Client<C> {
                 .is_some()
             && let Ok(Discovery::Modern(modern)) = self.discover(timeout).await
         {
-            established = Ok(modern);
+            established = Ok(*modern);
         }
         (established, reason)
     }
@@ -256,11 +256,11 @@ impl<C: ClientHandler + 'static> Client<C> {
             match self.probe(&version, timeout).await? {
                 Probe::Modern(mut result) => {
                     let supported = mem::take(&mut result.supported_versions);
-                    return Ok(Discovery::Modern(Established {
+                    return Ok(Discovery::Modern(Box::new(Established {
                         server: ServerDescription::from(*result),
                         version,
                         supported,
-                    }));
+                    })));
                 }
                 Probe::Refused(supported) => match self.shared_version(Era::Modern, &supported) {
                     Some(shared) if !retried => {
