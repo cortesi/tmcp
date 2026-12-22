@@ -199,19 +199,14 @@ mod tests {
         let (test_client, client_calls) = TestClient::new();
         let (test_server, server_calls) = TestServer::new();
 
-        let (mut client, server_handle) =
+        let (client, server_handle) =
             connected_client_and_server_with_conn(move || test_server.clone(), test_client)
                 .await
                 .expect("Failed to create client/server pair");
+        let mut client = client.with_protocol_versions(SupportedProtocolVersions::legacy_only());
 
         // Initialize connection
-        client
-            .initialize(
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .expect("Initialize failed");
+        client.init().await.expect("Initialize failed");
 
         // Test 1: Server pings client during tool execution
         let result = client
@@ -278,18 +273,13 @@ mod tests {
         let (test_client, client_calls) = TestClient::new();
         let (test_server, server_calls) = TestServer::new();
 
-        let (mut client, server_handle) =
+        let (client, server_handle) =
             connected_client_and_server_with_conn(move || test_server.clone(), test_client)
                 .await
                 .expect("Failed to create client/server pair");
+        let mut client = client.with_protocol_versions(SupportedProtocolVersions::legacy_only());
 
-        client
-            .initialize(
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .expect("Initialize failed");
+        client.init().await.expect("Initialize failed");
 
         // Client pings server (normal direction)
         client.ping().await.expect("Client->Server ping failed");

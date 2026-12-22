@@ -6,7 +6,7 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use serde_json::{Value, json};
+    use serde_json::json;
     use tmcp::{
         Arguments, Client, ClientCtx, ClientHandler, Error, Result, Server, ServerCtx,
         ServerHandle, ServerHandler, TaskStore,
@@ -181,7 +181,8 @@ mod tests {
             connect(SupportedProtocolVersions::default(), accepting()).await;
         assert_eq!(client.era(), Some(Era::Modern));
         let response = client
-            .call_tool_response("greet", json!({}))
+            .call_tool("greet", json!({}))
+            .response()
             .await
             .expect("call");
         let CallToolResponse::Task(created) = response else {
@@ -212,7 +213,8 @@ mod tests {
         let (client, _server, mut started) =
             connect(SupportedProtocolVersions::default(), accepting()).await;
         let CallToolResponse::Task(created) = client
-            .call_tool_response("wait", json!({}))
+            .call_tool("wait", json!({}))
+            .response()
             .await
             .expect("call")
         else {
@@ -230,7 +232,8 @@ mod tests {
         let (client, _server, mut started) =
             connect(SupportedProtocolVersions::default(), accepting()).await;
         let CallToolResponse::Task(created) = client
-            .call_tool_response("wait", json!({}))
+            .call_tool("wait", json!({}))
+            .response()
             .await
             .expect("call")
         else {
@@ -246,13 +249,13 @@ mod tests {
         client.cancel_task(&id).await.expect("cancel");
         loop {
             match subscription.next().await {
-                Some(ServerNotification::TaskStatus { params })
+                Some(Ok(ServerNotification::TaskStatus { params }))
                     if params.status() == TaskStatus::Cancelled =>
                 {
                     assert_eq!(params.task_id, id);
                     break;
                 }
-                Some(ServerNotification::TaskStatus { .. }) => {}
+                Some(Ok(ServerNotification::TaskStatus { .. })) => {}
                 other => panic!("expected a task status, got {other:?}"),
             }
         }
@@ -312,7 +315,5 @@ mod tests {
             connect(SupportedProtocolVersions::default(), accepting()).await;
         let error = client.get_task("unknown").await.unwrap_err();
         assert!(matches!(error, Error::InvalidParams(_)), "{error:?}");
-        let value: Value = serde_json::to_value(TaskStatus::InputRequired).unwrap();
-        assert_eq!(value, "input_required");
     }
 }

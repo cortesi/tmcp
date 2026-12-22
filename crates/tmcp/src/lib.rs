@@ -20,8 +20,8 @@
 //!
 //! ## Transport Options
 //!
-//! - **TCP**: `server.listen_tcp("127.0.0.1:3000")`
-//! - **Stdio**: `server.listen_stdio()` for subprocess integration
+//! - **TCP**: `server.serve_tcp("127.0.0.1:3000")`
+//! - **Stdio**: `server.serve_stdio()` for subprocess integration
 //! - **HTTP**: the `tmcp-http` crate, which also adds OAuth
 //!
 //! ## Crates
@@ -105,6 +105,10 @@
 #[doc(hidden)]
 pub mod __private;
 /// Client implementation and transport orchestration.
+#[allow(
+    clippy::multiple_inherent_impl,
+    reason = "each module of the client holds the methods of one concern"
+)]
 mod client;
 /// JSON-RPC codec for stream framing.
 mod codec;
@@ -128,7 +132,7 @@ mod mcp_api_inspect;
 mod request_handler;
 /// Server implementation and handle types.
 mod server;
-/// Subscriptions to change notifications.
+/// The subscriptions of a server.
 mod subscriptions;
 /// The in-memory store of the Tasks extension.
 mod tasks;
@@ -139,15 +143,13 @@ mod toolset;
 /// Transport traits and adapters.
 pub mod transport;
 
-pub use client::{Client, ClientRequestHandle, SpawnedServer};
+pub use client::{Client, SpawnedServer, Subscription, ToolCall};
 pub use connection::{ClientHandler, ServerHandler};
 pub use context::{ClientCtx, ServerCtx};
 pub use custom::{CUSTOM_PAYLOAD_LIMIT, CustomRequest};
 pub use era::RequestContext;
-pub use mcp_api_inspect::{
-    collect_client_prompts, collect_client_resource_templates, collect_client_resources,
-    collect_client_tools, inspect_client, inspect_server, inspect_server_with,
-};
+pub use mcp_api_inspect::{inspect_client, inspect_server};
+pub use request_handler::PendingRequest;
 #[cfg(unix)]
 pub use server::UnixServerHandle;
 #[doc(hidden)]
@@ -155,15 +157,14 @@ pub use server::{ModernEndpoint, NotificationFanout, ParamHeaders, error_respons
 pub use server::{
     RequestPrincipal, Server, ServerHandle, TcpServerHandle, handle_custom_request, handle_request,
 };
-pub use subscriptions::Subscription;
 #[doc(hidden)]
 pub use subscriptions::{SubscriptionSink, notification_message};
 pub use tasks::{TaskHandle, TaskStore};
 pub use tmcp_core::{
-    Arguments, AuthChallenge, Error, McpApi, McpApiOptions, McpApiRefreshSnapshot,
-    McpApiRefreshState, McpApiRenderOptions, RequestStateCodec, Result, StateBinding,
-    TOOL_ERROR_INTERNAL, TOOL_ERROR_INVALID_INPUT, TOOL_ERROR_NOT_FOUND, TOOL_ERROR_TIMEOUT,
-    ToolError, ToolResponse, ToolResult, render_mcp_api, schema,
+    Arguments, AuthChallenge, Error, McpApi, McpApiRefreshSnapshot, McpApiRefreshState,
+    McpApiRenderOptions, RequestStateCodec, Result, StateBinding, TOOL_ERROR_INTERNAL,
+    TOOL_ERROR_INVALID_INPUT, TOOL_ERROR_NOT_FOUND, TOOL_ERROR_TIMEOUT, ToolError, ToolResponse,
+    ToolResult, render_mcp_api, schema,
 };
 pub use tmcp_macros::{
     Group, ToolResponse, delegate_server_handler, group, mcp_server, tool, tool_group, tool_params,

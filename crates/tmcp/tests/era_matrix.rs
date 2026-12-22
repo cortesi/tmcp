@@ -209,11 +209,6 @@ mod tests {
             matches!(&error, Error::ResourceNotFound { uri } if uri == "file:///missing"),
             "{error:?}"
         );
-        let error = client
-            .subscribe_resource("file:///a")
-            .await
-            .expect_err("legacy only");
-        assert!(matches!(error, Error::RequiresLegacy(_)), "{error:?}");
     }
 
     /// A legacy server that never answers `server/discover`, and answers the

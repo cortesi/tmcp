@@ -10,6 +10,9 @@ use serde::de::DeserializeOwned;
 
 use crate::{Result, context::ServerCtx, custom::CustomRequest};
 
+/// The legacy half of the client.
+pub(crate) mod client;
+
 /// The legacy-only operations of a server context, from
 /// [`ServerCtx::legacy`].
 #[derive(Clone, Copy)]

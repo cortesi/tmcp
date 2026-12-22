@@ -25,7 +25,7 @@ mod tests {
         schema::{
             CallToolResponse, CallToolResult, ClientCapabilities, ClientRequest, GetPromptResult,
             Implementation, ListRootsResult, LoggingLevel, ProtocolVersion, RequestId, Root,
-            ServerDescription, ServerNotification, legacy,
+            ServerDescription, ServerNotification, SupportedProtocolVersions, legacy,
         },
         testutils::{connected_client_and_server_with_conn, make_duplex_pair},
     };
@@ -244,17 +244,13 @@ mod tests {
         async fn start(route: Route, server: S, client: C) -> Self {
             match route {
                 Route::Wire => {
-                    let (mut client, server) =
+                    let (client, server) =
                         connected_client_and_server_with_conn(move || server.clone(), client)
                             .await
                             .expect("connect");
-                    client
-                        .initialize(
-                            ClientCapabilities::default(),
-                            Implementation::new("test-client", "1.0.0"),
-                        )
-                        .await
-                        .expect("initialize");
+                    let mut client =
+                        client.with_protocol_versions(SupportedProtocolVersions::legacy_only());
+                    client.init().await.expect("initialize");
                     Self::Wire {
                         client: Box::new(client),
                         _server: server,
@@ -288,10 +284,7 @@ mod tests {
             T: DeserializeOwned + Send + 'static,
         {
             match self {
-                Self::Wire { client, .. } => {
-                    let (_, pending) = client.request(request).await?;
-                    pending.await
-                }
+                Self::Wire { client, .. } => client.request(request).await?.await,
                 Self::InProcess {
                     server,
                     connection,

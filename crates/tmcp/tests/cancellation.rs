@@ -37,10 +37,8 @@ mod tests {
         client.init().await.expect("initialize client");
 
         let result = client
-            .request_with_timeout::<schema::CallToolResponse>(
-                schema::ClientRequest::call_tool("wait_for_cancel", None),
-                Duration::from_secs(1),
-            )
+            .call_tool("wait_for_cancel", ())
+            .with_timeout(Duration::from_secs(1))
             .await;
         assert!(
             matches!(

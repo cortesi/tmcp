@@ -69,7 +69,7 @@ async fn main() -> Result<()> {
         message: echo_message.to_string(),
     };
 
-    // call_tool now accepts any Serialize type directly
+    // The arguments can be any type that implements Serialize.
     let result = client.call_tool("echo", params).await?;
 
     // Extract text using the convenience method

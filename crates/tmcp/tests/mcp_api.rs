@@ -175,13 +175,14 @@ mod tests {
         let (mut client, server) = connected_client_and_server(|| ApiServer)
             .await
             .expect("connect");
-        let initialize = client.init().await.expect("initialize");
+        let server_description = client.init().await.expect("initialize");
 
-        let api = inspect_client(&client, &initialize)
-            .await
-            .expect("inspect client");
+        let api = inspect_client(&client).await.expect("inspect client");
 
-        assert_eq!(api.server.server_info.as_ref().unwrap().name, "api-server");
+        assert_eq!(
+            serde_json::to_value(&api.server).unwrap(),
+            serde_json::to_value(&server_description).unwrap()
+        );
         assert_eq!(
             api.tools
                 .iter()
@@ -230,11 +231,9 @@ mod tests {
             })
             .await
             .expect("connect");
-            let initialize = client.init().await.expect("initialize");
+            client.init().await.expect("initialize");
 
-            let error = inspect_client(&client, &initialize)
-                .await
-                .expect_err("pagination cycle");
+            let error = inspect_client(&client).await.expect_err("pagination cycle");
 
             assert!(
                 matches!(error, Error::Protocol(message) if message.contains("repeated pagination cursor"))

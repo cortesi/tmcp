@@ -5,6 +5,7 @@
 //! cancellation.
 
 use std::{
+    fmt,
     future::Future,
     pin::Pin,
     sync::{
@@ -20,7 +21,7 @@ use futures::{SinkExt, stream::SplitSink};
 use serde::de::DeserializeOwned;
 use tokio::{
     sync::{Mutex as TokioMutex, mpsc, oneshot},
-    time::{Instant, timeout_at},
+    time::{Instant, Sleep, sleep_until},
 };
 
 use crate::{
@@ -99,166 +100,195 @@ impl ModernMeta {
     }
 }
 
-/// Metadata for a pending request.
-struct PendingRequest {
-    /// Channel to send the response back to the caller.
-    response_tx: oneshot::Sender<Result<JSONRPCResponse>>,
-}
+/// The outcome that settles a request: the response, or a local failure.
+type Outcome = Result<JSONRPCResponse>;
 
-/// A typed response future for an outbound JSON-RPC request.
+/// The pending slot of one outbound request, from before its send until its
+/// response.
 ///
-/// The deadline of the request started before its send. A first poll after
-/// the deadline returns a response that has arrived, or fails with
-/// [`Error::Timeout`] at once. When the future drops before the response
-/// arrives, the request releases its pending slot.
-pub struct Pending<Res> {
-    /// Future waiting for and decoding the response. It owns the request.
-    inner: Pin<Box<dyn Future<Output = Result<Res>> + Send + 'static>>,
-}
-
-impl<Res> Future for Pending<Res> {
-    type Output = Result<Res>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.inner.as_mut().poll(cx)
-    }
-}
-
-/// One outbound request, from before its send until its response.
-///
-/// The request owns its pending slot, its absolute deadline, and its
-/// cancellation notice through the send and the wait. A request that drops
-/// before it settles, because the caller dropped it or its deadline passed,
-/// releases its slot and sends its cancellation notice.
-struct OutboundRequest {
-    /// Shared handler that owns the pending slot.
+/// A slot that drops before its request settles, because the caller dropped
+/// the request or its deadline passed, sends the cancellation notice of the
+/// request.
+struct Slot {
+    /// The handler that owns the slot.
     handler: RequestHandler,
     /// The ID of the request.
     id: RequestId,
-    /// The deadline and its length in milliseconds, or `None` without a
-    /// deadline.
-    deadline: Option<(Instant, u64)>,
-    /// Where to send the cancellation notice, or `None` when the request has
-    /// no notice or has settled.
+    /// Where to send the cancellation notice, or `None` when the request
+    /// needs none.
     cancel: Option<CancelSender>,
 }
 
-impl OutboundRequest {
-    /// Store the pending slot of a new request and start its deadline.
-    fn start(
-        handler: &RequestHandler,
-        timeout_ms: u64,
-        cancel: Option<CancelSender>,
-    ) -> (Self, oneshot::Receiver<Result<JSONRPCResponse>>) {
-        let id = handler.next_request_id();
-        let (response_tx, response_rx) = oneshot::channel();
-        handler
-            .inner
-            .pending_requests
-            .insert(id.clone(), PendingRequest { response_tx });
-        tracing::debug!(
-            "Stored pending request with ID: {}, total pending: {}",
-            id,
-            handler.inner.pending_requests.len()
-        );
-        // A deadline past the range of `Instant` is no deadline in practice.
-        let deadline = (timeout_ms != NO_TIMEOUT_MS)
-            .then(|| Instant::now().checked_add(Duration::from_millis(timeout_ms)))
-            .flatten()
-            .map(|deadline| (deadline, timeout_ms));
-        let request = Self {
-            handler: handler.clone(),
-            id,
-            deadline,
-            cancel,
-        };
-        (request, response_rx)
-    }
-
-    /// Run `future` until the deadline of the request.
-    async fn before_deadline<T>(&self, future: impl Future<Output = T>) -> Result<T> {
-        // Without a deadline, the caller accepts an unbounded wait, such as a
-        // tool that blocks on a human decision. Transport shutdown still wakes
-        // the pending request.
-        let Some((deadline, timeout_ms)) = self.deadline else {
-            return Ok(future.await);
-        };
-        timeout_at(deadline, future).await.map_err(|_| {
-            tracing::warn!("Request {} timed out after {}ms", self.id, timeout_ms);
-            Error::Timeout {
-                request_id: self.id.to_string(),
-                timeout_ms,
-            }
-        })
-    }
-
-    /// Send the request over the transport before its deadline.
-    async fn send(&mut self, request: Request) -> Result<()> {
-        tracing::info!(
-            "Sending request with ID: {} method: {}",
-            self.id,
-            request.method
-        );
-        let message = JSONRPCMessage::Request(JSONRPCRequest {
-            jsonrpc: JSONRPC_VERSION.to_string(),
-            id: self.id.clone(),
-            request,
-        });
-        let sent = self
-            .before_deadline(self.handler.send_message(message))
-            .await?;
-        if sent.is_err() {
-            // The transport failed, so the peer has no request to cancel.
-            self.cancel = None;
+impl Slot {
+    /// Release the slot, and send the cancellation notice of a request that
+    /// has not settled.
+    fn release(&mut self) {
+        let inner = &self.handler.inner;
+        // Response dispatch removes the slot before it delivers the response,
+        // and the end of the connection removes every slot. Only a request
+        // that still owns its slot was abandoned.
+        if inner.pending_requests.remove(&self.id).is_none() {
+            return;
         }
-        sent
-    }
-
-    /// Wait for the response until the deadline.
-    async fn response(
-        mut self,
-        response_rx: oneshot::Receiver<Result<JSONRPCResponse>>,
-    ) -> Result<JSONRPCResponse> {
-        let received = self.before_deadline(response_rx).await?;
-        self.cancel = None;
-        received.unwrap_or_else(|_recv_error| {
-            Err(
-                if self.handler.inner.shutting_down.load(Ordering::Acquire) {
-                    Error::ConnectionClosed
-                } else {
-                    Error::Protocol("Response channel closed unexpectedly".to_string())
-                },
-            )
-        })
-    }
-}
-
-impl Drop for OutboundRequest {
-    fn drop(&mut self) {
-        // Response dispatch removes the slot before it delivers the response.
-        // Only a request that still owned its unresolved slot was abandoned.
-        if self
-            .handler
-            .inner
-            .pending_requests
-            .remove(&self.id)
-            .is_none()
+        if let Some(cancel) = self.cancel.take()
+            && cancel.send(self.id.clone()).is_err()
         {
-            return;
-        }
-        let Some(cancel) = self.cancel.take() else {
-            return;
-        };
-        // The request of a closed connection needs no notice.
-        if self.handler.inner.shutting_down.load(Ordering::Acquire) {
-            return;
-        }
-        if cancel.send(self.id.clone()).is_err() {
             tracing::debug!(
                 "The connection closed before the cancellation of request {}",
                 self.id
             );
         }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// The deadline of a request.
+struct Deadline {
+    /// The timer of the deadline.
+    timer: Pin<Box<Sleep>>,
+    /// The length of the deadline in milliseconds.
+    timeout_ms: u64,
+}
+
+impl Deadline {
+    /// Return the deadline `timeout_ms` after `start`, or `None` for no
+    /// deadline.
+    fn after(start: Instant, timeout_ms: u64) -> Option<Self> {
+        if timeout_ms == NO_TIMEOUT_MS {
+            return None;
+        }
+        // A deadline past the range of `Instant` is no deadline in practice.
+        let at = start.checked_add(Duration::from_millis(timeout_ms))?;
+        Some(Self {
+            timer: Box::pin(sleep_until(at)),
+            timeout_ms,
+        })
+    }
+
+    /// Return the error of the request `id`, which passed this deadline.
+    fn error(&self, id: &RequestId) -> Error {
+        tracing::warn!("Request {id} timed out after {}ms", self.timeout_ms);
+        Error::Timeout {
+            request_id: id.to_string(),
+            timeout_ms: self.timeout_ms,
+        }
+    }
+}
+
+/// A request in flight, from [`Client::request`](crate::Client::request).
+///
+/// It is the future of the decoded response. Dropping it before the response
+/// arrives cancels the request.
+#[must_use = "dropping a pending request cancels it"]
+pub struct PendingRequest<T> {
+    /// The pending slot of the request.
+    slot: Slot,
+    /// Receives the outcome of the request.
+    outcome: oneshot::Receiver<Outcome>,
+    /// When the request started, before its send.
+    started: Instant,
+    /// The deadline of the request, or `None` without one.
+    deadline: Option<Deadline>,
+    /// The method of the request.
+    method: String,
+    /// Whether the sender accepts a task as the result.
+    accepts_task: bool,
+    /// Decodes the response, given the method and `accepts_task`.
+    decode: fn(&str, bool, JSONRPCResponse) -> Result<T>,
+}
+
+impl<T> PendingRequest<T> {
+    /// Return the JSON-RPC ID of the request.
+    pub fn id(&self) -> &RequestId {
+        &self.slot.id
+    }
+
+    /// Set the deadline of the request, in place of the default of the
+    /// client.
+    ///
+    /// The deadline counts from the start of the request, before its send. A
+    /// request past its deadline is cancelled, and fails with
+    /// [`Error::Timeout`]. A zero duration disables the deadline.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.deadline = Deadline::after(self.started, timeout_millis(timeout));
+        self
+    }
+}
+
+impl<T> fmt::Debug for PendingRequest<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingRequest")
+            .field("id", &self.slot.id)
+            .field("method", &self.method)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> Future for PendingRequest<T> {
+    type Output = Result<T>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        if let Poll::Ready(outcome) = Pin::new(&mut this.outcome).poll(cx) {
+            // The end of the connection drops the sender.
+            let response = outcome.unwrap_or(Err(Error::ConnectionClosed))?;
+            return Poll::Ready((this.decode)(&this.method, this.accepts_task, response));
+        }
+        if let Some(deadline) = &mut this.deadline
+            && deadline.timer.as_mut().poll(cx).is_ready()
+        {
+            this.slot.release();
+            return Poll::Ready(Err(deadline.error(&this.slot.id)));
+        }
+        Poll::Pending
+    }
+}
+
+/// A request that has its ID, its pending slot and its deadline, but is not
+/// sent yet. The caller can thus route the messages that answer it first.
+pub struct UnsentRequest<T> {
+    /// The method and params.
+    body: Request,
+    /// The rest of the request.
+    pending: PendingRequest<T>,
+}
+
+impl<T> UnsentRequest<T> {
+    /// Return the JSON-RPC ID of the request.
+    pub fn id(&self) -> &RequestId {
+        self.pending.id()
+    }
+
+    /// Send the request. The deadline ends a send that the transport blocks.
+    pub async fn send(self) -> Result<PendingRequest<T>> {
+        let Self { body, mut pending } = self;
+        let id = pending.id().clone();
+        tracing::info!("Sending request with ID: {id} method: {}", body.method);
+        let handler = pending.slot.handler.clone();
+        let send = handler.send_message(JSONRPCMessage::Request(JSONRPCRequest {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id: id.clone(),
+            request: body,
+        }));
+        let sent = match &mut pending.deadline {
+            None => send.await,
+            Some(deadline) => tokio::select! {
+                biased;
+                sent = send => sent,
+                () = &mut deadline.timer => return Err(deadline.error(&id)),
+            },
+        };
+        if let Err(error) = sent {
+            // The transport failed, so the peer has no request to cancel.
+            pending.slot.cancel = None;
+            return Err(error);
+        }
+        Ok(pending)
     }
 }
 
@@ -281,7 +311,7 @@ struct RequestHandlerInner {
     /// Transport sink for sending messages.
     transport_tx: StdMutex<Option<TransportSink>>,
     /// Pending requests waiting for responses, keyed by request ID.
-    pending_requests: DashMap<RequestId, PendingRequest>,
+    pending_requests: DashMap<RequestId, oneshot::Sender<Outcome>>,
     /// Next request ID counter.
     next_request_id: AtomicU64,
     /// Prefix for request IDs (e.g., "req" for client, "srv-req" for server).
@@ -320,31 +350,25 @@ impl RequestHandler {
         *self.inner.modern.lock().expect("modern meta lock") = meta;
     }
 
+    /// Return whether the connection is modern.
+    pub(crate) fn is_modern(&self) -> bool {
+        self.inner
+            .modern
+            .lock()
+            .expect("modern meta lock")
+            .is_some()
+    }
+
     /// Return the protocol fields of a modern connection.
     pub(crate) fn modern(&self) -> Option<ModernMeta> {
         self.inner.modern.lock().expect("modern meta lock").clone()
     }
 
     /// Set the default log level of the requests of a modern connection.
-    /// Returns whether the connection is modern.
-    pub(crate) fn set_modern_log_level(&self, level: LoggingLevel) -> bool {
-        let mut modern = self.inner.modern.lock().expect("modern meta lock");
-        match modern.as_mut() {
-            Some(meta) => {
-                meta.log_level = Some(level);
-                true
-            }
-            None => false,
+    pub(crate) fn set_modern_log_level(&self, level: LoggingLevel) {
+        if let Some(meta) = &mut *self.inner.modern.lock().expect("modern meta lock") {
+            meta.log_level = Some(level);
         }
-    }
-
-    /// Add the protocol fields of a modern connection to a request body.
-    fn apply_modern(&self, request: &mut Request) {
-        let Some(modern) = self.modern() else {
-            return;
-        };
-        let params = request.params.get_or_insert_with(RequestParams::default);
-        modern.apply(params._meta.get_or_insert_with(RequestMeta::default));
     }
 
     /// Set the transport sink (used when connecting).
@@ -398,183 +422,83 @@ impl RequestHandler {
         has_transport && !self.inner.shutting_down.load(Ordering::Acquire)
     }
 
-    /// Send a request and wait for response with timeout and cancellation
-    /// support.
-    pub async fn request<Req, Res>(&self, request: Req) -> Result<Res>
+    /// Send a request and wait for its response, with `timeout` as its
+    /// deadline, or the default deadline of the connection for `None`.
+    pub async fn request<Req, Res>(&self, request: &Req, timeout: Option<Duration>) -> Result<Res>
     where
         Req: serde::Serialize + RequestMethod,
-        Res: DeserializeOwned + Send + 'static,
+        Res: DeserializeOwned,
     {
-        let (_, pending) = self.request_pending(request).await?;
-        pending.await
+        self.prepare(request, timeout)?.send().await?.await
     }
 
-    /// Send a request with a per-request timeout and wait for the response.
-    pub async fn request_with_timeout<Req, Res>(
+    /// Prepare a typed request, with `timeout` as its deadline, or the default
+    /// deadline of the connection for `None`.
+    pub fn prepare<Req, Res>(
         &self,
-        request: Req,
-        timeout: Duration,
-    ) -> Result<Res>
+        request: &Req,
+        timeout: Option<Duration>,
+    ) -> Result<UnsentRequest<Res>>
     where
         Req: serde::Serialize + RequestMethod,
-        Res: DeserializeOwned + Send + 'static,
+        Res: DeserializeOwned,
     {
-        let (_, pending) = self
-            .request_pending_with_timeout(request, Some(timeout))
-            .await?;
-        pending.await
+        Ok(self.prepare_with(request_body(request)?, timeout, Self::decode_response))
     }
 
-    /// Send a request and return its id plus a typed response future.
-    pub async fn request_pending<Req, Res>(&self, request: Req) -> Result<(RequestId, Pending<Res>)>
-    where
-        Req: serde::Serialize + RequestMethod,
-        Res: DeserializeOwned + Send + 'static,
-    {
-        self.request_pending_with_timeout(request, None).await
-    }
-
-    /// Send a request, optionally overriding the connection's default timeout
-    /// for this request only.
-    pub async fn request_pending_with_timeout<Req, Res>(
+    /// Prepare a request that returns its raw response.
+    pub fn prepare_raw(
         &self,
-        request: Req,
-        timeout_override: Option<Duration>,
-    ) -> Result<(RequestId, Pending<Res>)>
-    where
-        Req: serde::Serialize + RequestMethod,
-        Res: DeserializeOwned + Send + 'static,
-    {
-        let mut request = request_body(&request)?;
-        self.apply_modern(&mut request);
-        let method = request.method.clone();
-        let accepts_task = self.modern().is_some_and(|modern| {
-            modern
-                .client_capabilities
-                .supports_extension(TASKS_EXTENSION)
-        });
-        let cancellations = self
-            .inner
-            .cancellations
-            .lock()
-            .ok()
-            .and_then(|sender| sender.clone());
-        self.send_pending(request, timeout_override, cancellations, move |response| {
-            Self::decode_response(&method, accepts_task, response)
-        })
-        .await
+        body: Request,
+        timeout: Option<Duration>,
+    ) -> UnsentRequest<JSONRPCResponse> {
+        self.prepare_with(body, timeout, |_, _, response| Ok(response))
     }
 
-    /// Send a request of a client that stays open, without a deadline, and
-    /// call `before_send` with its ID before the send. Dropping the pending
-    /// response cancels the request.
-    pub(crate) async fn request_open<B>(
+    /// Reserve the ID and the pending slot of a request, and start its
+    /// deadline. A request on a modern connection gets the protocol fields.
+    fn prepare_with<T>(
         &self,
-        request: &ClientRequest,
-        before_send: B,
-    ) -> Result<(RequestId, Pending<JSONRPCResponse>)>
-    where
-        B: FnOnce(&RequestId),
-    {
-        let mut request = request_body(request)?;
-        self.apply_modern(&mut request);
-        let cancellations = self
-            .inner
-            .cancellations
-            .lock()
-            .ok()
-            .and_then(|sender| sender.clone());
-        self.send_pending_with(
-            request,
-            Some(Duration::ZERO),
-            cancellations,
-            Ok,
-            before_send,
-        )
-        .await
-    }
-
-    /// Send a custom request body of a client, with the protocol fields of a
-    /// modern connection, and return its id plus a future of the raw
-    /// response.
-    pub(crate) async fn request_custom_pending(
-        &self,
-        mut request: Request,
-        timeout_override: Option<Duration>,
-    ) -> Result<(RequestId, Pending<JSONRPCResponse>)> {
-        self.apply_modern(&mut request);
-        let cancellations = self
-            .inner
-            .cancellations
-            .lock()
-            .ok()
-            .and_then(|sender| sender.clone());
-        self.send_pending(request, timeout_override, cancellations, Ok)
-            .await
-    }
-
-    /// Send a request body, optionally overriding the connection's default
-    /// timeout, and return its id plus a future of the raw response.
-    ///
-    /// When the caller abandons the request, because it drops the request
-    /// during the send or the wait, or the deadline passes, the request sends
-    /// its ID to `cancel`.
-    pub(crate) async fn request_raw_pending(
-        &self,
-        request: Request,
-        timeout_override: Option<Duration>,
-        cancel: Option<CancelSender>,
-    ) -> Result<(RequestId, Pending<JSONRPCResponse>)> {
-        self.send_pending(request, timeout_override, cancel, Ok)
-            .await
-    }
-
-    /// Send a request body and return its id plus a future that finishes its
-    /// response with `finish`.
-    ///
-    /// The request starts its deadline before the send, so a blocked
-    /// transport counts toward the deadline.
-    async fn send_pending<Res, F>(
-        &self,
-        request: Request,
-        timeout_override: Option<Duration>,
-        cancel: Option<CancelSender>,
-        finish: F,
-    ) -> Result<(RequestId, Pending<Res>)>
-    where
-        Res: Send + 'static,
-        F: FnOnce(JSONRPCResponse) -> Result<Res> + Send + 'static,
-    {
-        self.send_pending_with(request, timeout_override, cancel, finish, |_| {})
-            .await
-    }
-
-    /// Send a request body as [`Self::send_pending`] does, and call
-    /// `before_send` with its ID before the send, so that the caller can route
-    /// the messages that answer it.
-    async fn send_pending_with<Res, F, B>(
-        &self,
-        request: Request,
-        timeout_override: Option<Duration>,
-        cancel: Option<CancelSender>,
-        finish: F,
-        before_send: B,
-    ) -> Result<(RequestId, Pending<Res>)>
-    where
-        Res: Send + 'static,
-        F: FnOnce(JSONRPCResponse) -> Result<Res> + Send + 'static,
-        B: FnOnce(&RequestId),
-    {
-        let timeout_ms = timeout_override.map_or_else(
+        mut body: Request,
+        timeout: Option<Duration>,
+        decode: fn(&str, bool, JSONRPCResponse) -> Result<T>,
+    ) -> UnsentRequest<T> {
+        let modern = self.modern();
+        if let Some(modern) = &modern {
+            let params = body.params.get_or_insert_with(RequestParams::default);
+            modern.apply(params._meta.get_or_insert_with(RequestMeta::default));
+        }
+        let timeout_ms = timeout.map_or_else(
             || self.inner.timeout_ms.load(Ordering::Relaxed),
             timeout_millis,
         );
-        let (mut outbound, response_rx) = OutboundRequest::start(self, timeout_ms, cancel);
-        let id = outbound.id.clone();
-        before_send(&id);
-        outbound.send(request).await?;
-        let inner = Box::pin(async move { finish(outbound.response(response_rx).await?) });
-        Ok((id, Pending { inner }))
+        let started = Instant::now();
+        let id = self.next_request_id();
+        let (sender, outcome) = oneshot::channel();
+        self.inner.pending_requests.insert(id.clone(), sender);
+        let pending = PendingRequest {
+            slot: Slot {
+                handler: self.clone(),
+                id,
+                cancel: self
+                    .inner
+                    .cancellations
+                    .lock()
+                    .expect("cancellation queue lock")
+                    .clone(),
+            },
+            outcome,
+            started,
+            deadline: Deadline::after(started, timeout_ms),
+            method: body.method.clone(),
+            accepts_task: modern.is_some_and(|modern| {
+                modern
+                    .client_capabilities
+                    .supports_extension(TASKS_EXTENSION)
+            }),
+            decode,
+        };
+        UnsentRequest { body, pending }
     }
 
     /// Send a message through the transport.
@@ -629,7 +553,7 @@ impl RequestHandler {
     }
 
     /// Generate the next request ID.
-    fn next_request_id(&self) -> RequestId {
+    pub(crate) fn next_request_id(&self) -> RequestId {
         let id = self.inner.next_request_id.fetch_add(1, Ordering::Relaxed);
         RequestId::String(format!("{}-{}", self.inner.id_prefix, id))
     }
@@ -716,6 +640,16 @@ impl RequestHandler {
         }
     }
 
+    /// End the request `id`, which the peer cancelled and will not answer.
+    pub(crate) fn handle_cancelled(&self, id: &RequestId) {
+        self.settle(
+            id,
+            Err(Error::Cancelled {
+                request_id: id.to_string(),
+            }),
+        );
+    }
+
     /// Extract the request ID key from a JSON-RPC response.
     fn response_id(response: &JSONRPCResponse) -> Option<RequestId> {
         match response {
@@ -724,14 +658,12 @@ impl RequestHandler {
         }
     }
 
-    /// Route an outcome to the pending request receiver, if present.
-    fn settle(&self, id: &RequestId, outcome: Result<JSONRPCResponse>) {
-        if let Some((_, pending)) = self.inner.pending_requests.remove(id) {
-            if pending.response_tx.send(outcome).is_err() {
-                tracing::debug!("Response receiver dropped for request {}", id);
-            }
-        } else {
-            tracing::warn!("Received response for unknown request ID: {}", id);
+    /// Settle a pending request. An outcome for a request that has settled, or
+    /// that the caller abandoned, is late and has no receiver.
+    fn settle(&self, id: &RequestId, outcome: Outcome) {
+        match self.inner.pending_requests.remove(id) {
+            Some((_, sender)) => drop(sender.send(outcome)),
+            None => tracing::debug!("No pending request with ID {id} for a response"),
         }
     }
 }
@@ -838,8 +770,9 @@ mod tests {
     #[tokio::test]
     async fn a_deadline_past_the_range_of_an_instant_is_no_deadline() {
         let (handler, _peer) = handler_over(64 * 1024);
-        let (_, pending) = handler
-            .request_raw_pending(large_request(), Some(Duration::MAX), None)
+        let pending = handler
+            .prepare_raw(large_request(), Some(Duration::MAX))
+            .send()
             .await
             .expect("the request is sent");
         assert!(timeout(Duration::from_millis(10), pending).await.is_err());
@@ -880,22 +813,20 @@ mod tests {
     async fn a_blocked_send_ends_at_the_deadline_and_cancels_the_request() {
         let (handler, _peer) = handler_over(16);
         let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel();
+        handler.set_cancellations(Some(cancel_tx));
 
         let result = timeout(
             Duration::from_secs(60),
-            handler.request_raw_pending(
-                large_request(),
-                Some(Duration::from_secs(1)),
-                Some(cancel_tx),
-            ),
+            handler
+                .prepare_raw(large_request(), Some(Duration::from_secs(1)))
+                .send(),
         )
         .await
         .expect("the deadline ends the send");
 
         assert!(
             matches!(result, Err(Error::Timeout { ref request_id, timeout_ms: 1000 }) if request_id == "test-1"),
-            "Expected timeout error, got {:?}",
-            result.map(|(id, _)| id)
+            "Expected timeout error, got {result:?}"
         );
         assert!(handler.inner.pending_requests.is_empty());
         assert_eq!(
@@ -908,12 +839,11 @@ mod tests {
     async fn a_request_dropped_during_its_send_releases_its_slot_and_cancels() {
         let (handler, _peer) = handler_over(16);
         let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel();
+        handler.set_cancellations(Some(cancel_tx));
 
-        let send = handler.request_raw_pending(
-            large_request(),
-            Some(Duration::from_secs(60)),
-            Some(cancel_tx),
-        );
+        let send = handler
+            .prepare_raw(large_request(), Some(Duration::from_secs(60)))
+            .send();
         // The caller stops waiting while the send is blocked.
         assert!(timeout(Duration::from_secs(1), send).await.is_err());
 
@@ -928,10 +858,13 @@ mod tests {
     async fn a_dropped_pending_request_releases_its_slot_and_cancels() {
         let (handler, _peer) = handler_over(64 * 1024);
         let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel();
-        let (id, pending) = handler
-            .request_raw_pending(large_request(), None, Some(cancel_tx))
+        handler.set_cancellations(Some(cancel_tx));
+        let pending = handler
+            .prepare_raw(large_request(), None)
+            .send()
             .await
             .expect("the request is sent");
+        let id = pending.id().clone();
         assert_eq!(handler.inner.pending_requests.len(), 1);
 
         drop(pending);
@@ -944,10 +877,13 @@ mod tests {
     async fn an_answered_request_sends_no_cancellation() {
         let (handler, _peer) = handler_over(64 * 1024);
         let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel();
-        let (id, pending) = handler
-            .request_raw_pending(large_request(), None, Some(cancel_tx))
+        handler.set_cancellations(Some(cancel_tx));
+        let pending = handler
+            .prepare_raw(large_request(), None)
+            .send()
             .await
             .expect("the request is sent");
+        let id = pending.id().clone();
 
         handler
             .handle_response(JSONRPCResponse::Result(JSONRPCResultResponse {
@@ -969,10 +905,13 @@ mod tests {
     async fn a_delivered_unpolled_response_sends_no_cancellation_when_dropped() {
         let (handler, _peer) = handler_over(64 * 1024);
         let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel();
-        let (id, pending) = handler
-            .request_raw_pending(large_request(), None, Some(cancel_tx))
+        handler.set_cancellations(Some(cancel_tx));
+        let pending = handler
+            .prepare_raw(large_request(), None)
+            .send()
             .await
             .expect("the request is sent");
+        let id = pending.id().clone();
 
         handler
             .handle_response(JSONRPCResponse::Result(JSONRPCResultResponse {
@@ -1012,10 +951,12 @@ mod tests {
     #[tokio::test]
     async fn a_transport_failure_reaches_the_caller_unchanged() {
         let (handler, _peer) = handler_over(64 * 1024);
-        let (id, pending) = handler
-            .request_raw_pending(large_request(), None, None)
+        let pending = handler
+            .prepare_raw(large_request(), None)
+            .send()
             .await
             .expect("the request is sent");
+        let id = pending.id().clone();
         let challenge = AuthChallenge {
             error: Some("insufficient_scope".to_owned()),
             scopes: vec!["files:write".to_owned()],
