@@ -10,13 +10,12 @@ mod tests {
     use tmcp::{
         Arguments, Error, Result, ServerCtx, ServerHandler, TOOL_ERROR_INVALID_INPUT,
         schema::{self},
-        testutils,
     };
     use tokio::sync::mpsc;
 
     fn create_test_context() -> ServerCtx {
         let (notification_tx, _) = mpsc::channel(4);
-        testutils::test_server_ctx(notification_tx)
+        ServerCtx::notification_only(notification_tx)
     }
 
     #[tokio::test]
