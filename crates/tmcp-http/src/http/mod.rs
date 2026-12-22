@@ -17,7 +17,7 @@ mod validation;
 
 pub use client::HttpClientTransport;
 pub use endpoint::is_loopback_http_url;
-pub use server::{CorsPolicy, EmbeddedHttpRoutes, HttpConfig, HttpServer};
+pub use server::{CorsPolicy, EmbeddedHandle, EmbeddedHttpRoutes, HttpConfig, HttpServer};
 
 /// Normalize an HTTP endpoint path to a canonical form.
 ///

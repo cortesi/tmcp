@@ -11,19 +11,19 @@ use axum::{
     Router,
     extract::{Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header, request::Parts},
-    middleware::{Next, from_fn_with_state},
+    middleware::{Next, from_fn, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::post,
+    serve,
 };
 use tmcp::{
-    Server, ServerHandle,
-    schema::{Era, JSONRPCMessage, ProtocolVersion, SupportedProtocolVersions},
-    transport::NotificationFanout,
+    Error, Result, Server, ServerHandle,
+    schema::{Era, JSONRPCMessage, ProtocolVersion, ServerNotification, SupportedProtocolVersions},
 };
-use tokio::{join, net::TcpListener};
+use tokio::{join, net::TcpListener, task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tower_http::cors::{AllowHeaders, Any, CorsLayer};
-use tracing::{debug, error};
+use tracing::debug;
 
 use super::{
     headers::{PROTOCOL_VERSION, SESSION_ID},
@@ -34,6 +34,11 @@ use super::{
         validate_origin,
     },
 };
+
+/// How long a stopped server waits for its connections to end, once each
+/// request has its response. A client can hold a connection open for ever, such
+/// as with a request that it never completes.
+const CONNECTION_GRACE: Duration = Duration::from_secs(1);
 
 /// Cross-origin policy for the HTTP transport.
 ///
@@ -183,58 +188,66 @@ impl HttpServer {
 
     /// Serve `router` on `listener`, and return the handle of the server.
     pub fn serve(self, listener: TcpListener, router: Router) -> ServerHandle {
-        let shutdown = self.shutdown.clone().cancelled_owned();
-        self.run(async {
-            if let Err(e) = axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown)
-                .await
-            {
-                error!("HTTP server error: {}", e);
-            }
-        })
-    }
-
-    /// Return the handle of a server that a host application serves.
-    pub fn embed(self) -> ServerHandle {
-        self.run(async {})
-    }
-
-    /// Run `listener` until it ends and the shutdown is complete. A listener
-    /// ends when every open response has ended, so the two run together.
-    fn run(self, listener: impl Future<Output = ()> + Send + 'static) -> ServerHandle {
         let shutdown = self.shutdown.clone();
+        let connections =
+            serve(listener, router).with_graceful_shutdown(shutdown.clone().cancelled_owned());
+        // The open responses end with the shutdown, so the two run together.
+        let connections = tokio::spawn(connections.into_future());
         let server = self.clone();
         let task = tokio::spawn(async move {
-            join!(listener, async {
-                server.shutdown.cancelled().await;
-                join!(
-                    async {
-                        if let Some(modern) = &server.modern {
-                            modern.shutdown().await;
-                        }
-                    },
-                    async {
-                        if let Some(legacy) = &server.legacy {
-                            legacy.shutdown().await;
-                        }
-                    }
-                );
-            });
+            server.stopped().await;
+            if timeout(CONNECTION_GRACE, connections).await.is_err() {
+                debug!("Leaving the connections that did not end");
+            }
         });
-        ServerHandle::listener(task, shutdown, self.notification_fanout())
+        let fanout = Box::new(move |notification: &ServerNotification| self.notify(notification));
+        ServerHandle::listener(task, shutdown, fanout)
     }
 
-    /// Closure that sends a server notification to every legacy session and
-    /// to the modern subscriptions.
-    fn notification_fanout(self) -> NotificationFanout {
-        Box::new(move |notification| {
-            if let Some(legacy) = &self.legacy {
-                legacy.notify(notification);
+    /// Tie the server to `router`, which a host application serves, and return
+    /// the router with the handle of the server. The server stops when the last
+    /// clone of the router drops.
+    pub fn embed(self, router: Router) -> (Router, EmbeddedHandle) {
+        let guard = Arc::new(self.shutdown.clone().drop_guard());
+        let router = router.layer(from_fn(move |request: Request, next: Next| {
+            let guard = Arc::clone(&guard);
+            async move {
+                let _guard = guard;
+                next.run(request).await
             }
-            if let Some(modern) = &self.modern {
-                modern.notify(notification);
+        }));
+        let server = self.clone();
+        let task = tokio::spawn(async move { server.stopped().await });
+        (router, EmbeddedHandle { server: self, task })
+    }
+
+    /// Wait until the server is told to stop, and then until every request and
+    /// handler has ended.
+    async fn stopped(&self) {
+        self.shutdown.cancelled().await;
+        join!(
+            async {
+                if let Some(modern) = &self.modern {
+                    modern.shutdown().await;
+                }
+            },
+            async {
+                if let Some(legacy) = &self.legacy {
+                    legacy.shutdown().await;
+                }
             }
-        })
+        );
+    }
+
+    /// Send a server notification to every legacy session and to the modern
+    /// subscriptions.
+    fn notify(&self, notification: &ServerNotification) {
+        if let Some(legacy) = &self.legacy {
+            legacy.notify(notification);
+        }
+        if let Some(modern) = &self.modern {
+            modern.notify(notification);
+        }
     }
 
     /// Serve one POSTed message in the era that its body decides.
@@ -251,6 +264,40 @@ impl HttpServer {
             }
             _ => refuse(&self.versions, &message),
         }
+    }
+}
+
+/// A handle on an MCP endpoint that a host application serves.
+///
+/// The endpoint lives as long as its router. Dropping the handle does not stop
+/// it, and [`Self::stop`] does.
+pub struct EmbeddedHandle {
+    /// The server behind the endpoint.
+    server: HttpServer,
+    /// Ends when the server has stopped.
+    task: JoinHandle<()>,
+}
+
+impl EmbeddedHandle {
+    /// Stop the endpoint, and wait until its requests have ended and its
+    /// handlers have shut down. It answers later requests with a 503.
+    ///
+    /// Call this before you wait for a graceful shutdown of the host: it ends
+    /// the open subscriptions and sessions, which the host would otherwise
+    /// wait for.
+    pub async fn stop(self) -> Result<()> {
+        self.server.shutdown.cancel();
+        self.task
+            .await
+            .map_err(|error| Error::InternalError(format!("the endpoint failed: {error}")))
+    }
+
+    /// Send a server notification to the connected clients.
+    ///
+    /// A legacy client receives the kinds that the server's capabilities
+    /// announce, and a modern client those that its subscriptions ask for.
+    pub fn send_server_notification(&self, notification: &ServerNotification) {
+        self.server.notify(notification);
     }
 }
 

@@ -6,46 +6,47 @@ use std::time::Duration;
 use axum::Router;
 use tmcp::{Error, Result, Server, ServerHandle};
 use tokio::net::TcpListener;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{
     auth::server::{AuthConfig, BearerAuthLayer, protected_resource_handler},
-    http::{CorsPolicy, EmbeddedHttpRoutes, HttpConfig, HttpServer, normalize_endpoint_path},
+    http::{
+        CorsPolicy, EmbeddedHandle, EmbeddedHttpRoutes, HttpConfig, HttpServer,
+        normalize_endpoint_path,
+    },
 };
 
 /// Serves a [`Server`] over the streamable HTTP transport.
 pub trait ServerHttpExt {
-    /// Configure an HTTP server bound to the provided address.
-    ///
-    /// Returns an [`HttpBuilder`] for further configuration; call
-    /// [`HttpBuilder::serve`] to start serving.
-    fn http(self, addr: impl AsRef<str>) -> HttpBuilder;
-
-    /// Configure an HTTP server for embedding into an existing Axum
+    /// Configure an HTTP server. [`HttpBuilder::serve`] starts it on an address
+    /// of its own, and [`HttpBuilder::into_router`] embeds it into an Axum
     /// application.
-    fn http_embed(self) -> HttpBuilder;
+    fn http(self) -> HttpBuilder;
 
-    /// Serve HTTP connections, and return a [`ServerHandle`] that stops the
-    /// server.
+    /// Serve HTTP connections on `addr` with the default settings, as
+    /// `http().serve(addr)`.
     fn serve_http(self, addr: impl AsRef<str>)
     -> impl Future<Output = Result<ServerHandle>> + Send;
 }
 
 impl ServerHttpExt for Server {
-    fn http(self, addr: impl AsRef<str>) -> HttpBuilder {
-        HttpBuilder::new(self, Some(addr.as_ref().to_string()))
-    }
-
-    fn http_embed(self) -> HttpBuilder {
-        HttpBuilder::new(self, None)
+    fn http(self) -> HttpBuilder {
+        HttpBuilder {
+            server: self,
+            endpoint_path: "/".to_string(),
+            middleware: None,
+            routes: None,
+            auth: None,
+            config: HttpConfig::default(),
+        }
     }
 
     fn serve_http(
         self,
         addr: impl AsRef<str>,
     ) -> impl Future<Output = Result<ServerHandle>> + Send {
-        let builder = self.http(addr);
-        builder.serve()
+        let addr = addr.as_ref().to_owned();
+        self.http().serve(addr)
     }
 }
 
@@ -53,14 +54,14 @@ impl ServerHttpExt for Server {
 pub struct HttpBuilder {
     /// Server to serve.
     server: Server,
-    /// Bind address for the HTTP listener.
-    bind_addr: Option<String>,
     /// Public endpoint path where MCP is served.
     endpoint_path: String,
     /// Transformation applied to the MCP routes after state is attached.
     middleware: Option<Box<dyn FnOnce(Router) -> Router + Send>>,
     /// Additional routes merged outside the middleware scope.
     routes: Option<Router>,
+    /// Authorization of the MCP routes.
+    auth: Option<AuthConfig>,
     /// Settings of the MCP routes.
     config: HttpConfig,
 }
@@ -71,26 +72,13 @@ pub struct EmbeddedHttpServer {
     ///
     /// Merge this router into the host application at the root.
     pub router: Router,
-    /// Live tmcp server handle that must be shut down with the host
-    /// application. Stop it before you wait for a graceful shutdown of the
-    /// host: that ends the open subscriptions and sessions, which the host
-    /// would otherwise wait for.
-    pub handle: ServerHandle,
+    /// Handle that stops the endpoint. Stop it before you wait for a graceful
+    /// shutdown of the host: that ends the open subscriptions and sessions,
+    /// which the host would otherwise wait for.
+    pub handle: EmbeddedHandle,
 }
 
 impl HttpBuilder {
-    /// Create a builder for a server, with an optional bind address.
-    fn new(server: Server, bind_addr: Option<String>) -> Self {
-        Self {
-            server,
-            bind_addr,
-            endpoint_path: "/".to_string(),
-            middleware: None,
-            routes: None,
-            config: HttpConfig::default(),
-        }
-    }
-
     /// Set how often a silent SSE stream sends a keep-alive comment. The
     /// default is 15 seconds.
     ///
@@ -158,66 +146,70 @@ impl HttpBuilder {
     }
 
     /// Protect the MCP routes with bearer-token auth and expose PRM discovery
-    /// routes.
-    pub fn with_auth(self, config: &AuthConfig) -> Self {
-        let middleware = BearerAuthLayer::new(config);
-        self.with_endpoint_path(&config.endpoint_path)
-            .with_middleware(|router| router.layer(middleware))
-            .with_routes(protected_resource_handler(config))
+    /// routes, both for the endpoint path of this builder.
+    ///
+    /// A request passes the authorization before any middleware of the
+    /// builder, whichever is configured first.
+    pub fn with_auth(mut self, config: &AuthConfig) -> Self {
+        self.auth = Some(config.clone());
+        self
     }
 
-    /// Start serving the configured HTTP transport.
-    pub async fn serve(self) -> Result<ServerHandle> {
-        let bind_addr = self.bind_addr.clone().ok_or_else(|| {
-            Error::InvalidConfiguration(
-                "HTTP embed builders do not have a bind address; call into_router()".to_string(),
-            )
-        })?;
-
-        let listener = TcpListener::bind(&bind_addr)
+    /// Bind `addr`, such as `127.0.0.1:8080`, and start serving.
+    pub async fn serve(self, addr: impl AsRef<str> + Send) -> Result<ServerHandle> {
+        let addr = addr.as_ref();
+        let listener = TcpListener::bind(addr)
             .await
-            .map_err(|e| Error::Transport(format!("Failed to bind to {bind_addr}: {e}")))?;
+            .map_err(|e| Error::Transport(format!("Failed to bind to {addr}: {e}")))?;
         let bound_addr = listener
             .local_addr()
             .map_err(|e| Error::Transport(format!("Failed to get local address: {e}")))?;
         info!("HTTP server listening on {bound_addr}");
 
         let loopback = bound_addr.ip().to_canonical().is_loopback();
-        let http = HttpServer::new(self.server, self.config, loopback);
-        let EmbeddedHttpRoutes {
-            mcp_router,
-            aux_routes,
-        } = http.routes(&self.endpoint_path, self.middleware, self.routes);
-        let mut handle = http.serve(listener, mcp_router.merge(aux_routes));
-        handle.set_http_endpoint(Some(bound_addr.to_string()), self.endpoint_path);
+        if !loopback && self.config.allowed_hosts.is_empty() {
+            warn!(
+                "HTTP server on {bound_addr} accepts every Host header, so a web page can reach it \
+                 under a name of its own; list the names of the server with with_allowed_hosts"
+            );
+        }
+        let endpoint_path = self.endpoint_path.clone();
+        let (http, routes) = self.build(&endpoint_path, loopback);
+        let mut handle = http.serve(listener, routes.mcp_router.merge(routes.aux_routes));
+        handle.set_http_endpoint(Some(bound_addr.to_string()), endpoint_path);
         Ok(handle)
     }
 
-    /// Build tmcp HTTP routers for embedding into an existing Axum application.
-    pub async fn into_router(self) -> Result<EmbeddedHttpServer> {
-        let endpoint_path = self.endpoint_path;
-
-        let http = HttpServer::new(self.server, self.config, false);
-        let EmbeddedHttpRoutes {
-            mcp_router,
-            aux_routes,
-        } = http.routes("/", self.middleware, self.routes);
-        let router = mount_embedded_router(&endpoint_path, mcp_router, aux_routes);
-
-        let mut handle = http.embed();
-        handle.set_http_endpoint(None, endpoint_path);
-        Ok(EmbeddedHttpServer { router, handle })
+    /// Build a router that serves the endpoint in an existing Axum
+    /// application. Call this in a Tokio runtime.
+    pub fn into_router(self) -> EmbeddedHttpServer {
+        let endpoint_path = self.endpoint_path.clone();
+        let (http, routes) = self.build("/", false);
+        let (mcp_router, handle) = http.embed(routes.mcp_router);
+        let router = if endpoint_path == "/" {
+            mcp_router
+        } else {
+            Router::new().nest(&endpoint_path, mcp_router)
+        };
+        EmbeddedHttpServer {
+            router: router.merge(routes.aux_routes),
+            handle,
+        }
     }
-}
 
-/// Return an embedded router mounted at the configured endpoint path.
-fn mount_embedded_router(endpoint_path: &str, mcp_router: Router, aux_routes: Router) -> Router {
-    let endpoint_path = normalize_endpoint_path(endpoint_path);
-    if endpoint_path == "/" {
-        mcp_router.merge(aux_routes)
-    } else {
-        Router::new()
-            .nest(&endpoint_path, mcp_router)
-            .merge(aux_routes)
+    /// Create the server and its routes, with the MCP endpoint at
+    /// `mcp_route_path`.
+    fn build(mut self, mcp_route_path: &str, loopback: bool) -> (HttpServer, EmbeddedHttpRoutes) {
+        if let Some(config) = self.auth.take() {
+            // The last layer is the outermost one.
+            let layer = BearerAuthLayer::new(&config, &self.endpoint_path);
+            let metadata = protected_resource_handler(&config, &self.endpoint_path);
+            self = self
+                .with_middleware(|router| router.layer(layer))
+                .with_routes(metadata);
+        }
+        let http = HttpServer::new(self.server, self.config, loopback);
+        let routes = http.routes(mcp_route_path, self.middleware, self.routes);
+        (http, routes)
     }
 }
