@@ -39,6 +39,8 @@ use crate::{
 
 /// How long the store keeps a task after its creation, by default.
 const DEFAULT_TTL: Duration = Duration::from_secs(60 * 60);
+/// The most tasks that the store keeps for one principal.
+const MAX_TASKS: usize = 1024;
 /// The poll interval that the store suggests, by default.
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -48,6 +50,11 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// cancels the task, when the time to live of the task ends, and when the
 /// last clone of the store is dropped. Only the principal that created a task
 /// can reach it.
+///
+/// The store keeps at most 1024 tasks for each principal. A new task then
+/// takes the place of the one that finished first, and the store refuses it
+/// when all of them still run. The clients of a server without authentication
+/// count as one principal.
 #[derive(Clone)]
 pub struct TaskStore {
     /// The tasks.
@@ -63,8 +70,11 @@ pub struct TaskStore {
 #[derive(Default)]
 struct Tasks(Mutex<HashMap<String, Entry>>);
 
+/// Receives the changes of tasks for a subscription.
+type Sink = dyn Fn(&ServerNotification) + Send + Sync;
+
 /// The sink of a subscription that follows tasks. The subscription owns it.
-pub type Follower = Arc<dyn Fn(&ServerNotification) + Send + Sync>;
+pub type Follower = Arc<Sink>;
 
 /// One stored task.
 struct Entry {
@@ -81,7 +91,9 @@ struct Entry {
     /// a key is unique over the life of the task.
     asked: u64,
     /// The subscriptions that follow the task.
-    followers: Vec<Weak<dyn Fn(&ServerNotification) + Send + Sync>>,
+    followers: Vec<Weak<Sink>>,
+    /// Tells the runner of the task that the store forgot it.
+    _kept: DropGuard,
 }
 
 impl Default for TaskStore {
@@ -136,7 +148,8 @@ impl TaskStore {
     /// # Errors
     ///
     /// Returns [`Error::MissingClientCapability`] for a request that cannot
-    /// receive a task: see [`ServerCtx::accepts_tasks`].
+    /// receive a task: see [`ServerCtx::accepts_tasks`]. Returns
+    /// [`Error::InternalError`] when too many tasks of the principal run.
     pub fn spawn<F, Fut>(&self, ctx: &ServerCtx, work: F) -> Result<Task>
     where
         F: FnOnce(TaskHandle) -> Fut + Send + 'static,
@@ -150,18 +163,17 @@ impl TaskStore {
         let mut task = Task::new(id.clone(), TaskState::Working, now.clone(), now);
         task.ttl_ms = self.ttl.map(millis);
         task.poll_interval_ms = Some(millis(self.poll_interval));
-        let stop = CancellationToken::new();
-        self.tasks.lock().insert(
-            id.clone(),
-            Entry {
-                task: task.clone(),
-                principal: principal(ctx),
-                work: Some(stop.clone().drop_guard()),
-                replies: HashMap::new(),
-                asked: 0,
-                followers: Vec::new(),
-            },
-        );
+        let forgotten = CancellationToken::new();
+        let stop = forgotten.child_token();
+        self.tasks.insert(Entry {
+            task: task.clone(),
+            principal: principal(ctx),
+            work: Some(stop.clone().drop_guard()),
+            replies: HashMap::new(),
+            asked: 0,
+            followers: Vec::new(),
+            _kept: forgotten.clone().drop_guard(),
+        })?;
         let handle = TaskHandle {
             tasks: Arc::downgrade(&self.tasks),
             id,
@@ -169,7 +181,7 @@ impl TaskStore {
         };
         // A time to live past the end of the clock is no limit.
         let expiry = self.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
-        tokio::spawn(run(handle, work, stop, expiry));
+        tokio::spawn(run(handle, work, stop, forgotten, expiry));
         Ok(task)
     }
 
@@ -245,12 +257,18 @@ impl TaskStore {
 }
 
 /// Run the work of the task of `handle` until it ends, `stop` stops it, or
-/// `expiry` comes, and forget the task at `expiry`.
+/// `expiry` comes, and forget the task at `expiry`, unless the store has
+/// `forgotten` it before.
 ///
 /// It keeps no strong reference to the store, so the work also stops when the
 /// store goes away.
-async fn run<F, Fut>(handle: TaskHandle, work: F, stop: CancellationToken, expiry: Option<Instant>)
-where
+async fn run<F, Fut>(
+    handle: TaskHandle,
+    work: F,
+    stop: CancellationToken,
+    forgotten: CancellationToken,
+    expiry: Option<Instant>,
+) where
     F: FnOnce(TaskHandle) -> Fut,
     Fut: Future<Output = Result<CallToolResult>>,
 {
@@ -277,10 +295,12 @@ where
     {
         entry.finish_work(outcome);
     }
-    if expiry.is_some() {
-        expired().await;
-        if let Some(tasks) = tasks.upgrade() {
-            tasks.lock().remove(&id);
+    tokio::select! {
+        () = forgotten.cancelled() => {}
+        () = expired() => {
+            if let Some(tasks) = tasks.upgrade() {
+                tasks.lock().remove(&id);
+            }
         }
     }
 }
@@ -289,6 +309,25 @@ impl Tasks {
     /// Lock the tasks.
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
         self.0.lock().expect("the task store is not poisoned")
+    }
+
+    /// Add a task, in place of the first finished one when its principal has
+    /// too many.
+    fn insert(&self, entry: Entry) -> Result<()> {
+        let mut tasks = self.lock();
+        let of_principal = |other: &&Entry| other.principal == entry.principal;
+        if tasks.values().filter(of_principal).count() >= MAX_TASKS {
+            let finished = tasks
+                .values()
+                .filter(of_principal)
+                .filter(|other| other.task.status().is_terminal())
+                .min_by(|a, b| a.task.last_updated_at.cmp(&b.task.last_updated_at))
+                .map(|other| other.task.task_id.clone())
+                .ok_or_else(|| Error::InternalError("too many tasks run".to_owned()))?;
+            tasks.remove(&finished);
+        }
+        tasks.insert(entry.task.task_id.clone(), entry);
+        Ok(())
     }
 
     /// Apply `action` to the task `task_id`, if the principal of `ctx` may
@@ -654,6 +693,25 @@ mod tests {
             changes.recv().await.expect("the last state").status(),
             TaskStatus::Failed
         );
+    }
+
+    #[tokio::test]
+    async fn a_principal_has_a_bounded_number_of_tasks() {
+        let store = TaskStore::new();
+        let (greedy, other) = (request("greedy"), request("other"));
+        let spawn = |ctx| store.spawn(ctx, |_task| pending());
+        let ids: Vec<_> = (0..MAX_TASKS)
+            .map(|_| spawn(&greedy).expect("a free place").task_id)
+            .collect();
+        assert!(matches!(spawn(&greedy), Err(Error::InternalError(_))));
+        spawn(&other).expect("a place of its own");
+
+        // A finished task gives its place to the next one.
+        store.cancel(&greedy, &ids[1]).expect("cancel");
+        spawn(&greedy).expect("the place of the finished task");
+        assert!(store.get(&greedy, &ids[1]).is_err());
+        assert!(store.get(&greedy, &ids[0]).is_ok());
+        assert!(spawn(&greedy).is_err());
     }
 
     #[tokio::test]
