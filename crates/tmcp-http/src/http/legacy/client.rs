@@ -1,14 +1,18 @@
-//! The session of a legacy HTTP client: its headers, and the standing SSE
-//! GET stream that carries the messages which answer no POST.
+//! The session of a legacy HTTP client: its headers, the standing SSE GET
+//! stream that carries the messages which answer no POST, and the resumption
+//! of the SSE streams that end early.
 
 use std::{
-    sync::{Mutex, MutexGuard},
+    pin::pin,
+    str,
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use eventsource_stream::Eventsource;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
+use reqwest::Response;
 use serde_json::Value;
 use tmcp::{
     Error, Result,
@@ -19,10 +23,16 @@ use tracing::debug;
 
 use crate::http::client::Connection;
 
-/// The initial delay between attempts to connect the GET stream.
+/// The initial delay before a stream connects again, unless the server sets a
+/// time.
 const RECONNECT_MIN: Duration = Duration::from_millis(250);
-/// The longest delay between attempts to connect the GET stream.
+/// The longest delay that the client chooses itself.
 const RECONNECT_MAX: Duration = Duration::from_secs(30);
+/// How many connections in a row can bring no event before the client gives
+/// up on a response.
+const MAX_RESUMPTIONS: u32 = 5;
+/// Longer than any line with a valid `retry` field.
+const RETRY_LINE: usize = 32;
 
 /// The session of one connection. It is empty until a server answers an
 /// `initialize` request, and so stays empty on a modern connection.
@@ -41,8 +51,6 @@ struct SessionState {
     version: Option<String>,
     /// The session ID, unless the server keeps no sessions.
     id: Option<String>,
-    /// The ID of the last SSE event, from which the server can replay.
-    last_event_id: Option<String>,
 }
 
 impl LegacySession {
@@ -88,21 +96,14 @@ impl LegacySession {
         }
     }
 
-    /// Record the ID of an SSE event, if it has one.
-    pub fn record_event(&self, id: String) {
-        if !id.is_empty() {
-            self.lock().last_event_id = Some(id);
-        }
-    }
-
-    /// Return the headers that resume the GET stream.
-    fn stream_headers(&self) -> Result<HeaderMap> {
+    /// Return the headers of a GET stream after the event `last_event_id`.
+    fn stream_headers(&self, last_event_id: Option<&String>) -> Result<HeaderMap> {
         let state = self.lock();
         let mut headers = HeaderMap::new();
         for (name, value) in [
-            ("mcp-protocol-version", &state.version),
-            ("mcp-session-id", &state.id),
-            ("last-event-id", &state.last_event_id),
+            ("mcp-protocol-version", state.version.as_ref()),
+            ("mcp-session-id", state.id.as_ref()),
+            ("last-event-id", last_event_id),
         ] {
             if let Some(value) = value {
                 insert(&mut headers, name, value)?;
@@ -141,68 +142,197 @@ fn initialize_param(message: &JSONRPCMessage) -> Option<&Value> {
         .get("protocolVersion")
 }
 
-/// Why a GET stream ended.
-#[derive(Debug)]
-enum StreamEnd {
-    /// The server has no GET stream.
-    Unsupported,
-    /// The stream was open, and closed.
-    Closed,
+/// The place of the client in one SSE stream, over all its connections.
+#[derive(Default)]
+pub struct SseCursor {
+    /// The ID of the last event, after which the server can go on.
+    last_event_id: Option<String>,
+    /// How long the server wants the client to wait before it connects again.
+    retry: Arc<Mutex<Option<Duration>>>,
+    /// How many connections in a row brought no event.
+    fruitless: u32,
 }
 
-/// Keep the GET stream of the session connected, with exponential backoff.
+impl SseCursor {
+    /// Give the messages of `response` to `take`, until it returns true or
+    /// the response ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport error when the response breaks off.
+    pub async fn read(
+        &mut self,
+        response: Response,
+        mut take: impl FnMut(JSONRPCMessage) -> bool,
+    ) -> Result<()> {
+        // The parser drops a `retry` field that comes without data.
+        let mut fields = RetryFields {
+            line: Vec::new(),
+            retry: Arc::clone(&self.retry),
+        };
+        let bytes = response
+            .bytes_stream()
+            .inspect_ok(move |bytes| fields.read(bytes));
+        let mut events = pin!(bytes.eventsource());
+        while let Some(event) = events.next().await {
+            let event = event.map_err(|error| {
+                Error::Transport(format!("The response stream failed: {error}"))
+            })?;
+            self.fruitless = 0;
+            if !event.id.is_empty() {
+                self.last_event_id = Some(event.id);
+            }
+            if let Ok(message) = serde_json::from_str(&event.data)
+                && take(message)
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Connect again to a response stream that ended without its response.
+    ///
+    /// # Errors
+    ///
+    /// Returns `lost`, the way the stream ended, when the stream has no event
+    /// IDs, when the server refuses, or when nothing more arrives.
+    pub async fn resume(&mut self, connection: &Connection, lost: Error) -> Result<Response> {
+        while self.last_event_id.is_some() && self.fruitless < MAX_RESUMPTIONS {
+            self.wait().await;
+            // A lost connection and a server error can pass.
+            let Ok(response) = self.connect(connection).await else {
+                continue;
+            };
+            debug!("A resumed stream: HTTP {}", response.status());
+            if response.status().is_success() {
+                return Ok(response);
+            }
+            if response.status().is_client_error() {
+                break;
+            }
+        }
+        Err(lost)
+    }
+
+    /// Wait until the client may connect again: for the time that the server
+    /// set, and longer after each connection that brought no event.
+    async fn wait(&mut self) {
+        let retry = *self.retry.lock().expect("the retry time is not poisoned");
+        let backoff = RECONNECT_MIN
+            .saturating_mul(2_u32.saturating_pow(self.fruitless))
+            .min(RECONNECT_MAX);
+        let delay = match retry {
+            Some(retry) if self.fruitless == 0 => retry,
+            Some(retry) => retry.max(backoff),
+            None => backoff,
+        };
+        self.fruitless = self.fruitless.saturating_add(1);
+        sleep(delay).await;
+    }
+
+    /// Open a GET stream after the last event.
+    async fn connect(&self, connection: &Connection) -> Result<Response> {
+        let mut headers = connection.static_headers.clone();
+        let last_event_id = self.last_event_id.as_ref();
+        headers.extend(connection.session.stream_headers(last_event_id)?);
+        headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        connection.attach_bearer(&mut headers).await?;
+        connection
+            .client
+            .get(&connection.endpoint)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|error| Error::Transport(error.to_string()))
+    }
+}
+
+/// Reads the `retry` fields from the bytes of an SSE stream.
+struct RetryFields {
+    /// The start of the current line.
+    line: Vec<u8>,
+    /// The time of the last field.
+    retry: Arc<Mutex<Option<Duration>>>,
+}
+
+impl RetryFields {
+    /// Read the next bytes of the stream.
+    fn read(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            if matches!(byte, b'\r' | b'\n') {
+                if let Some(retry) = parse_retry(&self.line) {
+                    *self.retry.lock().expect("the retry time is not poisoned") = Some(retry);
+                }
+                self.line.clear();
+            } else if self.line.len() < RETRY_LINE {
+                self.line.push(*byte);
+            }
+        }
+    }
+}
+
+/// Parse a line with a `retry` field.
+fn parse_retry(line: &[u8]) -> Option<Duration> {
+    let value = str::from_utf8(line).ok()?.strip_prefix("retry:")?;
+    let millis = value.strip_prefix(' ').unwrap_or(value).parse().ok()?;
+    Some(Duration::from_millis(millis))
+}
+
+/// Keep the GET stream of the session connected.
 ///
 /// It waits until the server names a session, and connects again whenever the
-/// stream ends. The server replays the missed events after `Last-Event-ID`.
+/// stream ends, unless the server has no such stream.
 pub async fn run_event_stream(connection: &Connection) {
     connection.session.named.notified().await;
-    let mut backoff = RECONNECT_MIN;
+    let mut cursor = SseCursor::default();
     loop {
         let connected_at = Instant::now();
-        let end = read_event_stream(connection).await;
+        let end = match cursor.connect(connection).await {
+            Ok(response) if response.status() == StatusCode::METHOD_NOT_ALLOWED => return,
+            Ok(response) if response.status().is_success() => {
+                let forward = |message| {
+                    connection.forward(message);
+                    false
+                };
+                cursor.read(response, forward).await
+            }
+            Ok(response) => Err(Error::Transport(format!("HTTP {}", response.status()))),
+            Err(error) => Err(error),
+        };
         debug!("The GET stream ended: {end:?}");
-        if matches!(end, Ok(StreamEnd::Unsupported)) {
-            return;
-        }
-        // A stream that stayed up for a while resets the backoff.
+        // A quiet stream that stayed up for a while is no failure.
         if connected_at.elapsed() >= RECONNECT_MAX {
-            backoff = RECONNECT_MIN;
+            cursor.fruitless = 0;
         }
-        sleep(backoff).await;
-        backoff = (backoff * 2).min(RECONNECT_MAX);
+        cursor.wait().await;
     }
 }
 
-/// Connect the GET stream, and forward its messages until it ends.
-async fn read_event_stream(connection: &Connection) -> Result<StreamEnd> {
-    let mut headers = connection.static_headers.clone();
-    headers.extend(connection.session.stream_headers()?);
-    headers.insert(
-        header::ACCEPT,
-        HeaderValue::from_static("text/event-stream"),
-    );
-    connection.attach_bearer(&mut headers).await?;
-    let response = connection
-        .client
-        .get(&connection.endpoint)
-        .headers(headers)
-        .send()
-        .await
-        .map_err(|error| Error::Transport(error.to_string()))?;
-    let status = response.status();
-    if status == StatusCode::METHOD_NOT_ALLOWED {
-        return Ok(StreamEnd::Unsupported);
-    }
-    if !status.is_success() {
-        return Err(Error::Transport(format!("HTTP {status}")));
-    }
-    let mut events = Box::pin(response.bytes_stream().eventsource());
-    while let Some(event) = events.next().await {
-        let event = event.map_err(|error| Error::Transport(error.to_string()))?;
-        connection.session.record_event(event.id);
-        if let Ok(message) = serde_json::from_str::<JSONRPCMessage>(&event.data) {
-            connection.forward(message);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_fields_are_read_across_chunks_and_line_ends() {
+        let mut fields = RetryFields {
+            line: Vec::new(),
+            retry: Arc::default(),
+        };
+        for (chunk, retry) in [
+            ("retry: 50", None),
+            ("0\r\n\r\n", Some(500)),
+            ("data: retry: 7\n", Some(500)),
+            ("retry: soon\n", Some(500)),
+            ("retry:20\r", Some(20)),
+            ("retry: 99999999999999999999999999999999\n", Some(20)),
+        ] {
+            fields.read(chunk.as_bytes());
+            let read = *fields.retry.lock().unwrap();
+            assert_eq!(read, retry.map(Duration::from_millis), "{chunk:?}");
         }
     }
-    Ok(StreamEnd::Closed)
 }

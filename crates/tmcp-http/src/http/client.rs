@@ -38,7 +38,7 @@ use super::{
     catalog::ToolCatalog,
     headers::{cancelled_request, encode_header_value, mirrored_name},
     is_loopback_http_url,
-    legacy::client::{LegacySession, run_event_stream},
+    legacy::client::{LegacySession, SseCursor, run_event_stream},
 };
 use crate::{
     auth::{OAuth2Client, challenge::bearer_challenge, util::bearer_header},
@@ -180,7 +180,7 @@ struct InFlight {
     post: AbortHandle,
     /// Whether closing the POST is all that cancels the request: always in
     /// the modern era, and in the legacy era only before the POST starts.
-    /// The server of a running legacy request needs a notification.
+    /// The server of a running legacy request needs a notification too.
     abort_cancels: Arc<AtomicBool>,
 }
 
@@ -236,11 +236,11 @@ async fn dispatch(
             }
             JSONRPCMessage::Notification(notification) => {
                 if let Some(id) = cancelled_request(notification) {
-                    if let Some(request) = in_flight.remove(&id)
-                        && request.abort_cancels.load(Ordering::Acquire)
-                    {
+                    if let Some(request) = in_flight.remove(&id) {
                         request.post.abort();
-                        continue;
+                        if request.abort_cancels.load(Ordering::Acquire) {
+                            continue;
+                        }
                     }
                     // Only a legacy server knows the notification.
                     if !connection.session.is_initialized() {
@@ -489,8 +489,9 @@ impl Connection {
         Ok(Some(token))
     }
 
-    /// Deliver the messages of a successful response to `message`.
-    async fn receive(&self, message: &JSONRPCMessage, response: Response) -> Result<()> {
+    /// Deliver the messages of a successful response to `message`. A legacy
+    /// stream that ends before its response goes on with a GET.
+    async fn receive(&self, message: &JSONRPCMessage, mut response: Response) -> Result<()> {
         let JSONRPCMessage::Request(request) = message else {
             return Ok(());
         };
@@ -523,31 +524,30 @@ impl Connection {
             return Ok(());
         }
         let mut answered = false;
-        let mut events = Box::pin(response.bytes_stream().eventsource());
-        while let Some(event) = events.next().await {
-            let event = match event {
-                Ok(event) => event,
-                Err(error) if answered => {
-                    debug!("The response stream failed after its response: {error}");
+        let mut resumed = false;
+        let mut cursor = SseCursor::default();
+        loop {
+            // A server may take the GET for a standing stream, which it does
+            // not end after the response.
+            let take = |received| {
+                answered |= accept(received);
+                answered && resumed
+            };
+            let lost = match cursor.read(response, take).await {
+                end if answered => {
+                    debug!("The response stream ended after its response: {end:?}");
                     return Ok(());
                 }
-                Err(error) => {
-                    return Err(Error::Transport(format!(
-                        "The response stream failed: {error}"
-                    )));
-                }
+                Ok(()) => Error::Transport(
+                    "The server closed the response stream without a response".to_owned(),
+                ),
+                Err(error) => error,
             };
-            self.session.record_event(event.id);
-            if let Ok(received) = serde_json::from_str(&event.data) {
-                answered |= accept(received);
+            if modern_version(message).is_some() {
+                return Err(lost);
             }
-        }
-        if answered {
-            Ok(())
-        } else {
-            Err(Error::Transport(
-                "The server closed the response stream without a response".to_owned(),
-            ))
+            response = cursor.resume(self, lost).await?;
+            resumed = true;
         }
     }
 
