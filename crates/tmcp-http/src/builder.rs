@@ -91,12 +91,12 @@ impl HttpBuilder {
         }
     }
 
-    /// Set how often a silent modern response stream sends a keep-alive
-    /// comment. The default is 15 seconds.
+    /// Set how often a silent SSE stream sends a keep-alive comment. The
+    /// default is 15 seconds.
     ///
     /// The comments stop a proxy from closing a quiet stream. They also find
     /// a client that is gone without closing its connection, which cancels
-    /// its request.
+    /// its modern request.
     pub fn with_keep_alive(mut self, interval: Duration) -> Self {
         self.config.keep_alive = interval;
         self

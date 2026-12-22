@@ -23,7 +23,7 @@ use crate::{
     connection::ClientHandler,
     custom::{CustomRequest, check_payload},
     era::RequestContext,
-    legacy::{LegacyCtx, client::handle_server_request},
+    legacy::{LegacyCtx, client::handle_server_request, stream::RequestStream},
     request_handler::{
         DEFAULT_TIMEOUT_MS, NO_TIMEOUT_MS, RequestHandler, request_body, timeout_millis,
     },
@@ -428,6 +428,16 @@ impl ServerCtx {
         ctx.request_meta = None;
         ctx.held = None;
         ctx.input = None;
+        ctx
+    }
+
+    /// Send the messages of the current legacy request to `stream`.
+    pub(crate) fn with_request_stream(&self, stream: RequestStream) -> Self {
+        let mut ctx = self.clone();
+        if let ClientPeer::Remote { requests } = &mut ctx.peer {
+            *requests = requests.through(stream.clone());
+        }
+        ctx.scope.outlet = Outlet::Request(stream);
         ctx
     }
 

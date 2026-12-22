@@ -43,7 +43,7 @@ use crate::auth::server::AuthInfo;
 /// How long a silent request can take before its response becomes a stream.
 /// An error after this time cannot set the status of the response any more;
 /// without a limit, a client would see no sign of life from a long request.
-const RESPONSE_GRACE: Duration = Duration::from_secs(1);
+pub const RESPONSE_GRACE: Duration = Duration::from_secs(1);
 /// How many notifications of one request wait for its stream.
 const NOTIFICATION_BUFFER: usize = 256;
 
@@ -150,15 +150,24 @@ impl ModernRequests {
             () = sleep(RESPONSE_GRACE) => None,
         };
         let stream = sse_stream(first, notifications, response, guard);
-        (
-            [(
-                HeaderName::from_static("x-accel-buffering"),
-                HeaderValue::from_static("no"),
-            )],
-            Sse::new(stream).keep_alive(KeepAlive::new().interval(self.keep_alive)),
-        )
-            .into_response()
+        sse_response(stream, self.keep_alive)
     }
+}
+
+/// Return an SSE response with `events`, and a comment after each
+/// `keep_alive` without one.
+pub fn sse_response(
+    events: impl Stream<Item = StdResult<Event, Infallible>> + Send + 'static,
+    keep_alive: Duration,
+) -> Response {
+    (
+        [(
+            HeaderName::from_static("x-accel-buffering"),
+            HeaderValue::from_static("no"),
+        )],
+        Sse::new(events).keep_alive(KeepAlive::new().interval(keep_alive)),
+    )
+        .into_response()
 }
 
 /// Return the SSE stream of a request: its notifications in order, and its
@@ -343,7 +352,7 @@ fn json(status: StatusCode, response: JSONRPCResponse) -> Response {
 }
 
 /// Return the SSE event of one JSON-RPC message.
-fn event(message: &JSONRPCMessage) -> Event {
+pub fn event(message: &JSONRPCMessage) -> Event {
     Event::default().data(serde_json::to_string(message).expect("JSON-RPC messages encode"))
 }
 
