@@ -37,7 +37,7 @@ use crate::{
 /// sets another limit.
 const DEFAULT_INPUT_ROUNDS: usize = 32;
 
-/// Default no-op implementation of ClientHandler for unit type
+/// The handler of a client without callbacks.
 #[async_trait]
 impl ClientHandler for () {
     // All methods use default implementations
@@ -91,17 +91,14 @@ impl Client<()> {
 
     /// Answer the server with `handler`.
     ///
-    /// The handler receives callbacks when the server initiates requests:
-    /// - [`ClientHandler::create_message`] - LLM sampling requests (if
-    ///   capability enabled)
-    /// - [`ClientHandler::list_roots`] - Filesystem root discovery
-    /// - [`ClientHandler::elicit`] - User input requests
-    /// - [`ClientHandler::custom_request`] - Requests with methods outside the
-    ///   MCP schema
+    /// Declare the capability of each method that the handler implements, with
+    /// [`Self::with_capabilities`]:
+    /// - Sampling for [`ClientHandler::create_message`]
+    /// - Roots for [`ClientHandler::list_roots`]
+    /// - Elicitation for [`ClientHandler::elicit`]
     ///
-    /// Without a custom handler, the default `()` handler returns errors for
-    /// server-initiated requests, which is appropriate for clients that don't
-    /// need to respond to server callbacks.
+    /// [`ClientHandler::custom_request`] needs no capability. The default
+    /// handler, `()`, refuses every request.
     pub fn with_handler<C: ClientHandler>(self, handler: C) -> Client<C> {
         Client {
             requests: self.requests,
@@ -304,7 +301,7 @@ impl<C: ClientHandler + 'static> Client<C> {
         Ok(())
     }
 
-    /// List available tools with optional pagination
+    /// List available tools with optional pagination.
     pub async fn list_tools(
         &self,
         cursor: impl Into<Option<Cursor>> + Send,
@@ -330,7 +327,7 @@ impl<C: ClientHandler + 'static> Client<C> {
         ToolCall::new(self, name.into(), arguments)
     }
 
-    /// List available resources with optional pagination
+    /// List available resources with optional pagination.
     pub async fn list_resources(
         &self,
         cursor: impl Into<Option<Cursor>> + Send,
@@ -339,7 +336,7 @@ impl<C: ClientHandler + 'static> Client<C> {
             .await
     }
 
-    /// List resource templates with optional pagination
+    /// List resource templates with optional pagination.
     pub async fn list_resource_templates(
         &self,
         cursor: impl Into<Option<Cursor>> + Send,
@@ -348,13 +345,13 @@ impl<C: ClientHandler + 'static> Client<C> {
             .await
     }
 
-    /// Read a resource by URI
+    /// Read a resource by URI.
     pub async fn read_resource(&self, uri: impl Into<String> + Send) -> Result<ReadResourceResult> {
         self.request_with_input(ClientRequest::read_resource(uri), None)
             .await
     }
 
-    /// List available prompts with optional pagination
+    /// List available prompts with optional pagination.
     pub async fn list_prompts(
         &self,
         cursor: impl Into<Option<Cursor>> + Send,
@@ -363,7 +360,7 @@ impl<C: ClientHandler + 'static> Client<C> {
             .await
     }
 
-    /// Get a prompt by name with optional arguments
+    /// Get a prompt by name with optional arguments.
     pub async fn get_prompt(
         &self,
         name: impl Into<String> + Send,
@@ -373,7 +370,7 @@ impl<C: ClientHandler + 'static> Client<C> {
             .await
     }
 
-    /// Handle completion requests
+    /// Ask the server to complete the value of an argument.
     pub async fn complete(
         &self,
         reference: Reference,
@@ -384,7 +381,7 @@ impl<C: ClientHandler + 'static> Client<C> {
             .await
     }
 
-    /// Set the logging level
+    /// Ask for the log messages of `level` and above.
     ///
     /// A legacy connection sends `logging/setLevel`. A modern connection
     /// sets the log level of each later request instead, in its `_meta`.

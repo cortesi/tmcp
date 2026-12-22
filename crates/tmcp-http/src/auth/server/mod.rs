@@ -1,4 +1,5 @@
-//! Server-side OAuth 2.1 resource server support.
+//! The server side of OAuth 2.1: the validation of bearer tokens, and the
+//! metadata of the protected resource.
 
 use std::{
     collections::{HashMap, HashSet},

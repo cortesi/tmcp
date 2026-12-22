@@ -308,7 +308,7 @@ impl Error {
         }
     }
 
-    /// Create a ToolExecutionFailed error
+    /// Create a ToolExecutionFailed error.
     pub fn tool_execution_failed(tool: impl Into<String>, message: impl Into<String>) -> Self {
         Self::ToolExecutionFailed {
             tool: tool.into(),

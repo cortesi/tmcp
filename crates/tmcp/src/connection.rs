@@ -18,20 +18,20 @@ use crate::{
 /// The most values that one completion result carries.
 const MAX_COMPLETION_VALUES: usize = 100;
 
-/// Handler trait that client implementers must implement.
+/// How a client answers its server, and what it does with notifications.
 ///
-/// Each client connection will have its own instance of the implementation.
-/// All methods take `&self` to allow concurrent request handling.
-/// Implementations should use interior mutability (`Arc<Mutex<_>>`,
-/// `RwLock<_>`, etc.) for any mutable state.
+/// [`Client::with_handler`](crate::Client::with_handler) installs the one
+/// handler of a client. The methods take `&self`, because requests can run at
+/// the same time: keep mutable state in a [`Mutex`](std::sync::Mutex) or a
+/// similar type.
 #[async_trait]
 pub trait ClientHandler: Send + Sync {
-    /// Called after the initialization handshake completes.
+    /// Called when the connection is initialized.
     async fn on_connect(&self, _context: &ClientCtx) -> Result<()> {
         Ok(())
     }
 
-    /// Called when the connection is being closed
+    /// Called when the connection is being closed.
     async fn on_shutdown(&self, _context: &ClientCtx) -> Result<()> {
         Ok(())
     }
@@ -61,7 +61,7 @@ pub trait ClientHandler: Send + Sync {
         Err(Error::InvalidRequest("elicit not implemented".into()))
     }
 
-    /// Handle a notification sent from the server
+    /// Handle a notification sent from the server.
     ///
     /// The default implementation ignores the notification. Implementations
     /// can override this method to react to server-initiated notifications.
@@ -113,9 +113,8 @@ pub trait ClientHandler: Send + Sync {
     /// Dispatches a parsed server request to the appropriate handler method.
     ///
     /// The default implementation answers a ping, and calls the trait method
-    /// of each other request. You can override this to implement
-    /// global behaviors (middleware, logging) or to handle custom request
-    /// types before delegating to the default logic.
+    /// of each other request. An override replaces all of this, and cannot
+    /// call the default.
     async fn handle_request(
         &self,
         context: &ClientCtx,
@@ -134,18 +133,16 @@ pub trait ClientHandler: Send + Sync {
     }
 }
 
-/// Handler trait for implementing MCP servers.
+/// How a server answers its clients.
 ///
-/// This trait defines how a server responds to client requests. The factory
+/// The factory
 /// passed to [`crate::Server::new`] creates one handler for each stdio, stream,
 /// TCP, or Unix connection, and for each legacy HTTP session. All modern HTTP
 /// requests of a server share one handler, so do not keep the state of a client
 /// in it: key such state by the
 /// [`RequestPrincipal`](crate::RequestPrincipal) in [`ServerCtx::extensions`].
 ///
-/// # Default Behavior Philosophy
-///
-/// Methods follow a consistent default behavior pattern based on their purpose:
+/// # Defaults
 ///
 /// **Listing methods** return empty lists by default. Overriding one does not
 /// advertise it: declare the capability in [`describe`](Self::describe).
@@ -153,33 +150,25 @@ pub trait ClientHandler: Send + Sync {
 /// - [`list_resources`](Self::list_resources) → empty resource list
 /// - [`list_prompts`](Self::list_prompts) → empty prompt list
 ///
-/// **Dispatch methods** return errors by default. If a client requests
-/// something you haven't implemented, they get a clear error rather than silent
-/// failure:
+/// **Dispatch methods** return errors by default:
 /// - [`call_tool`](Self::call_tool) → `Error::ToolNotFound`
 /// - [`read_resource`](Self::read_resource) → `Error::ResourceNotFound`
 /// - [`get_prompt`](Self::get_prompt) → `Error::PromptNotFound`
 ///
-/// **Lifecycle methods** are no-ops by default, allowing you to hook into
-/// events only when needed:
+/// **Lifecycle methods** do nothing by default:
 /// - [`on_connect`](Self::on_connect), [`on_shutdown`](Self::on_shutdown)
 /// - [`notification`](Self::notification)
 ///
 /// # Concurrency
 ///
-/// All methods take `&self` to allow concurrent request handling from the same
-/// client. For mutable state, use interior mutability patterns like
-/// `Arc<Mutex<_>>` or `RwLock<_>`.
+/// The methods take `&self`, because requests can run at the same time: keep
+/// mutable state in a [`Mutex`](std::sync::Mutex) or a similar type.
 ///
-/// # Choosing Between Trait and Macro
+/// # The macro
 ///
-/// For simple servers with just tools, consider the
-/// [`#[mcp_server]`](crate::mcp_server) macro which generates the trait
-/// implementation automatically. Use this trait directly when you need:
-/// - A custom [`describe`](Self::describe) (capabilities that depend on the
-///   server's state)
-/// - Resources, prompts, or other MCP features beyond tools
-/// - Fine-grained control over error handling
+/// The [`mcp_server`](crate::mcp_server) macro implements this trait for a
+/// server of tools and resources, also with a `describe` of its own. Implement
+/// the trait by hand for the other methods, such as those of prompts.
 #[async_trait]
 pub trait ServerHandler: Send + Sync {
     /// Called once for each handler, before its first request and before
@@ -235,7 +224,7 @@ pub trait ServerHandler: Send + Sync {
     /// capabilities of the request that asks.
     async fn describe(&self, context: &ServerCtx) -> Result<ServerDescription>;
 
-    /// List available tools
+    /// List available tools.
     async fn list_tools(
         &self,
         _context: &ServerCtx,
@@ -258,7 +247,7 @@ pub trait ServerHandler: Send + Sync {
         Err(Error::ToolNotFound(name))
     }
 
-    /// List available resources
+    /// List available resources.
     async fn list_resources(
         &self,
         _context: &ServerCtx,
@@ -267,7 +256,7 @@ pub trait ServerHandler: Send + Sync {
         Ok(ListResourcesResult::new())
     }
 
-    /// List resource templates
+    /// List resource templates.
     async fn list_resource_templates(
         &self,
         _context: &ServerCtx,
@@ -276,12 +265,12 @@ pub trait ServerHandler: Send + Sync {
         Ok(ListResourceTemplatesResult::new())
     }
 
-    /// Read a resource
+    /// Read a resource.
     async fn read_resource(&self, _context: &ServerCtx, uri: String) -> Result<ReadResourceResult> {
         Err(Error::ResourceNotFound { uri })
     }
 
-    /// List available prompts
+    /// List available prompts.
     async fn list_prompts(
         &self,
         _context: &ServerCtx,
@@ -290,7 +279,7 @@ pub trait ServerHandler: Send + Sync {
         Ok(ListPromptsResult::new())
     }
 
-    /// Get a prompt
+    /// Get a prompt.
     async fn get_prompt(
         &self,
         _context: &ServerCtx,
@@ -378,7 +367,7 @@ pub trait ServerHandler: Send + Sync {
         }
     }
 
-    /// Handle a notification sent from the client
+    /// Handle a notification sent from the client.
     ///
     /// The default implementation ignores the notification. Servers can
     /// override this to react to client-initiated notifications such as
@@ -449,9 +438,9 @@ pub trait ServerHandler: Send + Sync {
     /// The default implementation answers `ping` and `logging/setLevel`: the
     /// connection keeps the level and filters its log messages by it. For
     /// each other request it calls the trait method. The context carries the
-    /// progress token and the other `_meta` fields of the request. You can
-    /// override this to implement global behaviors (middleware, logging) or to
-    /// handle custom request types before delegating to the default logic.
+    /// progress token and the other `_meta` fields of the request. An override
+    /// replaces all of this, and cannot call the default. Custom methods go to
+    /// [`Self::custom_request`].
     async fn handle_request(
         &self,
         context: &ServerCtx,

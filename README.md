@@ -510,7 +510,7 @@ let server = Server::new(WeatherServer::default)
 
 | Crate         | Content                                                                         |
 | ------------- | ------------------------------------------------------------------------------- |
-| `tmcp`        | Clients, servers, and the stream transports. It re-exports the two crates below. |
+| `tmcp`        | Clients, servers, and local transports. It re-exports the next two crates.       |
 | `tmcp-core`   | The protocol types, without a runtime. It compiles for `wasm32-unknown-unknown`. |
 | `tmcp-macros` | The macros. Use them through `tmcp`.                                            |
 | `tmcp-http`   | The HTTP transport, and OAuth.                                                  |

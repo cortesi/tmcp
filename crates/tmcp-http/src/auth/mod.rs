@@ -47,7 +47,6 @@ mod discovery;
 mod oauth_client;
 /// Client metadata and dynamic registration.
 mod registration;
-/// OAuth 2.1 resource-server support for tmcp servers.
 pub mod server;
 /// Shared URL, header, and HTTP helpers for OAuth components.
 pub(crate) mod util;

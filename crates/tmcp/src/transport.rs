@@ -44,13 +44,13 @@ pub struct IncomingMessage {
     pub extensions: Extensions,
 }
 
-/// Transport trait for different connection types
+/// Transport trait for different connection types.
 #[async_trait]
 pub trait Transport: Send + Sync {
-    /// Connect to the transport
+    /// Connect to the transport.
     async fn connect(&mut self) -> Result<()>;
 
-    /// Get a framed stream for reading/writing JSON-RPC messages
+    /// Get a framed stream for reading/writing JSON-RPC messages.
     fn framed(self: Box<Self>) -> Result<Box<dyn TransportStream>>;
 
     /// Return the address of the peer: "stdio" for a stdio connection, the
@@ -61,7 +61,7 @@ pub trait Transport: Send + Sync {
     }
 }
 
-/// Trait for a bidirectional stream of JSON-RPC messages
+/// Trait for a bidirectional stream of JSON-RPC messages.
 pub trait TransportStream:
     Stream<Item = Result<IncomingMessage>> + Sink<JSONRPCMessage, Error = Error> + Send + Unpin
 {
@@ -231,7 +231,7 @@ impl Transport for StdioTransport {
     }
 }
 
-/// TCP client transport for outgoing network connections
+/// TCP client transport for outgoing network connections.
 pub struct TcpClientTransport {
     /// Remote address to connect to.
     addr: String,
@@ -249,7 +249,7 @@ impl TcpClientTransport {
     }
 }
 
-/// Wrapper to turn any AsyncRead + AsyncWrite stream into a Transport
+/// Wrapper to turn any AsyncRead + AsyncWrite stream into a Transport.
 pub struct StreamTransport<S> {
     /// Underlying stream used for framed JSON-RPC I/O.
     stream: Option<S>,
@@ -314,7 +314,6 @@ where
     }
 }
 
-// Convenience implementation for TcpStream
 #[cfg(test)]
 pub use test_transport::TestTransport;
 
@@ -332,14 +331,14 @@ pub mod test_transport {
 
     use super::*;
 
-    /// Test transport for unit testing
+    /// Test transport for unit testing.
     pub struct TestTransport {
         sender: mpsc::UnboundedSender<JSONRPCMessage>,
         receiver: mpsc::UnboundedReceiver<JSONRPCMessage>,
     }
 
     impl TestTransport {
-        /// Create a pair of connected test transports
+        /// Create a pair of connected test transports.
         pub fn create_pair() -> (Box<dyn Transport>, Box<dyn Transport>) {
             let (tx1, rx1) = mpsc::unbounded_channel();
             let (tx2, rx2) = mpsc::unbounded_channel();

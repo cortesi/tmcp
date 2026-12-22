@@ -129,8 +129,8 @@ impl TaskStore {
         self
     }
 
-    /// Run `work` as a task of the request of `ctx`, and return the task
-    /// handle that answers the request.
+    /// Run `work` as a task of the request of `ctx`, and return the
+    /// [`Task`] that answers the request.
     ///
     /// The task exists before this returns, so a `tasks/get` for it succeeds
     /// at once. The work runs in the background, and its outcome is the

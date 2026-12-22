@@ -1,102 +1,70 @@
 //! # tmcp
 //!
-//! A complete Rust implementation of the Model Context Protocol (MCP),
-//! providing both client and server capabilities for building AI-integrated
-//! applications.
+//! Clients and servers for the Model Context Protocol (MCP), on Tokio. They
+//! speak the versions 2026-07-28, 2025-11-25, and 2025-06-18:
+//! [`schema::SupportedProtocolVersions`] selects from these.
 //!
-//! ## Overview
+//! # Servers
 //!
-//! tmcp offers an ergonomic API for implementing MCP servers and clients with
-//! support for tools, resources, and prompts. The library uses async/await
-//! patterns with Tokio and provides procedural macros to eliminate boilerplate.
-//!
-//! ## Features
-//!
-//! - **Derive Macros**: Simple `#[mcp_server]` attribute for automatic
-//!   implementation
-//! - **Multiple Transports**: TCP, HTTP (with SSE), and stdio support
-//! - **Type Safety**: Strongly typed protocol messages with serde
-//! - **Async-First**: Built on Tokio for high-performance async I/O
-//!
-//! ## Transport Options
-//!
-//! - **TCP**: `server.serve_tcp("127.0.0.1:3000")`
-//! - **Stdio**: `server.serve_stdio()` for subprocess integration
-//! - **HTTP**: the `tmcp-http` crate, which also adds OAuth
-//!
-//! ## Crates
-//!
-//! The crates have no features. `tmcp-core` holds the protocol types:
-//! [`schema`], [`Arguments`], [`Error`], and the [`McpApi`] snapshots. It has
-//! no runtime and compiles for `wasm32-unknown-unknown`. This crate builds the
-//! Tokio clients, servers, connections, and transports on it, and re-exports
-//! it. `tmcp-http` adds the streamable HTTP transport and OAuth.
-//!
-//! ## Building Servers: Macro vs Trait
-//!
-//! tmcp provides two approaches for implementing MCP servers:
-//!
-//! ### The `#[mcp_server]` Macro
-//!
-//! Best for servers that primarily expose derived tools and optionally forward
-//! resource handling to dynamic methods. The macro automatically:
-//! - Generates [`ServerHandler`] trait implementation
-//! - Derives tool schemas from function signatures using `schemars`
-//! - Registers tools in `list_tools` and routes calls in `call_tool`
-//! - Forwards resource protocol methods configured with `resources_fn`,
-//!   `read_resource_fn`, or `resource_templates_fn`
-//! - Provides sensible defaults for `initialize`
+//! A server is a type that implements [`ServerHandler`]. The [`mcp_server`]
+//! macro writes this implementation from the methods with `#[tool]`:
 //!
 //! ```ignore
-//! use schemars::JsonSchema;
-//! use serde::Deserialize;
-//! use tmcp::{mcp_server, schema::CallToolResult, tool, ServerCtx, ToolResult};
+//! use tmcp::{Result, Server, ToolResult, mcp_server, schema::CallToolResult, tool, tool_params};
 //!
-//! #[derive(Debug, Deserialize, JsonSchema)]
+//! struct Greeter;
+//!
+//! #[tool_params]
 //! struct GreetParams {
+//!     /// The name of the person.
 //!     name: String,
 //! }
 //!
 //! #[mcp_server]
-//! impl MyServer {
+//! /// Greets people by name.
+//! impl Greeter {
+//!     /// Greet a person.
 //!     #[tool]
-//!     async fn greet(&self, _ctx: &ServerCtx, params: GreetParams) -> ToolResult {
-//!         Ok(CallToolResult::new().with_text_content(format!(
-//!             "Hello, {}!",
-//!             params.name
-//!         )))
+//!     async fn greet(&self, params: GreetParams) -> ToolResult {
+//!         Ok(CallToolResult::new().with_text_content(format!("Hello, {}!", params.name)))
 //!     }
+//! }
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<()> {
+//!     Server::new(|| Greeter).serve_stdio().await
 //! }
 //! ```
 //!
-//! ### The [`ServerHandler`] Trait
+//! The arguments of the macro forward resources and other parts of the protocol
+//! to methods of the server. Implement [`ServerHandler`] by hand for the parts
+//! that the macro does not cover, such as prompts.
+//! [`delegate_server_handler`] combines the two: an implementation by hand
+//! forwards the methods that it leaves out to an inner handler.
 //!
-//! Use the trait directly when you need:
-//! - **Custom initialization**: Validate clients, negotiate capabilities, or
-//!   reject connections
-//! - **Prompts or uncommon protocol hooks**: Full access to MCP features beyond
-//!   tools and resources
-//! - **Fine-grained error handling**: Custom error responses and logging
+//! # Clients
 //!
-//! ```ignore
-//! use tmcp::{ServerHandler, ServerCtx, Result};
-//! use async_trait::async_trait;
+//! [`Client`] connects to a server and calls it. Each connect method
+//! initializes the connection, except those whose name ends in `raw` and
+//! [`Client::connect`]. A [`ClientHandler`] answers the server when it asks for
+//! input.
 //!
-//! struct MyServer;
+//! # Transports
 //!
-//! #[async_trait]
-//! impl ServerHandler for MyServer {
-//!     async fn describe(&self, ctx: &ServerCtx) -> Result<ServerDescription> {
-//!         // Capabilities, server information, and instructions
-//!     }
+//! | Transport | Server | Client |
+//! | --- | --- | --- |
+//! | Standard input and output | [`Server::serve_stdio`] | [`Client::connect_process`], [`Client::connect_stdio`] |
+//! | TCP | [`Server::serve_tcp`] | [`Client::connect_tcp`] |
+//! | Unix socket | `Server::serve_unix` | `Client::connect_unix` |
+//! | Any byte stream | [`Server::serve_stream`] | [`Client::connect_stream`] |
+//! | HTTP, with OAuth | The `tmcp-http` crate | The `tmcp-http` crate |
 //!
-//!     async fn list_tools(&self, ctx: &ServerCtx, ...) -> Result<ListToolsResult> {
-//!         // Dynamic tool registration
-//!     }
-//! }
-//! ```
+//! # Crates
 //!
-//! See [`ServerHandler`] documentation for the default behavior philosophy.
+//! `tmcp-core` holds the protocol types: [`schema`], [`Arguments`], [`Error`],
+//! and the [`McpApi`] snapshots. It has no runtime, and compiles for
+//! `wasm32-unknown-unknown`. `tmcp-macros` holds the macros. This crate
+//! re-exports both. No crate has Cargo features.
 
 #![warn(missing_docs)]
 
@@ -120,7 +88,6 @@ mod custom;
 mod era;
 /// JSON-RPC message definitions.
 mod jsonrpc;
-/// Operations of the legacy era only.
 pub mod legacy;
 /// Inspection of MCP APIs from server handlers and connected clients.
 mod mcp_api_inspect;
@@ -130,7 +97,6 @@ mod request_handler;
 mod server;
 /// The in-memory store of the Tasks extension.
 mod tasks;
-/// Test utilities for building tmcp integration tests.
 pub mod testutils;
 /// Tool registration and progressive discovery support.
 mod toolset;

@@ -56,7 +56,7 @@ pub struct HttpBuilder {
     server: Server,
     /// Public endpoint path where MCP is served.
     endpoint_path: String,
-    /// Transformation applied to the MCP routes after state is attached.
+    /// The middleware around the MCP routes.
     middleware: Option<Box<dyn FnOnce(Router) -> Router + Send>>,
     /// Additional routes merged outside the middleware scope.
     routes: Option<Router>,
@@ -115,7 +115,8 @@ impl HttpBuilder {
         self
     }
 
-    /// Wrap the MCP routes in middleware after state has been attached.
+    /// Wrap the MCP routes in `middleware`. A later call wraps the middleware
+    /// of the earlier ones.
     pub fn with_middleware<G>(mut self, middleware: G) -> Self
     where
         G: FnOnce(Router) -> Router + Send + 'static,

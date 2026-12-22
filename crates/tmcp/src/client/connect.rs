@@ -29,11 +29,8 @@ use crate::{
 /// it treats the server as legacy.
 pub const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Handle to an MCP server spawned as a subprocess.
-///
-/// Returned by [`Client::connect_process`] or [`Client::connect_child`] after
-/// successfully initializing an MCP server. Contains the process handle for
-/// lifecycle management and the server's initialization response.
+/// A server that runs as a child process, from [`Client::connect_process`] or
+/// [`Client::connect_child`].
 pub struct SpawnedServer {
     /// The spawned server process.
     ///
@@ -366,14 +363,8 @@ impl<C: ClientHandler + 'static> Client<C> {
         ))
     }
 
-    /// Connect to a TCP server and initialize the connection
-    ///
-    /// This is a convenience method that creates a TCP transport,
-    /// connects to the server, and performs the initialization handshake.
-    ///
-    /// # Arguments
-    /// * `addr` - Server address in the format "host:port" (e.g.,
-    ///   "localhost:3000", "127.0.0.1:8080")
+    /// Connect to the TCP server at `addr`, such as `localhost:3000`, and
+    /// initialize the connection.
     pub async fn connect_tcp(&mut self, addr: impl Into<String>) -> Result<ServerDescription> {
         let transport = Box::new(TcpClientTransport::new(addr));
         self.connect(transport).await?;
@@ -389,25 +380,20 @@ impl<C: ClientHandler + 'static> Client<C> {
         self.init().await
     }
 
-    /// Connect via stdio and initialize the connection
+    /// Connect to the server that started this process, over standard input and
+    /// output, and initialize the connection.
     ///
-    /// This is a convenience method that creates a stdio transport,
-    /// connects to the server, and performs the initialization handshake.
+    /// [`Self::connect_process`] starts a server and connects to it.
     pub async fn connect_stdio(&mut self) -> Result<ServerDescription> {
         let transport = Box::new(StdioTransport);
         self.connect(transport).await?;
         self.init().await
     }
 
-    /// Connect using generic AsyncRead and AsyncWrite streams and initialize
-    /// the connection.
+    /// Connect over a pair of byte streams, such as the two halves of a socket,
+    /// and initialize the connection.
     ///
-    /// This method allows you to connect to a server using any pair of
-    /// AsyncRead and AsyncWrite streams, such as process stdio, pipes,
-    /// or custom implementations.
-    ///
-    /// Use [`connect_stream_raw`](Self::connect_stream_raw) if you need to
-    /// control initialization manually.
+    /// [`Self::connect_stream_raw`] leaves out the initialization.
     pub async fn connect_stream<R, W>(&mut self, reader: R, writer: W) -> Result<ServerDescription>
     where
         R: AsyncRead + Send + Sync + Unpin + 'static,
@@ -417,11 +403,8 @@ impl<C: ClientHandler + 'static> Client<C> {
         self.init().await
     }
 
-    /// Connect using generic AsyncRead and AsyncWrite streams without
-    /// initialization.
-    ///
-    /// This method establishes a transport connection but does not perform the
-    /// MCP initialization handshake.
+    /// Connect over a pair of byte streams, without the initialization. Call
+    /// [`Self::init`] next.
     pub async fn connect_stream_raw<R, W>(&mut self, reader: R, writer: W) -> Result<()>
     where
         R: AsyncRead + Send + Sync + Unpin + 'static,
@@ -509,18 +492,10 @@ impl<C: ClientHandler + 'static> Client<C> {
         }
     }
 
-    /// Spawn a process and connect to it via its stdin/stdout without
-    /// initialization.
+    /// Spawn a process, and connect to it over its standard input and output,
+    /// without the initialization. Call [`Self::init`] next.
     ///
-    /// This method spawns a new process and establishes an MCP connection
-    /// through its standard input and output streams.
-    ///
-    /// # Arguments
-    /// * `command` - A configured tokio::process::Command ready to be spawned
-    ///
-    /// # Returns
-    /// Returns the spawned Child process handle, allowing you to manage the
-    /// process lifecycle (e.g., wait for completion, kill it, etc.)
+    /// Returns the process.
     pub async fn connect_process_raw(&mut self, mut command: Command) -> Result<Child> {
         let process = self.spawn_attached(&mut command).await?;
         Ok(process.release())

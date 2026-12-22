@@ -56,9 +56,9 @@ pub enum ClientRequest {
         #[serde(rename = "ref")]
         /// Reference for the completion request.
         reference: Reference,
-        /// The argument's information
+        /// The argument's information.
         argument: ArgumentInfo,
-        /// Additional context for the completion request
+        /// Additional context for the completion request.
         #[serde(skip_serializing_if = "Option::is_none")]
         context: Option<CompleteContext>,
         /// Request metadata reserved by the protocol.
@@ -228,12 +228,12 @@ pub enum ClientRequest {
 }
 
 impl ClientRequest {
-    /// Create a new Discover request
+    /// Create a new Discover request.
     pub fn discover() -> Self {
         Self::Discover { _meta: None }
     }
 
-    /// Create a new SubscriptionsListen request
+    /// Create a new SubscriptionsListen request.
     pub fn subscriptions_listen(notifications: SubscriptionFilter) -> Self {
         Self::SubscriptionsListen {
             notifications,
@@ -241,12 +241,12 @@ impl ClientRequest {
         }
     }
 
-    /// Create a new Ping request
+    /// Create a new Ping request.
     pub fn ping() -> Self {
         Self::Ping { _meta: None }
     }
 
-    /// Create a new Initialize request
+    /// Create a new Initialize request.
     pub fn initialize(
         protocol_version: ProtocolVersion,
         capabilities: ClientCapabilities,
@@ -260,7 +260,7 @@ impl ClientRequest {
         }
     }
 
-    /// Create a new Complete request
+    /// Create a new Complete request.
     pub fn complete(
         reference: Reference,
         argument: ArgumentInfo,
@@ -274,12 +274,12 @@ impl ClientRequest {
         }
     }
 
-    /// Create a new SetLevel request
+    /// Create a new SetLevel request.
     pub fn set_level(level: LoggingLevel) -> Self {
         Self::SetLevel { level, _meta: None }
     }
 
-    /// Create a new GetPrompt request
+    /// Create a new GetPrompt request.
     pub fn get_prompt(name: impl Into<String>, arguments: Option<HashMap<String, String>>) -> Self {
         Self::GetPrompt {
             name: name.into(),
@@ -290,7 +290,7 @@ impl ClientRequest {
         }
     }
 
-    /// Create a new ListPrompts request
+    /// Create a new ListPrompts request.
     pub fn list_prompts(cursor: Option<Cursor>) -> Self {
         Self::ListPrompts {
             cursor,
@@ -298,7 +298,7 @@ impl ClientRequest {
         }
     }
 
-    /// Create a new ListResources request
+    /// Create a new ListResources request.
     pub fn list_resources(cursor: Option<Cursor>) -> Self {
         Self::ListResources {
             cursor,
@@ -306,7 +306,7 @@ impl ClientRequest {
         }
     }
 
-    /// Create a new ListResourceTemplates request
+    /// Create a new ListResourceTemplates request.
     pub fn list_resource_templates(cursor: Option<Cursor>) -> Self {
         Self::ListResourceTemplates {
             cursor,
@@ -314,7 +314,7 @@ impl ClientRequest {
         }
     }
 
-    /// Create a new ReadResource request
+    /// Create a new ReadResource request.
     pub fn read_resource(uri: impl Into<String>) -> Self {
         Self::ReadResource {
             uri: uri.into(),
@@ -324,7 +324,7 @@ impl ClientRequest {
         }
     }
 
-    /// Create a new Subscribe request
+    /// Create a new Subscribe request.
     pub fn subscribe(uri: impl Into<String>) -> Self {
         Self::Subscribe {
             uri: uri.into(),
@@ -332,7 +332,7 @@ impl ClientRequest {
         }
     }
 
-    /// Create a new Unsubscribe request
+    /// Create a new Unsubscribe request.
     pub fn unsubscribe(uri: impl Into<String>) -> Self {
         Self::Unsubscribe {
             uri: uri.into(),
@@ -340,7 +340,7 @@ impl ClientRequest {
         }
     }
 
-    /// Create a new CallTool request
+    /// Create a new CallTool request.
     pub fn call_tool(name: impl Into<String>, arguments: Option<Arguments>) -> Self {
         Self::CallTool {
             name: name.into(),
@@ -372,7 +372,7 @@ impl ClientRequest {
         }
     }
 
-    /// Create a new ListTools request
+    /// Create a new ListTools request.
     pub fn list_tools(cursor: Option<Cursor>) -> Self {
         Self::ListTools {
             cursor,
@@ -380,7 +380,7 @@ impl ClientRequest {
         }
     }
 
-    /// Create a new GetTask request
+    /// Create a new GetTask request.
     pub fn get_task(task_id: impl Into<String>) -> Self {
         Self::GetTask {
             task_id: task_id.into(),
@@ -388,7 +388,7 @@ impl ClientRequest {
         }
     }
 
-    /// Create a new UpdateTask request
+    /// Create a new UpdateTask request.
     pub fn update_task(task_id: impl Into<String>, input_responses: InputResponses) -> Self {
         Self::UpdateTask {
             task_id: task_id.into(),
@@ -397,7 +397,7 @@ impl ClientRequest {
         }
     }
 
-    /// Create a new CancelTask request
+    /// Create a new CancelTask request.
     pub fn cancel_task(task_id: impl Into<String>) -> Self {
         Self::CancelTask {
             task_id: task_id.into(),
@@ -476,7 +476,7 @@ impl ClientRequest {
         }
     }
 
-    /// Get the method name for this request
+    /// Get the method name for this request.
     pub fn method(&self) -> &'static str {
         match self {
             Self::Discover { .. } => "server/discover",
@@ -501,7 +501,7 @@ impl ClientRequest {
     }
 }
 
-/// Notifications sent from the client to the server
+/// Notifications sent from the client to the server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method")]
 pub enum ClientNotification {
@@ -570,7 +570,7 @@ pub enum ClientNotification {
 }
 
 impl ClientNotification {
-    /// Create a new Cancelled notification
+    /// Create a new Cancelled notification.
     pub fn cancelled(request_id: Option<RequestId>, reason: Option<String>) -> Self {
         Self::Cancelled {
             request_id,
@@ -579,7 +579,7 @@ impl ClientNotification {
         }
     }
 
-    /// Create a new Progress notification
+    /// Create a new Progress notification.
     pub fn progress(
         progress_token: ProgressToken,
         progress: f64,
@@ -595,18 +595,18 @@ impl ClientNotification {
         }
     }
 
-    /// Create a new Initialized notification
+    /// Create a new Initialized notification.
     pub fn initialized() -> Self {
         Self::Initialized { _meta: None }
     }
 
-    /// Create a new RootsListChanged notification
+    /// Create a new RootsListChanged notification.
     pub fn roots_list_changed() -> Self {
         Self::RootsListChanged { _meta: None }
     }
 }
 
-/// Requests sent from the server to the client
+/// Requests sent from the server to the client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method")]
 pub enum ServerRequest {
@@ -641,27 +641,27 @@ pub enum ServerRequest {
 }
 
 impl ServerRequest {
-    /// Create a new Ping request
+    /// Create a new Ping request.
     pub fn ping() -> Self {
         Self::Ping { _meta: None }
     }
 
-    /// Create a new CreateMessage request
+    /// Create a new CreateMessage request.
     pub fn create_message(params: CreateMessageParams) -> Self {
         Self::CreateMessage(Box::new(params))
     }
 
-    /// Create a new ListRoots request
+    /// Create a new ListRoots request.
     pub fn list_roots() -> Self {
         Self::ListRoots { _meta: None }
     }
 
-    /// Create a new Elicit request
+    /// Create a new Elicit request.
     pub fn elicit(params: ElicitRequestParams) -> Self {
         Self::Elicit(Box::new(params))
     }
 
-    /// Get the method name for this request
+    /// Get the method name for this request.
     pub fn method(&self) -> &'static str {
         match self {
             Self::Ping { .. } => "ping",
@@ -672,7 +672,7 @@ impl ServerRequest {
     }
 }
 
-/// Notifications sent from the server to the client
+/// Notifications sent from the server to the client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method")]
 pub enum ServerNotification {
@@ -808,7 +808,7 @@ pub enum ServerNotification {
 }
 
 impl ServerNotification {
-    /// Create a new Cancelled notification
+    /// Create a new Cancelled notification.
     pub fn cancelled(request_id: Option<RequestId>, reason: Option<String>) -> Self {
         Self::Cancelled {
             request_id,
@@ -817,7 +817,7 @@ impl ServerNotification {
         }
     }
 
-    /// Create a new Progress notification
+    /// Create a new Progress notification.
     pub fn progress(
         progress_token: ProgressToken,
         progress: f64,
@@ -833,7 +833,7 @@ impl ServerNotification {
         }
     }
 
-    /// Create a new LoggingMessage notification
+    /// Create a new LoggingMessage notification.
     pub fn logging_message(level: LoggingLevel, logger: Option<String>, data: Value) -> Self {
         Self::LoggingMessage {
             level,
@@ -843,7 +843,7 @@ impl ServerNotification {
         }
     }
 
-    /// Create a new ResourceUpdated notification
+    /// Create a new ResourceUpdated notification.
     pub fn resource_updated(uri: impl Into<String>) -> Self {
         Self::ResourceUpdated {
             uri: uri.into(),
@@ -851,29 +851,29 @@ impl ServerNotification {
         }
     }
 
-    /// Create a new ResourceListChanged notification
+    /// Create a new ResourceListChanged notification.
     pub fn resource_list_changed() -> Self {
         Self::ResourceListChanged { _meta: None }
     }
 
-    /// Create a new ToolListChanged notification
+    /// Create a new ToolListChanged notification.
     pub fn tool_list_changed() -> Self {
         Self::ToolListChanged { _meta: None }
     }
 
-    /// Create a new PromptListChanged notification
+    /// Create a new PromptListChanged notification.
     pub fn prompt_list_changed() -> Self {
         Self::PromptListChanged { _meta: None }
     }
 
-    /// Create a new ElicitationComplete notification
+    /// Create a new ElicitationComplete notification.
     pub fn elicitation_complete(elicitation_id: impl Into<String>) -> Self {
         Self::ElicitationComplete {
             elicitation_id: elicitation_id.into(),
         }
     }
 
-    /// Create a new TaskStatus notification
+    /// Create a new TaskStatus notification.
     pub fn task_status(task: Task) -> Self {
         Self::TaskStatus { params: task }
     }

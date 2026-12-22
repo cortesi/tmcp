@@ -104,18 +104,18 @@ pub struct CompleteContext {
 }
 
 impl CompleteContext {
-    /// Create a new CompleteContext with no arguments
+    /// Create a new CompleteContext with no arguments.
     pub fn new() -> Self {
         Self { arguments: None }
     }
 
-    /// Set the arguments, replacing any existing ones
+    /// Set the arguments, replacing any existing ones.
     pub fn with_arguments(mut self, arguments: HashMap<String, String>) -> Self {
         self.arguments = Some(arguments);
         self
     }
 
-    /// Add a single argument to the context
+    /// Add a single argument to the context.
     pub fn add_argument(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         let arguments = self.arguments.get_or_insert_with(HashMap::new);
         arguments.insert(key.into(), value.into());

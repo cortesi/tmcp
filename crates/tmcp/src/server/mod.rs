@@ -46,7 +46,7 @@ pub type NotificationFanout = Box<dyn Fn(&ServerNotification) + Send + Sync>;
 /// Creates the handler of a connection or an endpoint.
 type HandlerFactory = Arc<dyn Fn() -> Arc<dyn ServerHandler> + Send + Sync>;
 
-/// MCP Server implementation
+/// An MCP server: a factory of handlers, and the settings that they share.
 ///
 /// A clone shares the handler factory, so each transport can serve many
 /// connections from one configured server.
@@ -151,9 +151,7 @@ impl Server {
         (self.connection_factory)()
     }
 
-    /// Serve a single connection using the provided transport
-    /// This is a convenience method that starts the server and waits for
-    /// completion
+    /// Serve a single connection over `transport` until it ends.
     pub(crate) async fn serve(self, transport: Box<dyn Transport>) -> Result<()> {
         ServerHandle::from_transport(self, transport)
             .await?
@@ -161,9 +159,7 @@ impl Server {
             .await
     }
 
-    /// Serve connections from stdin/stdout.
-    ///
-    /// This is a convenience method for the common stdio use case.
+    /// Serve one connection over standard input and output, until it ends.
     ///
     /// `stdout` is reserved for JSON-RPC traffic while this server is running.
     /// Do not print human logs to `stdout` or install a tracing/logging
@@ -174,18 +170,14 @@ impl Server {
         self.serve(transport).await
     }
 
-    /// Serve connections from stdin/stdout using an internal Tokio runtime.
-    ///
-    /// This is a convenience for binaries that aren't already running within a
-    /// Tokio runtime.
+    /// Run [`Self::serve_stdio`] on a Tokio runtime of its own, for a program
+    /// without one.
     pub fn serve_stdio_blocking(self) -> Result<()> {
         let rt = Builder::new_multi_thread().enable_all().build()?;
         rt.block_on(self.serve_stdio())
     }
 
-    /// Serve using generic AsyncRead and AsyncWrite streams
-    /// This is a convenience method that creates a StreamTransport from the
-    /// provided streams
+    /// Serve one connection over a pair of byte streams, until it ends.
     pub async fn serve_stream<R, W>(self, reader: R, writer: W) -> Result<()>
     where
         R: AsyncRead + Send + Sync + Unpin + 'static,
@@ -196,23 +188,22 @@ impl Server {
         self.serve(transport).await
     }
 
-    /// Serve TCP connections by accepting them in a loop
+    /// Serve the TCP connections on `addr`.
     ///
     /// Each connection gets a handler of its own. The returned
-    /// [`ListenerHandle`] stops the loop. The open connections continue until
-    /// they complete or their clients disconnect.
+    /// [`ListenerHandle`] stops the listener. The open connections continue
+    /// until they complete or their clients disconnect.
     pub async fn serve_tcp(self, addr: impl ToSocketAddrs) -> Result<ListenerHandle<SocketAddr>> {
         listener::serve_tcp(self, addr).await
     }
 
-    /// Serve Unix domain socket connections at `path` by accepting them in a
-    /// loop.
+    /// Serve the connections on a Unix domain socket at `path`.
     ///
     /// The server binds a new socket file at `path`, which must not exist, and
     /// gives it mode 0600, so that only its owner can connect. A socket in a
     /// directory that only the owner can enter closes the window between the
     /// bind and the mode change. The returned [`ListenerHandle`] stops the
-    /// loop and removes the socket file.
+    /// listener and removes the socket file.
     #[cfg(unix)]
     pub async fn serve_unix(self, path: impl AsRef<Path>) -> Result<ListenerHandle<PathBuf>> {
         listener::serve_unix(self, path.as_ref()).await
@@ -248,8 +239,8 @@ impl Drop for ServerHandle {
 }
 
 impl ServerHandle {
-    /// Create a ServerHandle from a transport
-    /// This allows using any transport implementation
+    /// Serve one connection of `server` over `transport`, and return its
+    /// handle.
     pub async fn from_transport(server: Server, transport: Box<dyn Transport>) -> Result<Self> {
         let connection = Connection::open(&server, transport).await?;
         let shared = connection.shared();
@@ -302,9 +293,8 @@ impl ServerHandle {
         self.endpoint_path = Some(endpoint_path);
     }
 
-    /// Create a ServerHandle using generic AsyncRead and AsyncWrite streams
-    /// This is a convenience method that creates a StreamTransport from the
-    /// provided streams
+    /// Serve one connection of `server` over a pair of byte streams, and return
+    /// its handle.
     pub async fn from_stream<R, W>(server: Server, reader: R, writer: W) -> Result<Self>
     where
         R: AsyncRead + Send + Sync + Unpin + 'static,
