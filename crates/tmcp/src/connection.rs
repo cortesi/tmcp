@@ -2,17 +2,15 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use serde::Serialize;
-use tracing::info;
 
 use crate::{
     Error, Result, ToolError,
     context::{ClientCtx, ServerCtx},
     custom::CUSTOM_PAYLOAD_LIMIT,
     schema::{
-        self, CallToolResponse, ClientRequest, Cursor, ElicitRequestParams, ElicitResult,
-        GetPromptResult, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
-        ListRootsResult, ListToolsResult, LoggingLevel, ReadResourceResult, ServerDescription,
-        ServerRequest,
+        self, CallToolResponse, CallToolResult, ClientRequest, Cursor, ElicitRequestParams,
+        ElicitResult, GetPromptResult, ListPromptsResult, ListResourceTemplatesResult,
+        ListResourcesResult, ListToolsResult, ReadResourceResult, ServerDescription, ServerRequest,
     },
 };
 
@@ -37,16 +35,10 @@ pub trait ClientHandler: Send + Sync {
         Ok(())
     }
 
-    /// Respond to a ping request from the server
-    async fn pong(&self, _context: &ClientCtx) -> Result<()> {
-        Ok(())
-    }
-
     /// Handle a sampling request from the server by creating a message.
     async fn create_message(
         &self,
         _context: &ClientCtx,
-        _method: &str,
         _params: schema::CreateMessageParams,
     ) -> Result<schema::CreateMessageResult> {
         Err(Error::InvalidRequest(
@@ -115,23 +107,19 @@ pub trait ClientHandler: Send + Sync {
 
     /// Dispatches a parsed server request to the appropriate handler method.
     ///
-    /// The default implementation matches on the request variant and calls the
-    /// corresponding trait method. You can override this to implement
+    /// The default implementation answers a ping, and calls the trait method
+    /// of each other request. You can override this to implement
     /// global behaviors (middleware, logging) or to handle custom request
     /// types before delegating to the default logic.
     async fn handle_request(
         &self,
         context: &ClientCtx,
         request: ServerRequest,
-        method: &str,
     ) -> Result<serde_json::Value> {
         match request {
-            ServerRequest::Ping { _meta: _ } => {
-                info!("Server sent ping request, sending pong");
-                empty_result(self.pong(context).await)
-            }
+            ServerRequest::Ping { _meta: _ } => empty_result(Ok(())),
             ServerRequest::CreateMessage(params) => {
-                serialize_result(self.create_message(context, method, *params).await)
+                serialize_result(self.create_message(context, *params).await)
             }
             ServerRequest::ListRoots { _meta: _ } => {
                 serialize_result(self.list_roots(context).await)
@@ -219,11 +207,6 @@ pub trait ServerHandler: Send + Sync {
     /// modern era has no handshake, so this hook goes away with the legacy
     /// era.
     async fn on_legacy_initialize(&self, _context: &ServerCtx) -> Result<()> {
-        Ok(())
-    }
-
-    /// Respond to a ping request from the client
-    async fn pong(&self, _context: &ServerCtx) -> Result<()> {
         Ok(())
     }
 
@@ -317,29 +300,6 @@ pub trait ServerHandler: Send + Sync {
         _context_info: Option<schema::CompleteContext>,
     ) -> Result<schema::CompleteResult> {
         Err(Error::MethodNotFound("completion/complete".to_owned()))
-    }
-
-    /// Set logging level
-    async fn set_level(&self, _context: &ServerCtx, _level: LoggingLevel) -> Result<()> {
-        Ok(())
-    }
-
-    /// List roots (for server-initiated roots/list request)
-    async fn list_roots(&self, _context: &ServerCtx) -> Result<ListRootsResult> {
-        Ok(ListRootsResult {
-            roots: vec![],
-            _meta: None,
-            _extra: Default::default(),
-        })
-    }
-
-    /// Handle sampling/createMessage request from server
-    async fn create_message(
-        &self,
-        _context: &ServerCtx,
-        _params: schema::CreateMessageParams,
-    ) -> Result<schema::CreateMessageResult> {
-        Err(Error::MethodNotFound("sampling/createMessage".to_string()))
     }
 
     /// Return the state of the task `task_id`, for `tasks/get`. Tasks
@@ -439,8 +399,11 @@ pub trait ServerHandler: Send + Sync {
 
     /// Dispatches a parsed client request to the appropriate handler method.
     ///
-    /// The default implementation matches on the request variant and calls the
-    /// corresponding trait method. You can override this to implement
+    /// The default implementation answers `ping` and `logging/setLevel`: the
+    /// connection keeps the level and filters its log messages by it. For
+    /// each other request it calls the trait method, with a context that
+    /// carries the progress token and the other `_meta` fields of the
+    /// request. You can override this to implement
     /// global behaviors (middleware, logging) or to handle custom request
     /// types before delegating to the default logic.
     async fn handle_request(
@@ -448,6 +411,7 @@ pub trait ServerHandler: Send + Sync {
         context: &ServerCtx,
         request: ClientRequest,
     ) -> Result<serde_json::Value> {
+        let context = &context.with_meta(request.meta());
         match request {
             // The connection answers the handshake, discovery, and
             // subscriptions itself; they never reach this dispatch.
@@ -457,45 +421,19 @@ pub trait ServerHandler: Send + Sync {
                 "{} is handled by the connection",
                 request.method()
             ))),
-            ClientRequest::Ping { .. } => {
-                info!("Server received ping request, sending automatic response");
-                empty_result(self.pong(context).await)
-            }
+            ClientRequest::Ping { .. } | ClientRequest::SetLevel { .. } => empty_result(Ok(())),
             ClientRequest::ListTools { cursor, _meta: _ } => {
                 serialize_result(self.list_tools(context, cursor).await)
             }
             ClientRequest::CallTool {
-                name,
-                arguments,
-                _meta,
-                ..
-            } => {
-                // A protocol extension reads its own `_meta` key from the
-                // call context, so preserve the other fields alongside the
-                // progress token.
-                let call_context = match _meta {
-                    Some(meta) => {
-                        let context = meta.progress_token.map_or_else(
-                            || context.clone(),
-                            |token| context.with_progress_token(token),
-                        );
-                        if meta.other.is_empty() {
-                            context
-                        } else {
-                            context.with_request_meta(meta.other)
-                        }
-                    }
-                    None => context.clone(),
-                };
-                let result = self.call_tool(&call_context, name, arguments).await;
-                match result {
-                    Ok(result) => serialize_result(Ok(result)),
-                    Err(Error::InvalidParams(message)) => {
-                        serialize_result(ToolError::invalid_input(message).into_result())
-                    }
-                    Err(err) => Err(err),
+                name, arguments, ..
+            } => serialize_result(match self.call_tool(context, name, arguments).await {
+                // The model can correct its arguments, so it sees the error.
+                Err(error @ Error::InvalidParams(_)) => {
+                    CallToolResult::try_from(ToolError::from(error)).map(CallToolResponse::from)
                 }
-            }
+                response => response,
+            }),
             ClientRequest::ListResources { cursor, _meta: _ } => {
                 serialize_result(self.list_resources(context, cursor).await)
             }
@@ -531,9 +469,6 @@ pub trait ServerHandler: Send + Sync {
                     result.completion.has_more = Some(true);
                 }
                 serialize_result(Ok(result))
-            }
-            ClientRequest::SetLevel { level, _meta: _ } => {
-                empty_result(self.set_level(context, level).await)
             }
             ClientRequest::GetTask { task_id, _meta: _ } => {
                 serialize_result(self.get_task(context, task_id).await)

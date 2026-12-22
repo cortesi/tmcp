@@ -27,7 +27,7 @@ pub struct ToolSetView<'a> {
 pub type ToolFuture<'a> = BoxFuture<'a, Result<CallToolResult>>;
 
 /// Boxed future returned by tool-call dispatch, as used by
-/// [`ToolSet::call_tool_with`] and [`GroupDispatch::call_tool`].
+/// [`ToolGroup::call`](crate::ToolGroup::call).
 pub type ToolCallFuture<'a> = BoxFuture<'a, Result<CallToolResponse>>;
 
 impl ToolSetView<'_> {
@@ -106,7 +106,7 @@ pub struct GroupConfig {
 }
 
 /// Hook invoked during activation/deactivation.
-pub type ActivationHook = Box<dyn Fn(&ServerCtx) -> BoxFuture<'static, Result<()>> + Send + Sync>;
+pub type ActivationHook = Box<dyn Fn() -> BoxFuture<'static, Result<()>> + Send + Sync>;
 
 /// Trait implemented by group structs (usually via `#[derive(Group)]`).
 pub trait Group: GroupDispatch {
@@ -130,7 +130,7 @@ pub trait Group: GroupDispatch {
     where
         Self: Sized,
     {
-        GroupRegistration::register_with_override(self, toolset, parent, None)
+        register_group(self, toolset, parent, None)
     }
 }
 
@@ -149,46 +149,32 @@ pub trait GroupDispatch {
     ) -> ToolCallFuture<'a>;
 }
 
-/// Internal helper for overriding group path segments during registration.
-#[doc(hidden)]
-pub trait GroupRegistration: Group + GroupDispatch {
-    /// Register a group, overriding the path segment if provided.
-    fn register_with_override(
-        &self,
-        toolset: &ToolSet,
-        parent: Option<&str>,
-        segment_override: Option<&str>,
-    ) -> Result<()>;
+/// Register a group under `parent`, with `segment` as its path segment, or
+/// with its own name for `None`.
+pub fn register_group<G: Group>(
+    group: &G,
+    toolset: &ToolSet,
+    parent: Option<&str>,
+    segment: Option<&str>,
+) -> Result<()> {
+    let mut config = group.config();
+    let segment = segment.unwrap_or(&config.name);
+    validate_group_segment(segment)?;
+    config.name = ToolSet::qualified_name(parent.unwrap_or_default(), segment);
+    config.parent = parent.map(str::to_owned);
+    let name = config.name.clone();
+    toolset.register_group(config)?;
+    group.register_tools(toolset, &name)
 }
 
-impl<T> GroupRegistration for T
-where
-    T: Group + GroupDispatch,
-{
-    fn register_with_override(
-        &self,
-        toolset: &ToolSet,
-        parent: Option<&str>,
-        segment_override: Option<&str>,
-    ) -> Result<()> {
-        let mut config = self.config();
-        let segment = segment_override.unwrap_or(config.name.as_str());
-        validate_group_segment(segment)?;
-        let group_name = if let Some(parent) = parent {
-            format!("{parent}.{segment}")
-        } else {
-            segment.to_string()
-        };
-        config.parent = parent.map(|parent| parent.to_string());
-        config.name = group_name.clone();
-        toolset.register_group(config)?;
-        self.register_tools(toolset, &group_name)?;
-        Ok(())
-    }
+/// Return the name of a tool relative to the group with the path segment
+/// `segment`, or `None` for a tool outside it.
+pub fn tool_in_group<'a>(name: &'a str, segment: &str) -> Option<&'a str> {
+    name.strip_prefix(segment)?.strip_prefix('.')
 }
 
 /// Central registry and dispatcher.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct ToolSet {
     /// Registered tools and handlers.
     tools: Arc<RwLock<HashMap<String, ToolEntry>>>,
@@ -196,19 +182,6 @@ pub struct ToolSet {
     groups: ToolGroups,
     /// Outcome of macro-generated registration, recorded once per instance.
     registration: Arc<OnceLock<Result<()>>>,
-    /// Serialize activation and deactivation to preserve group invariants.
-    activation_lock: Arc<Mutex<()>>,
-}
-
-impl Default for ToolSet {
-    fn default() -> Self {
-        Self {
-            tools: Arc::new(RwLock::new(HashMap::new())),
-            groups: ToolGroups::default(),
-            registration: Arc::new(OnceLock::new()),
-            activation_lock: Arc::new(Mutex::new(())),
-        }
-    }
 }
 
 impl ToolSet {
@@ -217,13 +190,14 @@ impl ToolSet {
     /// This registers the group configuration and auto activation tools.
     pub fn register_group(&self, config: GroupConfig) -> Result<()> {
         validate_group_path(&config.name)?;
-        let auto_config = AutoGroupConfig::from(&config);
-        self.groups.register_group(config)?;
-        if let Err(error) = self.register_auto_tools(&auto_config) {
-            self.groups.unregister_group(&auto_config.name);
-            return Err(error);
+        let name = config.name.clone();
+        let mut auto_tools = vec![self.auto_tool(&config, true)];
+        if config.show_deactivator {
+            auto_tools.push(self.auto_tool(&config, false));
         }
-        Ok(())
+        self.groups.register_group(config)?;
+        self.register_auto_tools(auto_tools)
+            .inspect_err(|_| self.groups.unregister_group(&name))
     }
 
     /// Register a mutual exclusion set.
@@ -240,30 +214,21 @@ impl ToolSet {
         }
     }
 
-    /// Activate a group and emit `notifications/tools/list_changed` if
-    /// visibility changed.
-    pub async fn activate_group(&self, name: &str, ctx: &ServerCtx) -> Result<bool> {
-        let _guard = self.activation_lock.lock().await;
-        let plan = self.groups.plan_activation(name)?;
-        run_activation_hooks(&plan.hooks, ctx).await?;
-        let changed = self.groups.apply_activation(plan)?;
-        if changed {
-            self.notify_list_changed(ctx)?;
-        }
-        Ok(changed)
+    /// Activate a group, and return whether the visible set changed.
+    ///
+    /// The caller announces a change: an operator with
+    /// [`ServerHandle::send_server_notification`](crate::ServerHandle::send_server_notification)
+    /// and [`ServerNotification::tool_list_changed`], and a tool with
+    /// [`Self::notify_list_changed`].
+    pub async fn activate_group(&self, name: &str) -> Result<bool> {
+        self.groups.set_active(name, true).await
     }
 
-    /// Deactivate a group and emit `notifications/tools/list_changed` if
-    /// visibility changed.
-    pub async fn deactivate_group(&self, name: &str, ctx: &ServerCtx) -> Result<bool> {
-        let _guard = self.activation_lock.lock().await;
-        let plan = self.groups.plan_deactivation(name)?;
-        run_activation_hooks(&plan.hooks, ctx).await?;
-        let changed = self.groups.apply_deactivation(plan)?;
-        if changed {
-            self.notify_list_changed(ctx)?;
-        }
-        Ok(changed)
+    /// Deactivate a group with its descendants, and return whether the
+    /// visible set changed. The caller announces a change, as for
+    /// [`Self::activate_group`].
+    pub async fn deactivate_group(&self, name: &str) -> Result<bool> {
+        self.groups.set_active(name, false).await
     }
 
     /// Check if a group is currently active.
@@ -291,15 +256,15 @@ impl ToolSet {
     pub fn register_with_visibility<F>(
         &self,
         name: &str,
-        tool: Tool,
+        mut tool: Tool,
         visibility: Visibility,
         handler: F,
     ) -> Result<()>
     where
         F: for<'a> Fn(&'a ServerCtx, Option<Arguments>) -> ToolFuture<'a> + Send + Sync + 'static,
     {
-        let handler: ToolHandler = Arc::new(handler);
-        self.register_entry(name, tool, visibility, Some(handler), ToolOrigin::Explicit)
+        tool.name = name.to_owned();
+        self.register_entry(tool, visibility, Some(Arc::new(handler)))
     }
 
     /// Remove a tool by name. Returns the tool definition if it existed.
@@ -318,12 +283,12 @@ impl ToolSet {
 
     /// List the tools visible to the request of `ctx`.
     ///
-    /// Tools are returned in deterministic name-sorted order (ascending);
-    /// cursors are interpreted as offsets into that ordering. A modern
-    /// request sees no group activation tools: in the modern era the visible
-    /// set is server state that the operator changes with
+    /// The list is sorted by name and has one page, so any cursor is an
+    /// error. A modern request sees no group activation tools: in the modern
+    /// era the visible set is server state that the operator changes with
     /// [`ToolSet::activate_group`], not a side effect of client calls.
     pub fn list_tools(&self, ctx: &ServerCtx, cursor: Option<Cursor>) -> Result<ListToolsResult> {
+        refuse_cursor(cursor)?;
         let snapshot = self.groups.snapshot();
         let view = ToolSetView {
             groups: &snapshot,
@@ -338,11 +303,6 @@ impl ToolSet {
             .map(|entry| entry.tool.clone())
             .collect::<Vec<_>>();
         tools.sort_by(|a, b| a.name.cmp(&b.name));
-        let offset = cursor.map(parse_cursor_offset).transpose()?.unwrap_or(0);
-        if offset > tools.len() {
-            return Err(Error::InvalidParams("cursor out of range".to_string()));
-        }
-        let tools = tools.into_iter().skip(offset);
         Ok(ListToolsResult::new().with_tools(tools))
     }
 
@@ -362,28 +322,10 @@ impl ToolSet {
         handler(ctx, arguments).await
     }
 
-    /// Call a tool, delegating to a handler method on the server.
-    pub async fn call_tool_with<H, F>(
-        &self,
-        handler: &H,
-        ctx: &ServerCtx,
-        name: &str,
-        arguments: Option<Arguments>,
-        dispatch: F,
-    ) -> Result<CallToolResponse>
-    where
-        F: for<'a> Fn(&'a H, &'a ServerCtx, &'a str, Option<Arguments>) -> ToolCallFuture<'a>,
-    {
-        if let Some(tool_handler) = self.visible_handler(ctx, name)? {
-            return tool_handler(ctx, arguments).await.map(Into::into);
-        }
-        dispatch(handler, ctx, name, arguments).await
-    }
-
     /// Register tool metadata without a handler (macro-only).
     #[doc(hidden)]
-    pub fn register_schema(&self, name: &str, tool: Tool, visibility: Visibility) -> Result<()> {
-        self.register_entry(name, tool, visibility, None, ToolOrigin::Explicit)
+    pub fn register_schema(&self, tool: Tool, visibility: Visibility) -> Result<()> {
+        self.register_entry(tool, visibility, None)
     }
 
     /// Run macro-generated registration once per ToolSet instance.
@@ -397,17 +339,6 @@ impl ToolSet {
         F: FnOnce() -> Result<()>,
     {
         self.registration.get_or_init(register).clone()
-    }
-
-    /// Dispatch dynamic tools registered with handlers (macro fallback).
-    #[doc(hidden)]
-    pub async fn call_dynamic_tool(
-        &self,
-        ctx: &ServerCtx,
-        name: &str,
-        arguments: Option<Arguments>,
-    ) -> Result<CallToolResult> {
-        self.call_tool(ctx, name, arguments).await
     }
 
     /// Return the group name for a registered tool, if any.
@@ -430,41 +361,38 @@ impl ToolSet {
         counts
     }
 
-    /// Insert a tool entry into the registry.
+    /// Insert an explicit tool into the registry. It replaces an activation
+    /// tool of the same name.
     fn register_entry(
         &self,
-        name: &str,
-        mut tool: Tool,
+        tool: Tool,
         visibility: Visibility,
         handler: Option<ToolHandler>,
-        origin: ToolOrigin,
     ) -> Result<()> {
-        self.validate_tool_registration(name, &visibility)?;
-        tool.name = name.to_string();
-        tool.header_params()
-            .map_err(|error| Error::InvalidConfiguration(error.to_string()))?;
+        self.validate_tool_registration(&tool, &visibility)?;
         let mut tools = self.tools.write().unwrap_or_else(|err| err.into_inner());
-        if let Some(existing) = tools.get(name)
-            && (existing.origin != ToolOrigin::AutoGroup || origin != ToolOrigin::Explicit)
+        if let Some(existing) = tools.get(&tool.name)
+            && existing.origin != ToolOrigin::AutoGroup
         {
-            return Err(Error::InvalidConfiguration(format!(
-                "tool already registered: {name}"
-            )));
+            return Err(already_registered(&tool.name));
         }
         tools.insert(
-            name.to_string(),
+            tool.name.clone(),
             ToolEntry {
                 tool,
                 visibility,
                 handler,
-                origin,
+                origin: ToolOrigin::Explicit,
             },
         );
         Ok(())
     }
 
-    /// Validate tool names against visibility and group registration.
-    fn validate_tool_registration(&self, name: &str, visibility: &Visibility) -> Result<()> {
+    /// Validate a tool, and its name against visibility and group
+    /// registration.
+    fn validate_tool_registration(&self, tool: &Tool, visibility: &Visibility) -> Result<()> {
+        check_tool(tool)?;
+        let name = &tool.name;
         let (group_path, _base) = split_tool_name(name)?;
         match visibility {
             Visibility::Group(group_name) => {
@@ -488,9 +416,10 @@ impl ToolSet {
     ///
     /// Returns `ToolNotFound` when the tool is missing or not currently
     /// visible, and `Ok(None)` when the tool is visible but has no dynamic
-    /// handler. Only the handler `Arc` is cloned; the tool definition and its
-    /// schema stay behind the lock.
-    fn visible_handler(&self, ctx: &ServerCtx, name: &str) -> Result<Option<ToolHandler>> {
+    /// handler: the generated code then dispatches it. Only the handler `Arc`
+    /// is cloned; the tool definition and its schema stay behind the lock.
+    #[doc(hidden)]
+    pub fn visible_handler(&self, ctx: &ServerCtx, name: &str) -> Result<Option<ToolHandler>> {
         let snapshot = self.groups.snapshot();
         let view = ToolSetView {
             groups: &snapshot,
@@ -505,71 +434,59 @@ impl ToolSet {
             .ok_or_else(|| Error::ToolNotFound(name.to_string()))
     }
 
-    /// Register auto-generated activation and deactivation tools.
-    fn register_auto_tools(&self, config: &AutoGroupConfig) -> Result<()> {
-        let group = config.name.clone();
-        let activate_name = Self::qualified_name(&group, "activate");
-        let activate_tool = activation_tool(&activate_name, &config.description, true);
-        let toolset = self.clone();
-        let handler_group = group.clone();
-        let activate_handler: ToolHandler =
-            Arc::new(move |ctx: &ServerCtx, _args: Option<Arguments>| {
-                let toolset = toolset.clone();
-                let handler_group = handler_group.clone();
-                let ctx = ctx.clone();
-                Box::pin(async move {
-                    let _ = toolset.activate_group(&handler_group, &ctx).await?;
-                    Ok(CallToolResult::new())
-                })
-            });
-        let mut entries = vec![(activate_name, activate_tool, Some(activate_handler))];
-
-        if config.show_deactivator {
-            let deactivate_name = Self::qualified_name(&group, "deactivate");
-            let deactivate_tool = activation_tool(&deactivate_name, &config.description, false);
-            let toolset = self.clone();
-            let handler_group = group;
-            let deactivate_handler: ToolHandler =
-                Arc::new(move |ctx: &ServerCtx, _args: Option<Arguments>| {
-                    let toolset = toolset.clone();
-                    let handler_group = handler_group.clone();
-                    let ctx = ctx.clone();
-                    Box::pin(async move {
-                        let _ = toolset.deactivate_group(&handler_group, &ctx).await?;
-                        Ok(CallToolResult::new())
-                    })
-                });
-            entries.push((deactivate_name, deactivate_tool, Some(deactivate_handler)));
+    /// Register the activation tools of a group, all or none.
+    fn register_auto_tools(&self, entries: Vec<ToolEntry>) -> Result<()> {
+        for entry in &entries {
+            self.validate_tool_registration(&entry.tool, &entry.visibility)?;
         }
-
-        let visibility = Visibility::Always;
-        for (name, tool, _handler) in &mut entries {
-            self.validate_tool_registration(name, &visibility)?;
-            tool.name = name.clone();
-        }
-
         let mut tools = self.tools.write().unwrap_or_else(|err| err.into_inner());
-        for (name, _, _) in &entries {
-            if tools.contains_key(name) {
-                return Err(Error::InvalidConfiguration(format!(
-                    "tool already registered: {name}"
-                )));
-            }
+        if let Some(entry) = entries
+            .iter()
+            .find(|entry| tools.contains_key(&entry.tool.name))
+        {
+            return Err(already_registered(&entry.tool.name));
         }
-
-        for (name, tool, handler) in entries {
-            tools.insert(
-                name,
-                ToolEntry {
-                    tool,
-                    visibility: visibility.clone(),
-                    handler,
-                    origin: ToolOrigin::AutoGroup,
-                },
-            );
-        }
-
+        tools.extend(
+            entries
+                .into_iter()
+                .map(|entry| (entry.tool.name.clone(), entry)),
+        );
         Ok(())
+    }
+
+    /// Build the tool with which a legacy client activates or deactivates a
+    /// group. Its handler holds only the group state: a handler that held the
+    /// tool set would keep the set alive.
+    fn auto_tool(&self, config: &GroupConfig, activate: bool) -> ToolEntry {
+        let (base, label) = if activate {
+            ("activate", "Activate")
+        } else {
+            ("deactivate", "Deactivate")
+        };
+        let mut tool = Tool::new(
+            Self::qualified_name(&config.name, base),
+            ToolSchema::default(),
+        );
+        if !config.description.is_empty() {
+            tool = tool.with_description(format!("{label} {}", config.description));
+        }
+        let groups = self.groups.clone();
+        let group = config.name.clone();
+        let handler: ToolHandler = Arc::new(move |ctx: &ServerCtx, _args: Option<Arguments>| {
+            let (groups, group, ctx) = (groups.clone(), group.clone(), ctx.clone());
+            Box::pin(async move {
+                if groups.set_active(&group, activate).await? {
+                    ctx.notify(ServerNotification::tool_list_changed())?;
+                }
+                Ok(CallToolResult::new())
+            })
+        });
+        ToolEntry {
+            tool,
+            visibility: Visibility::Always,
+            handler: Some(handler),
+            origin: ToolOrigin::AutoGroup,
+        }
     }
 }
 
@@ -578,7 +495,7 @@ type ToolHandler =
     Arc<dyn for<'a> Fn(&'a ServerCtx, Option<Arguments>) -> ToolFuture<'a> + Send + Sync>;
 
 /// Shared activation hook used in group state.
-type SharedActivationHook = Arc<dyn Fn(&ServerCtx) -> BoxFuture<'static, Result<()>> + Send + Sync>;
+type SharedActivationHook = Arc<dyn Fn() -> BoxFuture<'static, Result<()>> + Send + Sync>;
 
 /// A registered tool with its metadata, visibility rule, and handler.
 struct ToolEntry {
@@ -610,26 +527,6 @@ enum ToolOrigin {
     Explicit,
 }
 
-/// Auto-generated activation tool settings derived from a group configuration.
-struct AutoGroupConfig {
-    /// Fully-qualified group name.
-    name: String,
-    /// Group description used in auto tool metadata.
-    description: String,
-    /// Whether to expose the auto deactivator tool.
-    show_deactivator: bool,
-}
-
-impl From<&GroupConfig> for AutoGroupConfig {
-    fn from(config: &GroupConfig) -> Self {
-        Self {
-            name: config.name.clone(),
-            description: config.description.clone(),
-            show_deactivator: config.show_deactivator,
-        }
-    }
-}
-
 /// Snapshot of group state used for visibility evaluation.
 #[derive(Clone)]
 struct GroupSnapshot {
@@ -644,9 +541,26 @@ struct GroupSnapshot {
 struct ToolGroups {
     /// Registry state guarded by a lock.
     registry: Arc<RwLock<GroupRegistry>>,
+    /// Serialize activation and deactivation to preserve group invariants.
+    activation_lock: Arc<Mutex<()>>,
 }
 
 impl ToolGroups {
+    /// Activate or deactivate a group: run its hooks, then change its state.
+    /// Return whether the state changed.
+    async fn set_active(&self, name: &str, active: bool) -> Result<bool> {
+        let _guard = self.activation_lock.lock().await;
+        let plan = if active {
+            self.plan_activation(name)?
+        } else {
+            self.plan_deactivation(name)?
+        };
+        for hook in &plan.hooks {
+            hook().await?;
+        }
+        self.apply(plan)
+    }
+
     /// Register a group configuration.
     fn register_group(&self, config: GroupConfig) -> Result<()> {
         let mut registry = self.registry.write().unwrap_or_else(|err| err.into_inner());
@@ -729,20 +643,7 @@ impl ToolGroups {
 
     /// Snapshot group state for visibility evaluation.
     fn snapshot(&self) -> HashMap<String, GroupSnapshot> {
-        let registry = self.registry.read().unwrap_or_else(|err| err.into_inner());
-        registry
-            .groups
-            .iter()
-            .map(|(name, state)| {
-                (
-                    name.clone(),
-                    GroupSnapshot {
-                        active: state.active,
-                        parent: state.parent.clone(),
-                    },
-                )
-            })
-            .collect()
+        snapshot_from_registry(&self.registry.read().unwrap_or_else(|err| err.into_inner()))
     }
 
     /// List group info using provided tool counts.
@@ -816,8 +717,8 @@ impl ToolGroups {
         })
     }
 
-    /// Apply activation changes to group state.
-    fn apply_activation(&self, plan: GroupChangePlan) -> Result<bool> {
+    /// Apply a planned change to group state.
+    fn apply(&self, plan: GroupChangePlan) -> Result<bool> {
         if !plan.changed {
             return Ok(false);
         }
@@ -874,23 +775,6 @@ impl ToolGroups {
             changed,
         })
     }
-
-    /// Apply deactivation changes to group state.
-    fn apply_deactivation(&self, plan: GroupChangePlan) -> Result<bool> {
-        if !plan.changed {
-            return Ok(false);
-        }
-        let mut registry = self.registry.write().unwrap_or_else(|err| err.into_inner());
-        if !registry.groups.contains_key(&plan.target) {
-            return Err(Error::GroupNotFound(plan.target));
-        }
-        for group in plan.deactivate {
-            if let Some(state) = registry.groups.get_mut(&group) {
-                state.active = false;
-            }
-        }
-        Ok(true)
-    }
 }
 
 /// Group registry state shared across the tool set.
@@ -928,14 +812,6 @@ struct GroupChangePlan {
     hooks: Vec<SharedActivationHook>,
     /// Whether any state will change.
     changed: bool,
-}
-
-/// Run activation or deactivation hooks in order.
-async fn run_activation_hooks(hooks: &[SharedActivationHook], ctx: &ServerCtx) -> Result<()> {
-    for hook in hooks {
-        hook(ctx).await?;
-    }
-    Ok(())
 }
 
 /// Validate an individual group name segment.
@@ -981,12 +857,36 @@ fn split_tool_name(name: &str) -> Result<(Option<&str>, &str)> {
     }
 }
 
-/// Parse a cursor into a numeric offset.
-fn parse_cursor_offset(cursor: Cursor) -> Result<usize> {
-    let Cursor(value) = cursor;
-    value
-        .parse::<usize>()
-        .map_err(|_| Error::InvalidParams("invalid cursor".to_string()))
+/// The most characters in a tool name.
+const MAX_TOOL_NAME: usize = 128;
+
+/// Check the name and the header annotations of a tool.
+pub fn check_tool(tool: &Tool) -> Result<()> {
+    let name = &tool.name;
+    let valid = |byte: u8| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte);
+    if name.is_empty() || name.len() > MAX_TOOL_NAME || !name.bytes().all(valid) {
+        return Err(Error::InvalidConfiguration(format!(
+            "tool name `{name}` must be 1 to {MAX_TOOL_NAME} characters from A-Z, a-z, 0-9, \
+             `_`, `-`, and `.`"
+        )));
+    }
+    tool.header_params()
+        .map(drop)
+        .map_err(|error| Error::InvalidConfiguration(error.to_string()))
+}
+
+/// Refuse the cursor of a list that has one page: the list issues none, so
+/// any cursor is invalid.
+pub fn refuse_cursor(cursor: Option<Cursor>) -> Result<()> {
+    match cursor {
+        Some(cursor) => Err(Error::InvalidParams(format!("invalid cursor `{cursor}`"))),
+        None => Ok(()),
+    }
+}
+
+/// The error for a second tool with the same name.
+fn already_registered(name: &str) -> Error {
+    Error::InvalidConfiguration(format!("tool already registered: {name}"))
 }
 
 /// Determine if a group is active within a snapshot map.
@@ -1055,14 +955,4 @@ fn collect_descendants(
         collect_descendants(groups, name, collected);
         collected.push(name.clone());
     }
-}
-
-/// Build an auto activation or deactivation tool.
-fn activation_tool(name: &str, description: &str, activate: bool) -> Tool {
-    let mut tool = Tool::new(name.to_string(), ToolSchema::default());
-    if !description.is_empty() {
-        let label = if activate { "Activate" } else { "Deactivate" };
-        tool = tool.with_description(format!("{label} {description}"));
-    }
-    tool
 }

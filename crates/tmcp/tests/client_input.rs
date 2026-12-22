@@ -9,7 +9,7 @@ mod tests {
     use serde_json::{Value, json};
     use tmcp::{
         Arguments, Client, ClientCtx, ClientHandler, Error, Result, Server, ServerCtx,
-        ServerHandle, ServerHandler,
+        ServerHandle, ServerHandler, ToolResult, mcp_server,
         schema::{
             CallToolResponse, CallToolResult, ClientCapabilities, CreateMessageParams,
             CreateMessageResult, ElicitRequestParams, ElicitResult, ElicitSchema, ElicitValue,
@@ -105,6 +105,30 @@ mod tests {
         }
     }
 
+    /// A server whose tools ask for client input and return a `ToolResult`.
+    struct AskingTools;
+
+    #[mcp_server]
+    impl AskingTools {
+        #[tool]
+        async fn greet(&self, ctx: &ServerCtx) -> ToolResult<CallToolResult> {
+            let answer = ctx.elicit(name_form()).await?;
+            Ok(CallToolResult::new().with_text_content(format!("Hello, {}", name_of(&answer))))
+        }
+
+        #[tool]
+        async fn explicit(&self, ctx: &ServerCtx) -> ToolResult {
+            let Some(answer) = ctx.input::<ElicitResult>("name")? else {
+                Err(InputRequiredResult::new()
+                    .elicit("name", name_form())
+                    .with_state(&"step-1")?)?
+            };
+            let state = ctx.request_state().unwrap_or("none");
+            Ok(CallToolResult::new()
+                .with_text_content(format!("Hi, {} ({state})", name_of(&answer))))
+        }
+    }
+
     /// A client that answers each kind of input request.
     struct Answering;
 
@@ -125,7 +149,6 @@ mod tests {
         async fn create_message(
             &self,
             _ctx: &ClientCtx,
-            _method: &str,
             _params: CreateMessageParams,
         ) -> Result<CreateMessageResult> {
             Ok(serde_json::from_value(json!({
@@ -152,14 +175,19 @@ mod tests {
     /// Connect an answering client of `versions` to an asking server of the
     /// dual-era set.
     async fn connect(versions: SupportedProtocolVersions) -> (Client<Answering>, ServerHandle) {
+        connect_to(Server::new(|| AskingServer { dropped: None }), versions).await
+    }
+
+    /// Connect an answering client of `versions` to `server`, with the
+    /// dual-era set.
+    async fn connect_to(
+        server: Server,
+        versions: SupportedProtocolVersions,
+    ) -> (Client<Answering>, ServerHandle) {
         let (server_reader, server_writer, client_reader, client_writer) = make_duplex_pair();
-        let server = ServerHandle::from_stream(
-            Server::new(|| AskingServer { dropped: None }),
-            server_reader,
-            server_writer,
-        )
-        .await
-        .expect("start server");
+        let server = ServerHandle::from_stream(server, server_reader, server_writer)
+            .await
+            .expect("start server");
         let mut client = Client::new("input-client", "1.0.0")
             .with_capabilities(all_input())
             .with_handler(Answering)
@@ -201,6 +229,32 @@ mod tests {
                 .expect("explicit");
             assert_eq!(result.text(), Some("Hi, octocat (\"step-1\")"));
         }
+    }
+
+    #[tokio::test]
+    async fn a_tool_result_keeps_the_request_for_input() {
+        for versions in [
+            SupportedProtocolVersions::default(),
+            SupportedProtocolVersions::legacy_only(),
+        ] {
+            let (client, _server) = connect_to(Server::new(|| AskingTools), versions).await;
+            for (tool, text) in [
+                ("greet", "Hello, octocat"),
+                ("explicit", "Hi, octocat (\"step-1\")"),
+            ] {
+                let result = client.call_tool(tool, json!({})).await.expect(tool);
+                assert_eq!(result.text(), Some(text));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_result_keeps_a_missing_capability() {
+        let server = Server::new(|| AskingTools);
+        let mut conn = WireConnection::start_server(server).await.expect("start");
+        call(&mut conn, 1, json!({}), json!({})).await;
+        let refused = conn.recv().await;
+        assert_eq!(refused["error"]["code"], -32021, "{refused}");
     }
 
     /// Start a modern wire connection to an asking server.

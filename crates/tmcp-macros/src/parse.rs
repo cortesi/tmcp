@@ -11,8 +11,82 @@ use syn::{
 
 use crate::model::{
     FlatParam, FreeToolInfo, GroupMeta, GroupMethod, ParamsKind, ServerInfo, ToolAttrs, ToolMethod,
-    ToolReturnKind,
 };
+
+/// The most characters in a tool name.
+const MAX_TOOL_NAME: usize = 128;
+
+/// Parse comma-separated `name = value` macro arguments, each at most once.
+///
+/// `value` reads the value of the argument that it is given, and returns
+/// `false` for a name that it does not know.
+pub fn parse_arguments(
+    input: syn::parse::ParseStream,
+    mut value: impl FnMut(&syn::Ident) -> Result<bool>,
+) -> Result<()> {
+    let mut seen = HashSet::new();
+    while !input.is_empty() {
+        let name: syn::Ident = input.parse()?;
+        if !seen.insert(name.to_string()) {
+            return Err(syn::Error::new(
+                name.span(),
+                format!("duplicate argument: {name}"),
+            ));
+        }
+        input.parse::<syn::Token![=]>()?;
+        if !value(&name)? {
+            return Err(syn::Error::new(
+                name.span(),
+                format!("Unknown argument: {name}"),
+            ));
+        }
+        if !input.is_empty() {
+            input.parse::<syn::Token![,]>()?;
+        }
+    }
+    Ok(())
+}
+
+/// Parse the value of the argument `name`: a non-empty array of paths.
+pub fn parse_paths(name: &syn::Ident, input: syn::parse::ParseStream) -> Result<Vec<syn::Path>> {
+    let array: syn::ExprArray = input.parse()?;
+    if array.elems.is_empty() {
+        return Err(syn::Error::new(
+            array.span(),
+            format!("{name} must not be empty"),
+        ));
+    }
+    array
+        .elems
+        .into_iter()
+        .map(|element| match element {
+            Expr::Path(path) => Ok(path.path),
+            other => Err(syn::Error::new(
+                other.span(),
+                format!("{name} entries must be paths"),
+            )),
+        })
+        .collect()
+}
+
+/// Return the tool name of a path to a delegated tool function.
+pub fn path_name(path: &syn::Path) -> String {
+    let last = path.segments.last().expect("a path has a segment");
+    last.ident.unraw().to_string()
+}
+
+/// Return the tool name of a function.
+fn tool_name(ident: &syn::Ident) -> Result<String> {
+    let name = ident.unraw().to_string();
+    if name.is_ascii() && name.len() <= MAX_TOOL_NAME {
+        Ok(name)
+    } else {
+        Err(syn::Error::new(
+            ident.span(),
+            format!("a tool name must be ASCII, with at most {MAX_TOOL_NAME} characters"),
+        ))
+    }
+}
 
 /// Collect doc comment strings from attributes, preserving paragraph breaks.
 ///
@@ -44,8 +118,8 @@ pub fn extract_doc_comment(attrs: &[syn::Attribute]) -> String {
     docs.join("\n")
 }
 
-/// Determine if the type is `&ServerCtx` (or a path that ends in ServerCtx).
-pub fn is_server_ctx_type(ty: &syn::Type) -> bool {
+/// Determine if the type is `ServerCtx` or a reference to it.
+fn is_server_ctx_type(ty: &syn::Type) -> bool {
     match ty {
         syn::Type::Reference(reference) => is_server_ctx_type(&reference.elem),
         syn::Type::Path(type_path) => type_path
@@ -59,23 +133,8 @@ pub fn is_server_ctx_type(ty: &syn::Type) -> bool {
 }
 
 /// Determine if the type is the unit `()`.
-pub fn is_unit_type(ty: &syn::Type) -> bool {
+fn is_unit_type(ty: &syn::Type) -> bool {
     matches!(ty, syn::Type::Tuple(tuple) if tuple.elems.is_empty())
-}
-
-/// Check whether a type is `schema::CallToolResult`.
-pub fn is_call_tool_result_type(ty: &syn::Type) -> bool {
-    type_path_ends_with(ty, "CallToolResult")
-}
-
-/// Check whether a type is `schema::Task`.
-fn is_task_type(ty: &syn::Type) -> bool {
-    type_path_ends_with(ty, "Task")
-}
-
-/// Check whether a type is `schema::CallToolResponse`.
-fn is_call_tool_response_type(ty: &syn::Type) -> bool {
-    type_path_ends_with(ty, "CallToolResponse")
 }
 
 /// Return the final path segment identifier for a type.
@@ -92,37 +151,6 @@ pub fn type_path_ends_with(ty: &syn::Type, expected: &str) -> bool {
     type_path_last_ident(ty)
         .map(|ident| ident == expected)
         .unwrap_or(false)
-}
-
-/// Return true when a type is `String`.
-pub fn is_string_type(ty: &syn::Type) -> bool {
-    type_path_ends_with(ty, "String")
-}
-
-/// Return true when a type is `Option<T>` with an argument matching the
-/// predicate.
-fn is_option_of(ty: &syn::Type, is_inner: fn(&syn::Type) -> bool) -> bool {
-    let syn::Type::Path(type_path) = ty else {
-        return false;
-    };
-    let Some(segment) = type_path.path.segments.last() else {
-        return false;
-    };
-    if segment.ident != "Option" {
-        return false;
-    }
-    let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
-        return false;
-    };
-    arguments
-        .args
-        .iter()
-        .any(|argument| matches!(argument, syn::GenericArgument::Type(ty) if is_inner(ty)))
-}
-
-/// Return true when a type is `Option<Cursor>`.
-pub fn is_option_cursor_type(ty: &syn::Type) -> bool {
-    is_option_of(ty, |inner| type_path_ends_with(inner, "Cursor"))
 }
 
 /// Whether a parameter attribute is harvested onto generated flat-argument
@@ -191,20 +219,21 @@ fn strip_param_attrs(signature: &mut syn::Signature) {
     }
 }
 
-/// Remove harvested parameter attributes from `#[tool]` methods in an impl
-/// block.
+/// Remove the consumed attributes from the `#[tool]` and `#[group]` methods
+/// of an impl block, and from the parameters of the tools.
 ///
 /// Serde, schemars, and doc attributes on tool parameters feed the generated
 /// flat-argument structs; they are not legal on function parameters, so they
 /// must not survive in the re-emitted impl block.
-fn strip_tool_param_attrs(impl_block: &mut ItemImpl) {
+fn strip_method_attrs(impl_block: &mut ItemImpl) {
     for item in &mut impl_block.items {
         let ImplItem::Fn(method) = item else { continue };
-        if !method.attrs.iter().any(|attr| attr.path().is_ident("tool")) {
-            continue;
+        if method.attrs.iter().any(|attr| attr.path().is_ident("tool")) {
+            strip_param_attrs(&mut method.sig);
         }
-        method.attrs.retain(|attr| !attr.path().is_ident("tool"));
-        strip_param_attrs(&mut method.sig);
+        method
+            .attrs
+            .retain(|attr| !attr.path().is_ident("tool") && !attr.path().is_ident("group"));
     }
 }
 
@@ -301,125 +330,82 @@ fn parse_output_schema_type(expr: &Expr) -> Result<syn::Type> {
 fn parse_tool_attrs(attrs: &[syn::Attribute]) -> Result<Option<ToolAttrs>> {
     let mut tool_attrs = ToolAttrs::default();
     let mut found = false;
-
-    for attr in attrs {
-        if !attr.path().is_ident("tool") {
-            continue;
-        }
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("tool")) {
         found = true;
-
         for meta in parse_attr_metas(attr, "#[tool]")? {
-            match meta {
-                Meta::Path(path) => {
-                    if let Some(ident) = path.get_ident() {
-                        match ident.to_string().as_str() {
-                            "read_only" => tool_attrs.read_only = Some(true),
-                            "destructive" => tool_attrs.destructive = Some(true),
-                            "idempotent" => tool_attrs.idempotent = Some(true),
-                            "open_world" => tool_attrs.open_world = Some(true),
-                            "always" => tool_attrs.always = true,
-                            "defaults" => tool_attrs.defaults = true,
-                            "flat" => tool_attrs.flat = true,
-                            _ => {
-                                return Err(syn::Error::new(
-                                    ident.span(),
-                                    format!("Unknown #[tool] flag: {ident}"),
-                                ));
-                            }
-                        }
-                    } else {
-                        return Err(syn::Error::new(path.span(), "invalid #[tool] flag"));
+            match &meta {
+                Meta::Path(path) => parse_tool_flag(&mut tool_attrs, path, true)?,
+                Meta::NameValue(meta) => parse_tool_value(&mut tool_attrs, meta)?,
+                Meta::List(list) if list.path.is_ident("icons") => {
+                    let icons =
+                        list.parse_args_with(Punctuated::<Expr, syn::Token![,]>::parse_terminated)?;
+                    for icon in &icons {
+                        tool_attrs.icons.push(parse_string_lit(icon)?);
                     }
                 }
-                Meta::NameValue(meta) => {
-                    let ident = meta.path.get_ident().ok_or_else(|| {
-                        syn::Error::new(meta.path.span(), "invalid #[tool] argument")
-                    })?;
-                    match ident.to_string().as_str() {
-                        "title" => {
-                            tool_attrs.title = Some(parse_string_lit(&meta.value)?);
-                        }
-                        "read_only" => {
-                            tool_attrs.read_only = Some(parse_bool_lit(&meta.value)?);
-                        }
-                        "destructive" => {
-                            tool_attrs.destructive = Some(parse_bool_lit(&meta.value)?);
-                        }
-                        "idempotent" => {
-                            tool_attrs.idempotent = Some(parse_bool_lit(&meta.value)?);
-                        }
-                        "open_world" => {
-                            tool_attrs.open_world = Some(parse_bool_lit(&meta.value)?);
-                        }
-                        "task_support" => {
-                            return Err(syn::Error::new(
-                                meta.path.span(),
-                                "task_support was removed: a tool answers with a task by \
-                                 returning Task or CallToolResponse::Task when \
-                                 ServerCtx::accepts_tasks holds",
-                            ));
-                        }
-                        "output_schema" => {
-                            tool_attrs.output_schema = Some(parse_output_schema_type(&meta.value)?);
-                        }
-                        "description" => {
-                            tool_attrs.description = Some(meta.value.clone());
-                        }
-                        "input_schema" => {
-                            tool_attrs.input_schema = Some(meta.value.clone());
-                        }
-                        "icon" => {
-                            tool_attrs.icons.push(parse_string_lit(&meta.value)?);
-                        }
-                        "icons" => {
-                            tool_attrs.icons.extend(parse_icons_from_expr(&meta.value)?);
-                        }
-                        "defaults" => {
-                            tool_attrs.defaults = parse_bool_lit(&meta.value)?;
-                        }
-                        "flat" => {
-                            tool_attrs.flat = parse_bool_lit(&meta.value)?;
-                        }
-                        "always" => {
-                            tool_attrs.always = parse_bool_lit(&meta.value)?;
-                        }
-                        _ => {
-                            return Err(syn::Error::new(
-                                ident.span(),
-                                format!("Unknown #[tool] argument: {ident}"),
-                            ));
-                        }
-                    }
-                }
-                Meta::List(list) => {
-                    if list.path.is_ident("icons") {
-                        let entries = list
-                            .parse_args_with(Punctuated::<Expr, syn::Token![,]>::parse_terminated)
-                            .map_err(|_| {
-                                syn::Error::new(
-                                    list.span(),
-                                    "icons(...) must contain string literals",
-                                )
-                            })?;
-                        for entry in entries {
-                            tool_attrs.icons.push(parse_string_lit(&entry)?);
-                        }
-                    } else {
-                        return Err(syn::Error::new(
-                            list.span(),
-                            "unsupported #[tool] list argument",
-                        ));
-                    }
-                }
+                Meta::List(list) => return Err(unknown_argument("#[tool]", &list.path)),
             }
         }
     }
+    Ok(found.then_some(tool_attrs))
+}
 
-    if found {
-        Ok(Some(tool_attrs))
-    } else {
-        Ok(None)
+/// Set the flag `path` of a tool.
+fn parse_tool_flag(attrs: &mut ToolAttrs, path: &syn::Path, value: bool) -> Result<()> {
+    match argument_name(path).as_str() {
+        "read_only" => attrs.read_only = Some(value),
+        "destructive" => attrs.destructive = Some(value),
+        "idempotent" => attrs.idempotent = Some(value),
+        "open_world" => attrs.open_world = Some(value),
+        "always" => attrs.always = value,
+        "defaults" => attrs.defaults = value,
+        "flat" => attrs.flat = value,
+        _ => return Err(unknown_argument("#[tool]", path)),
     }
+    Ok(())
+}
+
+/// Set the `name = value` argument `meta` of a tool.
+fn parse_tool_value(attrs: &mut ToolAttrs, meta: &syn::MetaNameValue) -> Result<()> {
+    let value = &meta.value;
+    match argument_name(&meta.path).as_str() {
+        "title" => attrs.title = Some(parse_string_lit(value)?),
+        "output_schema" => attrs.output_schema = Some(parse_output_schema_type(value)?),
+        "description" => attrs.description = Some(value.clone()),
+        "input_schema" => attrs.input_schema = Some(value.clone()),
+        "icon" => attrs.icons.push(parse_string_lit(value)?),
+        "icons" => attrs.icons.extend(parse_icons_from_expr(value)?),
+        "task_support" => {
+            return Err(syn::Error::new(
+                meta.path.span(),
+                "task_support was removed: a tool answers with a task by returning \
+                 Task or CallToolResponse::Task when ServerCtx::accepts_tasks holds",
+            ));
+        }
+        _ => {
+            // An unknown name is the error to report, whatever its value is.
+            let flag = parse_bool_lit(value);
+            parse_tool_flag(attrs, &meta.path, *flag.as_ref().unwrap_or(&true))?;
+            flag?;
+        }
+    }
+    Ok(())
+}
+
+/// Return the name of an attribute argument, or an empty name for a path of
+/// several segments.
+fn argument_name(path: &syn::Path) -> String {
+    path.get_ident()
+        .map(ToString::to_string)
+        .unwrap_or_default()
+}
+
+/// The error for an argument that the attribute `label` does not have.
+fn unknown_argument(label: &str, path: &syn::Path) -> syn::Error {
+    syn::Error::new(
+        path.span(),
+        format!("Unknown {label} argument: {}", argument_name(path)),
+    )
 }
 
 /// Parse the comma-separated metas of an attribute, allowing a bare path.
@@ -453,45 +439,21 @@ pub fn parse_group_meta(attrs: &[syn::Attribute]) -> Result<Option<GroupMeta>> {
         }
         found = true;
 
-        for meta_item in parse_attr_metas(attr, "#[group]")? {
-            match meta_item {
-                Meta::NameValue(item) => {
-                    let ident = item.path.get_ident().ok_or_else(|| {
-                        syn::Error::new(item.path.span(), "invalid #[group] argument")
-                    })?;
-                    match ident.to_string().as_str() {
-                        "name" => {
-                            meta.name = Some(parse_string_lit(&item.value)?);
-                        }
-                        "description" => {
-                            meta.description = Some(parse_string_lit(&item.value)?);
-                        }
-                        "show_deactivator" => {
-                            meta.show_deactivator = Some(parse_bool_lit(&item.value)?);
-                        }
-                        "on_activate" => {
-                            meta.on_activate = Some(parse_ident_from_expr(&item.value)?);
-                        }
-                        "on_deactivate" => {
-                            meta.on_deactivate = Some(parse_ident_from_expr(&item.value)?);
-                        }
-                        _ => {
-                            return Err(syn::Error::new(
-                                ident.span(),
-                                format!("Unknown #[group] argument: {ident}"),
-                            ));
-                        }
-                    }
-                }
-                Meta::Path(path) => {
-                    return Err(syn::Error::new(path.span(), "unsupported #[group] flag"));
-                }
-                Meta::List(list) => {
-                    return Err(syn::Error::new(
-                        list.span(),
-                        "unsupported #[group] list argument",
-                    ));
-                }
+        for item in parse_attr_metas(attr, "#[group]")? {
+            let Meta::NameValue(item) = &item else {
+                return Err(syn::Error::new(
+                    item.span(),
+                    "#[group] arguments have the form `name = value`",
+                ));
+            };
+            let value = &item.value;
+            match argument_name(&item.path).as_str() {
+                "name" => meta.name = Some(parse_string_lit(value)?),
+                "description" => meta.description = Some(parse_string_lit(value)?),
+                "show_deactivator" => meta.show_deactivator = Some(parse_bool_lit(value)?),
+                "on_activate" => meta.on_activate = Some(parse_ident_from_expr(value)?),
+                "on_deactivate" => meta.on_deactivate = Some(parse_ident_from_expr(value)?),
+                _ => return Err(unknown_argument("#[group]", &item.path)),
             }
         }
     }
@@ -499,155 +461,121 @@ pub fn parse_group_meta(attrs: &[syn::Attribute]) -> Result<Option<GroupMeta>> {
     Ok(found.then_some(meta))
 }
 
-/// Determine the tool return type kind.
-fn parse_tool_return(output: &syn::ReturnType) -> Result<ToolReturnKind> {
-    const RETURN_ERROR: &str = "tool methods must return Result<schema::CallToolResult>, \
-        Result<schema::Task>, Result<schema::CallToolResponse>, or ToolResult";
-
-    let ty = match output {
-        syn::ReturnType::Type(_, ty) => ty.as_ref(),
-        _ => {
-            return Err(syn::Error::new(output.span(), RETURN_ERROR));
-        }
+/// Return the declared return type of a tool, and the `T` of a
+/// `ToolResult<T>`.
+fn parse_tool_return(signature: &syn::Signature) -> Result<(syn::Type, Option<syn::Type>)> {
+    let refuse = |span| {
+        let message = "a tool must return ToolResult<T>, or a Result of schema::CallToolResult, \
+                       schema::Task, or schema::CallToolResponse";
+        Err(syn::Error::new(span, message))
     };
-
-    let syn::Type::Path(type_path) = ty else {
-        return Err(syn::Error::new(ty.span(), RETURN_ERROR));
+    let syn::ReturnType::Type(_, ty) = &signature.output else {
+        return refuse(signature.ident.span());
     };
-
-    let Some(segment) = type_path.path.segments.last() else {
-        return Err(syn::Error::new(ty.span(), RETURN_ERROR));
+    let syn::Type::Path(path) = ty.as_ref() else {
+        return refuse(ty.span());
     };
-
-    match segment.ident.to_string().as_str() {
-        "Result" => {
-            let inner = match &segment.arguments {
-                syn::PathArguments::AngleBracketed(args) => args.args.iter().find_map(|arg| {
-                    if let syn::GenericArgument::Type(ty) = arg {
-                        Some(ty)
-                    } else {
-                        None
-                    }
-                }),
+    let segment = path.path.segments.last().expect("a path has a segment");
+    let success = match &segment.arguments {
+        syn::PathArguments::AngleBracketed(arguments) => {
+            arguments.args.iter().find_map(|argument| match argument {
+                syn::GenericArgument::Type(ty) => Some(ty),
                 _ => None,
-            }
-            .ok_or_else(|| syn::Error::new(segment.span(), RETURN_ERROR))?;
-
-            if is_call_tool_result_type(inner) {
-                Ok(ToolReturnKind::CallResult)
-            } else if is_task_type(inner) {
-                Ok(ToolReturnKind::TaskResult)
-            } else if is_call_tool_response_type(inner) {
-                Ok(ToolReturnKind::CallResponse)
-            } else {
-                Err(syn::Error::new(inner.span(), RETURN_ERROR))
-            }
-        }
-        "ToolResult" => {
-            let output = match &segment.arguments {
-                syn::PathArguments::AngleBracketed(args) => args.args.iter().find_map(|arg| {
-                    if let syn::GenericArgument::Type(ty) = arg {
-                        Some(ty.clone())
-                    } else {
-                        None
-                    }
-                }),
-                _ => None,
-            };
-            Ok(ToolReturnKind::ToolResult {
-                output: Box::new(output),
             })
         }
-        _ => Err(syn::Error::new(segment.ident.span(), RETURN_ERROR)),
-    }
+        _ => None,
+    };
+    let output = match (segment.ident.to_string().as_str(), success) {
+        ("ToolResult", success) => success.cloned(),
+        ("Result", Some(success)) => {
+            let responses = ["CallToolResult", "Task", "CallToolResponse"];
+            if !responses
+                .iter()
+                .any(|response| type_path_ends_with(success, response))
+            {
+                return refuse(success.span());
+            }
+            None
+        }
+        _ => return refuse(ty.span()),
+    };
+    Ok((ty.as_ref().clone(), output))
 }
 
-/// Parse the context and ordinary parameters after a receiver or state
-/// argument.
-fn parse_tool_tail(
-    signature: &syn::Signature,
-    params: &[&syn::FnArg],
-    attrs: &ToolAttrs,
-) -> Result<(bool, ParamsKind, ToolReturnKind)> {
-    let mut has_ctx = false;
-    let mut start_index = 0;
-    if let Some(syn::FnArg::Typed(pat_type)) = params.first()
-        && is_server_ctx_type(pat_type.ty.as_ref())
-    {
-        has_ctx = true;
-        start_index = 1;
+/// Parse the parameters after a receiver or state argument, and return
+/// whether the first is the context.
+fn parse_tool_params(signature: &syn::Signature, attrs: &ToolAttrs) -> Result<(bool, ParamsKind)> {
+    let mut params: Vec<_> = signature
+        .inputs
+        .iter()
+        .skip(1)
+        .filter_map(|input| match input {
+            syn::FnArg::Typed(param) => Some(param),
+            syn::FnArg::Receiver(_) => None,
+        })
+        .collect();
+    let has_ctx = params.first().is_some_and(|param| {
+        matches!(*param.ty, syn::Type::Reference(_)) && is_server_ctx_type(&param.ty)
+    });
+    if has_ctx {
+        params.remove(0);
     }
-
-    let remaining = &params[start_index..];
-    let params_kind = if remaining.is_empty() {
-        if attrs.flat {
+    if let Some(param) = params.iter().find(|param| is_server_ctx_type(&param.ty)) {
+        return Err(syn::Error::new(
+            param.ty.span(),
+            "a tool takes one context parameter, `&ServerCtx`, before its other parameters",
+        ));
+    }
+    let kind = match params.as_slice() {
+        [] if attrs.flat => {
             return Err(syn::Error::new(
-                signature.inputs.span(),
+                signature.ident.span(),
                 "#[tool(flat)] requires at least one non-context parameter",
             ));
         }
-        ParamsKind::None
-    } else if remaining.len() == 1 {
-        let syn::FnArg::Typed(pat_type) = remaining[0] else {
-            return Err(syn::Error::new(
-                remaining[0].span(),
-                "parameter must be a typed parameter",
-            ));
-        };
-        let ty = pat_type.ty.as_ref();
-        if is_server_ctx_type(ty) {
-            return Err(syn::Error::new(
-                pat_type.ty.span(),
-                "only one &ServerCtx parameter is allowed",
-            ));
-        }
-        if is_unit_type(ty) {
-            if attrs.flat {
-                return Err(syn::Error::new(
-                    pat_type.ty.span(),
-                    "#[tool(flat)] cannot be used with unit parameters",
-                ));
-            }
-            ParamsKind::Unit
-        } else if attrs.flat {
-            ParamsKind::Flat(vec![parse_flat_param(pat_type)?])
-        } else {
-            ParamsKind::Typed(Box::new(ty.clone()))
-        }
-    } else {
-        let mut flat_params = Vec::new();
-        for param in remaining {
-            let syn::FnArg::Typed(pat_type) = param else {
-                return Err(syn::Error::new(
-                    param.span(),
-                    "flat tool parameters must be typed",
-                ));
-            };
-            let ty = pat_type.ty.as_ref();
-            if is_server_ctx_type(ty) {
-                return Err(syn::Error::new(
-                    pat_type.ty.span(),
-                    "only one &ServerCtx parameter is allowed",
-                ));
-            }
-            if is_unit_type(ty) {
-                return Err(syn::Error::new(
-                    pat_type.ty.span(),
-                    "unit parameters are not supported in flat tool signatures",
-                ));
-            }
-            flat_params.push(parse_flat_param(pat_type)?);
-        }
-        ParamsKind::Flat(flat_params)
+        [] => ParamsKind::None,
+        [param] if !attrs.flat && is_unit_type(&param.ty) => ParamsKind::Unit,
+        [param] if !attrs.flat => ParamsKind::Typed(param.ty.clone()),
+        params => ParamsKind::Flat(
+            params
+                .iter()
+                .map(|param| parse_flat_param(param))
+                .collect::<Result<_>>()?,
+        ),
     };
-
-    let return_kind = parse_tool_return(&signature.output)?;
-    Ok((has_ctx, params_kind, return_kind))
+    Ok((has_ctx, kind))
 }
 
-/// Validate that the receiver of a dispatched method is `&self`.
-fn validate_self_receiver(params: &[&syn::FnArg], role: &str) -> Result<()> {
-    match params.first() {
+/// Parse the signature and docs of a tool whose first parameter is checked.
+fn parse_tool(
+    signature: &syn::Signature,
+    docs: &[syn::Attribute],
+    attrs: ToolAttrs,
+) -> Result<ToolMethod> {
+    if signature.asyncness.is_none() {
+        return Err(syn::Error::new(
+            signature.fn_token.span(),
+            "tool functions must be async",
+        ));
+    }
+    let (has_ctx, params_kind) = parse_tool_params(signature, &attrs)?;
+    let (return_ty, output) = parse_tool_return(signature)?;
+    Ok(ToolMethod {
+        ident: signature.ident.clone(),
+        name: tool_name(&signature.ident)?,
+        docs: extract_doc_comment(docs),
+        has_ctx,
+        params_kind,
+        return_ty,
+        output,
+        attrs,
+    })
+}
+
+/// Check that a dispatched method takes `&self`: the generated code calls it
+/// through a shared reference.
+fn check_self_receiver(signature: &syn::Signature, role: &str) -> Result<()> {
+    match signature.inputs.first() {
         Some(syn::FnArg::Receiver(receiver))
             if receiver.reference.is_some() && receiver.mutability.is_none() =>
         {
@@ -657,52 +585,20 @@ fn validate_self_receiver(params: &[&syn::FnArg], role: &str) -> Result<()> {
             receiver.span(),
             format!("{role} methods take &self; use interior mutability for state"),
         )),
-        Some(arg) => Err(syn::Error::new(arg.span(), "first parameter must be &self")),
-        None => unreachable!("callers check for an empty parameter list"),
+        _ => Err(syn::Error::new(
+            signature.ident.span(),
+            format!("{role} methods take &self"),
+        )),
     }
 }
 
 /// Parse a tool method from an impl item if it has a #[tool] attribute.
-pub fn parse_tool_method(method: &syn::ImplItemFn) -> Result<Option<ToolMethod>> {
+fn parse_tool_method(method: &syn::ImplItemFn) -> Result<Option<ToolMethod>> {
     let Some(attrs) = parse_tool_attrs(&method.attrs)? else {
         return Ok(None);
     };
-
-    let ident = method.sig.ident.clone();
-    let name = ident.unraw().to_string();
-    let docs = extract_doc_comment(&method.attrs);
-
-    // Validate method signature
-    if method.sig.asyncness.is_none() {
-        return Err(syn::Error::new(
-            method.sig.span(),
-            "tool methods must be async",
-        ));
-    }
-
-    // Check parameters
-    let params: Vec<_> = method.sig.inputs.iter().collect();
-    if params.is_empty() {
-        return Err(syn::Error::new(
-            method.sig.inputs.span(),
-            "tool methods must take &self",
-        ));
-    }
-
-    // Validate the receiver: generated dispatch calls tools through &self.
-    validate_self_receiver(&params, "tool")?;
-
-    let (has_ctx, params_kind, return_kind) = parse_tool_tail(&method.sig, &params[1..], &attrs)?;
-
-    Ok(Some(ToolMethod {
-        ident,
-        name,
-        docs,
-        has_ctx,
-        params_kind,
-        return_kind,
-        attrs,
-    }))
+    check_self_receiver(&method.sig, "tool")?;
+    parse_tool(&method.sig, &method.attrs, attrs).map(Some)
 }
 
 /// Return a free tool function without the harvested attributes of its
@@ -724,64 +620,43 @@ pub fn parse_free_tool_function(
             "delegated tool functions must not be generic",
         ));
     }
-    if function.sig.asyncness.is_none() {
-        return Err(syn::Error::new(
-            function.sig.span(),
-            "delegated tool functions must be async",
-        ));
-    }
     let synthetic: syn::Attribute = if attr.is_empty() {
         syn::parse_quote!(#[tool])
     } else {
         syn::parse_quote!(#[tool(#attr)])
     };
     let attrs = parse_tool_attrs(&[synthetic])?.expect("synthetic tool attribute");
-    let params: Vec<_> = function.sig.inputs.iter().collect();
-    let Some(syn::FnArg::Typed(state)) = params.first() else {
-        return Err(syn::Error::new(
-            function.sig.inputs.span(),
-            "delegated tool functions must take a shared state reference first",
-        ));
+    let state = match function.sig.inputs.first() {
+        Some(syn::FnArg::Typed(state)) => state.ty.as_ref(),
+        Some(syn::FnArg::Receiver(_)) => {
+            return Err(syn::Error::new(
+                function.sig.ident.span(),
+                "a #[tool] method must be in an impl block with #[mcp_server] or #[group]",
+            ));
+        }
+        None => {
+            return Err(syn::Error::new(
+                function.sig.ident.span(),
+                "delegated tool functions must take a shared state reference first",
+            ));
+        }
     };
-    let syn::Type::Reference(reference) = state.ty.as_ref() else {
-        return Err(syn::Error::new(
-            state.ty.span(),
+    match state {
+        syn::Type::Reference(reference) if reference.mutability.is_none() => Ok(FreeToolInfo {
+            tool: parse_tool(&function.sig, &function.attrs, attrs)?,
+            state_ty: (*reference.elem).clone(),
+        }),
+        _ => Err(syn::Error::new(
+            state.span(),
             "delegated tool state must be a shared reference",
-        ));
-    };
-    if reference.mutability.is_some() {
-        return Err(syn::Error::new(
-            reference.span(),
-            "delegated tool state must be a shared reference",
-        ));
+        )),
     }
-    let (has_ctx, params_kind, return_kind) = parse_tool_tail(&function.sig, &params[1..], &attrs)?;
-    let ident = function.sig.ident.clone();
-    Ok(FreeToolInfo {
-        tool: ToolMethod {
-            name: ident.unraw().to_string(),
-            ident,
-            docs: extract_doc_comment(&function.attrs),
-            has_ctx,
-            params_kind,
-            return_kind,
-            attrs,
-        },
-        state_ty: (*reference.elem).clone(),
-        visibility: function.vis.clone(),
-    })
 }
 
 /// Parse a group factory method from an impl item if it has a #[group]
 /// attribute.
-pub fn parse_group_method(method: &syn::ImplItemFn) -> Result<Option<GroupMethod>> {
-    let group_attrs: Vec<_> = method
-        .attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident("group"))
-        .cloned()
-        .collect();
-    let Some(meta) = parse_group_meta(&group_attrs)? else {
+fn parse_group_method(method: &syn::ImplItemFn) -> Result<Option<GroupMethod>> {
+    let Some(meta) = parse_group_meta(&method.attrs)? else {
         return Ok(None);
     };
 
@@ -804,35 +679,24 @@ pub fn parse_group_method(method: &syn::ImplItemFn) -> Result<Option<GroupMethod
         ));
     }
 
-    let params: Vec<_> = method.sig.inputs.iter().collect();
-    if params.is_empty() {
+    check_self_receiver(&method.sig, "group")?;
+    if let Some(param) = method.sig.inputs.get(1) {
         return Err(syn::Error::new(
-            method.sig.inputs.span(),
-            "group methods must take &self",
-        ));
-    }
-
-    // Validate the receiver: generated dispatch calls group factories through
-    // &self.
-    validate_self_receiver(&params, "group")?;
-
-    if params.len() > 1 {
-        return Err(syn::Error::new(
-            params[1].span(),
+            param.span(),
             "group methods must not take additional parameters",
         ));
     }
 
     if matches!(method.sig.output, syn::ReturnType::Default) {
         return Err(syn::Error::new(
-            method.sig.output.span(),
+            method.sig.ident.span(),
             "group methods must return a group type",
         ));
     }
 
     Ok(Some(GroupMethod {
         ident: method.sig.ident.clone(),
-        segment_override: meta.name,
+        segment: meta.name,
     }))
 }
 
@@ -944,7 +808,7 @@ pub fn parse_impl_block(input: &TokenStream) -> Result<(ItemImpl, ServerInfo)> {
         }
     }
 
-    strip_tool_param_attrs(&mut impl_block);
+    strip_method_attrs(&mut impl_block);
 
     let info = ServerInfo {
         self_ty,
@@ -1035,7 +899,7 @@ mod tests {
     fn test_parse_tool_method_not_async() {
         let method: syn::ImplItemFn = syn::parse_quote! {
             #[tool]
-            fn test_tool(&mut self, context: &ServerCtx, params: TestParams) -> Result<schema::CallToolResult> {
+            fn test_tool(&self, context: &ServerCtx, params: TestParams) -> Result<schema::CallToolResult> {
                 Ok(schema::CallToolResult::new())
             }
         };
@@ -1060,7 +924,7 @@ mod tests {
             result
                 .unwrap_err()
                 .to_string()
-                .contains("only one &ServerCtx parameter is allowed")
+                .contains("a tool takes one context parameter")
         );
     }
 
@@ -1264,10 +1128,7 @@ mod tests {
 
         let tool = parse_tool_method(&method).unwrap().unwrap();
         assert!(matches!(tool.params_kind, ParamsKind::None));
-        assert!(matches!(
-            tool.return_kind,
-            ToolReturnKind::ToolResult { .. }
-        ));
+        assert_eq!(tool.output, None);
     }
 
     #[test]
@@ -1281,9 +1142,6 @@ mod tests {
 
         let tool = parse_tool_method(&method).unwrap().unwrap();
         assert!(matches!(tool.params_kind, ParamsKind::Unit));
-        assert!(matches!(
-            tool.return_kind,
-            ToolReturnKind::ToolResult { .. }
-        ));
+        assert_eq!(tool.output, None);
     }
 }

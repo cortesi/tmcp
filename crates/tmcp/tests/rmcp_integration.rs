@@ -16,7 +16,7 @@ mod tests {
     use serde_json::json;
     use tmcp::{
         Arguments, Client, Error, Result, Server, ServerCtx, ServerHandle, ServerHandler,
-        ToolError, schema::*,
+        TOOL_ERROR_INVALID_INPUT, schema::*,
     };
     use tokio::{
         io::{DuplexStream, duplex},
@@ -64,14 +64,18 @@ mod tests {
             }
 
             let Some(args) = arguments else {
-                return ToolError::invalid_input("echo: Missing arguments")
-                    .into_result()
-                    .map(CallToolResponse::Result);
+                return Ok(CallToolResult::error(
+                    TOOL_ERROR_INVALID_INPUT,
+                    "echo: Missing arguments",
+                )
+                .into());
             };
             let Some(message) = args.get::<String>("message") else {
-                return ToolError::invalid_input("echo: Missing message parameter")
-                    .into_result()
-                    .map(CallToolResponse::Result);
+                return Ok(CallToolResult::error(
+                    TOOL_ERROR_INVALID_INPUT,
+                    "echo: Missing message parameter",
+                )
+                .into());
             };
 
             Ok(CallToolResponse::Result(CallToolResult {

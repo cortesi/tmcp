@@ -673,6 +673,21 @@ impl ServerCtx {
         ctx
     }
 
+    /// Create a new context with the progress token and the other fields of
+    /// the `_meta` of a request.
+    pub(crate) fn with_meta(&self, meta: Option<&schema::RequestMeta>) -> Self {
+        let mut ctx = self.clone();
+        if let Some(token) = meta.and_then(|meta| meta.progress_token.clone()) {
+            ctx = ctx.with_progress_token(token);
+        }
+        if let Some(meta) = meta
+            && !meta.other.is_empty()
+        {
+            ctx = ctx.with_request_meta(meta.other.clone());
+        }
+        ctx
+    }
+
     /// Return one `_meta` field the client sent with the active request.
     #[must_use]
     pub fn request_meta(&self, key: &str) -> Option<&Value> {

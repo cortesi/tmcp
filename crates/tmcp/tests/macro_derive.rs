@@ -366,7 +366,52 @@ mod tests {
             .unwrap();
         let tools: ListToolsResult = serde_json::from_value(response).unwrap();
         assert!(tools.tools.is_empty());
-        server.pong(ctx.ctx()).await.unwrap();
+        let pong = server
+            .handle_request(ctx.ctx(), ClientRequest::ping())
+            .await
+            .unwrap();
+        assert_eq!(pong, serde_json::json!({}));
+    }
+
+    /// A handler with its own limit for custom requests.
+    struct LimitedHandler;
+
+    #[async_trait::async_trait]
+    impl ServerHandler for LimitedHandler {
+        async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("limited"))
+        }
+
+        fn custom_request_limit(&self) -> usize {
+            7
+        }
+    }
+
+    /// A handler that forwards every method.
+    struct ForwardingHandler(LimitedHandler);
+
+    #[delegate_server_handler(self.0)]
+    #[async_trait::async_trait]
+    impl ServerHandler for ForwardingHandler {}
+
+    #[test]
+    fn delegated_handler_forwards_the_custom_request_limit() {
+        assert_eq!(ForwardingHandler(LimitedHandler).custom_request_limit(), 7);
+    }
+
+    #[tokio::test]
+    async fn a_generated_tool_list_refuses_every_cursor() {
+        let ctx = TestServerContext::new();
+        let cursor = || Some(Cursor::from("3"));
+        let plain = TestServer.list_tools(ctx.ctx(), cursor()).await;
+        assert!(matches!(plain, Err(Error::InvalidParams(_))), "{plain:?}");
+        let toolset = ToolsetGroupServer::default()
+            .list_tools(ctx.ctx(), cursor())
+            .await;
+        assert!(
+            matches!(toolset, Err(Error::InvalidParams(_))),
+            "{toolset:?}"
+        );
     }
 
     #[tokio::test]
@@ -688,6 +733,57 @@ mod tests {
 
         let tools = server.list_tools(ctx.ctx(), None).await.unwrap();
         assert!(tools.tools.is_empty());
+    }
+
+    /// Add the count to the length of the text and of the state.
+    #[tool(defaults)]
+    async fn measure(
+        state: &DelegatedState,
+        text: String,
+        #[serde(default)] count: usize,
+    ) -> Result<CallToolResult> {
+        let total = state.0.len() + text.len() + count;
+        Ok(CallToolResult::new().with_text_content(total.to_string()))
+    }
+
+    /// Return the state.
+    #[tool]
+    async fn state_text(
+        state: &DelegatedState,
+        _ctx: &ServerCtx,
+        _params: (),
+    ) -> Result<CallToolResponse> {
+        let result = CallToolResult::new().with_text_content(state.0.as_str());
+        Ok(CallToolResponse::Result(result))
+    }
+
+    #[tool_group(state = DelegatedState, tools = [measure, state_text])]
+    struct StateTools;
+
+    struct StateServer;
+
+    #[mcp_server(tool_groups = [StateTools], tool_state_fn = resolve)]
+    impl StateServer {
+        async fn resolve(&self, _: Option<&tmcp::Arguments>) -> ToolResult<DelegatedState> {
+            Ok(DelegatedState("abc".to_owned()))
+        }
+    }
+
+    #[tokio::test]
+    async fn delegated_functions_take_flat_and_unit_parameters() {
+        let ctx = TestServerContext::new();
+        let arguments = tmcp::Arguments::new().insert("text", "four");
+        for (name, arguments, text) in [
+            ("measure", Some(arguments), "7"),
+            ("state_text", None, "abc"),
+        ] {
+            let response = StateServer
+                .call_tool(ctx.ctx(), name.to_owned(), arguments)
+                .await
+                .unwrap();
+            let result = response.into_result().expect("a result");
+            assert_eq!(result.text(), Some(text));
+        }
     }
 
     #[derive(Debug, Default)]

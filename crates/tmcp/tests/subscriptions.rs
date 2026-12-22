@@ -5,7 +5,8 @@ mod tests {
     use async_trait::async_trait;
     use serde_json::json;
     use tmcp::{
-        Arguments, Client, Result, Server, ServerCtx, ServerHandle, ServerHandler,
+        Arguments, Client, Group, Result, Server, ServerCtx, ServerHandle, ServerHandler,
+        ToolResult, ToolSet, group, mcp_server,
         schema::{
             self, CallToolResponse, CallToolResult, ServerDescription, ServerNotification,
             SubscriptionFilter, SupportedProtocolVersions, subscription_id,
@@ -169,5 +170,63 @@ mod tests {
             Some(schema::RequestId::String("sub-1".to_owned()))
         );
         assert_eq!(conn.recv().await["id"], 2);
+    }
+
+    /// A server whose operator holds a clone of its tools.
+    struct OperatedServer {
+        /// The tools of the server.
+        tools: ToolSet,
+    }
+
+    /// Tools for maintenance.
+    #[derive(Group)]
+    struct Maintenance;
+
+    #[group]
+    impl Maintenance {
+        #[tool]
+        async fn restart(&self) -> ToolResult {
+            Ok(CallToolResult::new().with_text_content("restarted"))
+        }
+    }
+
+    #[mcp_server(toolset = tools)]
+    impl OperatedServer {
+        #[group]
+        fn maintenance(&self) -> Maintenance {
+            Maintenance
+        }
+    }
+
+    #[tokio::test]
+    async fn an_operator_reveals_a_group_outside_any_request() {
+        let (server_reader, server_writer, client_reader, client_writer) = make_duplex_pair();
+        let tools = ToolSet::default();
+        let operator = tools.clone();
+        let server = ServerHandle::from_stream(
+            Server::new(move || OperatedServer {
+                tools: tools.clone(),
+            }),
+            server_reader,
+            server_writer,
+        )
+        .await
+        .expect("start server");
+        let mut client = Client::new("client", "1.0.0");
+        client
+            .connect_stream(client_reader, client_writer)
+            .await
+            .expect("init");
+        assert!(client.list_tools(None).await.unwrap().tools.is_empty());
+        let mut subscription = client.listen(filter()).await.expect("listen");
+
+        assert!(operator.activate_group("maintenance").await.unwrap());
+        server.send_server_notification(&ServerNotification::tool_list_changed());
+
+        let notification = subscription.next().await.expect("a notification");
+        assert_eq!(kind(&notification), "tools");
+        let list = client.list_tools(None).await.unwrap();
+        assert_eq!(list.tools[0].name, "maintenance.restart");
+        assert!(!operator.activate_group("maintenance").await.unwrap());
     }
 }

@@ -58,6 +58,13 @@
 //! `CallToolResponse::Task`, and only when `ServerCtx::accepts_tasks` holds;
 //! `tmcp::TaskStore::spawn` makes the task.
 //!
+//! `ToolResult<T>` is `Result<T, ToolError>`, and the model sees a `ToolError`
+//! as a failed call. `?` converts a `tmcp::Error` too, so a tool can use
+//! `ctx.elicit(...).await?`. An error with a protocol meaning, such as a
+//! request for client input, then answers the call as the protocol defines. A
+//! tool that builds an `InputRequiredResult` returns it with
+//! `Err(result.into())`.
+//!
 //! A delegated function uses the same optional context, parameter, and return
 //! shapes. Its first parameter is a shared state reference. The server
 //! resolver receives unchanged `Option<&Arguments>` before typed decoding and
@@ -191,7 +198,7 @@
 //!
 //! #[group]
 //! impl MathGroup {
-//!     async fn setup(&self, ctx: &ServerCtx) -> Result<()> { Ok(()) }
+//!     async fn setup(&self) -> Result<()> { Ok(()) }
 //!
 //!     #[tool]
 //!     async fn add(&self, a: f64, b: f64) -> ToolResult<Sum> { /* ... */ }
@@ -205,21 +212,36 @@
 #![warn(missing_docs)]
 
 use proc_macro2::TokenStream;
+use quote::quote;
 
 /// Code generation for servers, toolsets, and groups.
 mod codegen;
-/// Code generation for delegating server-handler impls.
-mod delegate;
 /// Derive expansion for tool response types and derive-merging attributes.
 mod derives;
+/// The `ServerHandler` methods and the macros that forward them.
+mod handler;
 /// Data model shared between parsing, validation, and code generation.
 mod model;
 /// Parsing of annotated impl blocks, attributes, and tool signatures.
 mod parse;
 /// Field-injection macros used internally by tmcp's schema module.
 mod schema_ext;
-/// Validation of forwarder-callback signatures.
-mod validate;
+
+/// Return an expansion, or its error as a compile error.
+fn finish(expansion: syn::Result<TokenStream>) -> proc_macro::TokenStream {
+    expansion
+        .unwrap_or_else(|error| error.to_compile_error())
+        .into()
+}
+
+/// Return an expansion, or its error next to the item, so that the item's
+/// other uses do not fail as well.
+fn finish_item(expansion: syn::Result<TokenStream>, item: &TokenStream) -> proc_macro::TokenStream {
+    finish(expansion.or_else(|error| {
+        let error = error.to_compile_error();
+        Ok(quote! { #error #item })
+    }))
+}
 
 /// Derive the ServerHandler methods from an impl block.
 #[proc_macro_attribute]
@@ -227,25 +249,22 @@ pub fn mcp_server(
     attr: proc_macro::TokenStream,
     input: proc_macro::TokenStream,
 ) -> proc_macro::TokenStream {
-    let attr_tokens = TokenStream::from(attr);
-    let input_tokens = TokenStream::from(input);
-
-    match codegen::expand_mcp_server(attr_tokens, &input_tokens) {
-        Ok(tokens) => tokens.into(),
-        Err(e) => e.to_compile_error().into(),
-    }
+    finish(codegen::server::expand_mcp_server(
+        attr.into(),
+        &input.into(),
+    ))
 }
 
 /// Delegate each omitted `ServerHandler` method to one inner handler.
+///
+/// `handle_request` is not delegated: its default calls the other methods, so
+/// that a method of the impl takes effect.
 #[proc_macro_attribute]
 pub fn delegate_server_handler(
     attr: proc_macro::TokenStream,
     input: proc_macro::TokenStream,
 ) -> proc_macro::TokenStream {
-    match delegate::expand(TokenStream::from(attr), TokenStream::from(input)) {
-        Ok(tokens) => tokens.into(),
-        Err(error) => error.to_compile_error().into(),
-    }
+    finish(handler::expand_delegate(attr.into(), input.into()))
 }
 
 /// Mark a server method or delegated free function as an MCP tool.
@@ -254,17 +273,11 @@ pub fn tool(
     attr: proc_macro::TokenStream,
     input: proc_macro::TokenStream,
 ) -> proc_macro::TokenStream {
-    let attr = TokenStream::from(attr);
-    let input = TokenStream::from(input);
-    if syn::parse2::<syn::ItemFn>(input.clone())
-        .is_ok_and(|function| matches!(function.sig.inputs.first(), Some(syn::FnArg::Receiver(_))))
-    {
-        return input.into();
-    }
-    match codegen::expand_free_tool(&attr, &input) {
-        Ok(tokens) => tokens.into(),
-        Err(error) => error.to_compile_error().into(),
-    }
+    let input = input.into();
+    finish_item(
+        codegen::tool::expand_free_tool(&attr.into(), &input),
+        &input,
+    )
 }
 
 /// Generate a static group of delegated free tools.
@@ -277,13 +290,10 @@ pub fn tool_group(
     attr: proc_macro::TokenStream,
     input: proc_macro::TokenStream,
 ) -> proc_macro::TokenStream {
-    match codegen::tool_group::expand_tool_group(
-        &TokenStream::from(attr),
-        &TokenStream::from(input),
-    ) {
-        Ok(tokens) => tokens.into(),
-        Err(error) => error.to_compile_error().into(),
-    }
+    finish(codegen::tool_group::expand_tool_group(
+        attr.into(),
+        input.into(),
+    ))
 }
 
 /// Mark a group impl block or group factory method.
@@ -297,8 +307,11 @@ pub fn group(
     attr: proc_macro::TokenStream,
     input: proc_macro::TokenStream,
 ) -> proc_macro::TokenStream {
-    codegen::group::expand_group_attribute(&TokenStream::from(attr), &TokenStream::from(input))
-        .into()
+    let input = input.into();
+    finish_item(
+        codegen::group::expand_group_attribute(&attr.into(), &input),
+        &input,
+    )
 }
 
 /// Add serde + schemars derives for tool parameter structs.
@@ -332,7 +345,7 @@ pub fn derive_tool_response(input: proc_macro::TokenStream) -> proc_macro::Token
 #[proc_macro_derive(Group, attributes(tmcp_group_meta, group))]
 pub fn derive_group(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = syn::parse_macro_input!(input as syn::DeriveInput);
-    codegen::group::expand_derive_group(&input).into()
+    finish(codegen::group::expand_derive_group(&input))
 }
 
 /// Adds the MCP `_meta` field to a struct with proper serde attributes and

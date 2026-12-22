@@ -10,7 +10,7 @@ mod tests {
     use serde_json::json;
     use tmcp::{
         Arguments, Error, Group, GroupConfig, RequestContext, Result, ServerCtx, ServerHandler,
-        ToolFuture, ToolSet, Visibility, group, mcp_server,
+        ToolFuture, ToolResult, ToolSet, Visibility, group, mcp_server,
         schema::{
             CallToolResult, ClientCapabilities, Era, ProtocolVersion, ServerNotification, Tool,
             ToolSchema,
@@ -56,6 +56,76 @@ mod tests {
         fn network(&self) -> Network {
             Network
         }
+    }
+
+    /// A group with hooks, a nested group, and a tool that stays visible.
+    #[derive(Clone, Group)]
+    #[group(on_activate = open, on_deactivate = close)]
+    struct Vault {
+        /// Whether the hooks left the vault open.
+        opened: Arc<AtomicBool>,
+    }
+
+    #[group]
+    impl Vault {
+        async fn open(&self) -> Result<()> {
+            self.opened.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<()> {
+            self.opened.store(false, Ordering::Relaxed);
+            Ok(())
+        }
+
+        #[tool(always)]
+        async fn is_open(&self) -> ToolResult {
+            let open = self.opened.load(Ordering::Relaxed);
+            Ok(CallToolResult::new().with_text_content(open.to_string()))
+        }
+
+        #[group(name = "disk")]
+        fn files(&self) -> FileOps {
+            FileOps
+        }
+    }
+
+    #[derive(Default)]
+    struct VaultServer {
+        tools: ToolSet,
+        opened: Arc<AtomicBool>,
+    }
+
+    #[mcp_server(toolset = tools)]
+    impl VaultServer {
+        #[group]
+        fn vault(&self) -> Vault {
+            Vault {
+                opened: self.opened.clone(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_groups_route_by_their_segments_and_run_hooks() {
+        let server = VaultServer::default();
+        let ctx = TestServerContext::new();
+        let call = async |name: &str| {
+            let response = server.call_tool(ctx.ctx(), name.to_owned(), None).await?;
+            Ok::<_, Error>(response.into_result().expect("a result"))
+        };
+        assert_eq!(call("vault.is_open").await.unwrap().text(), Some("false"));
+        assert!(matches!(
+            call("vault.disk.read_file").await,
+            Err(Error::ToolNotFound(name)) if name == "vault.disk.read_file"
+        ));
+        call("vault.activate").await.unwrap();
+        assert_eq!(call("vault.is_open").await.unwrap().text(), Some("true"));
+        call("vault.disk.activate").await.unwrap();
+        call("vault.disk.read_file").await.unwrap();
+        call("vault.deactivate").await.unwrap();
+        assert_eq!(call("vault.is_open").await.unwrap().text(), Some("false"));
+        assert!(call("vault.disk.read_file").await.is_err());
     }
 
     fn ok_handler<'a>(_ctx: &'a ServerCtx, _args: Option<Arguments>) -> ToolFuture<'a> {
@@ -107,13 +177,11 @@ mod tests {
             .unwrap();
         tools.register_exclusion(&["mode_a", "mode_b"]).unwrap();
 
-        let ctx = TestServerContext::new();
-
-        tools.activate_group("mode_a", ctx.ctx()).await.unwrap();
+        tools.activate_group("mode_a").await.unwrap();
         assert!(tools.is_group_active("mode_a"));
         assert!(!tools.is_group_active("mode_b"));
 
-        tools.activate_group("mode_b", ctx.ctx()).await.unwrap();
+        tools.activate_group("mode_b").await.unwrap();
         assert!(!tools.is_group_active("mode_a"));
         assert!(tools.is_group_active("mode_b"));
     }
@@ -135,21 +203,16 @@ mod tests {
             })
             .unwrap();
 
-        let ctx = TestServerContext::new();
-
-        let result = tools.activate_group("database.write", ctx.ctx()).await;
+        let result = tools.activate_group("database.write").await;
         assert!(matches!(result, Err(Error::GroupInactive { .. })));
 
-        tools.activate_group("database", ctx.ctx()).await.unwrap();
-        tools
-            .activate_group("database.write", ctx.ctx())
-            .await
-            .unwrap();
+        tools.activate_group("database").await.unwrap();
+        tools.activate_group("database.write").await.unwrap();
 
         assert!(tools.is_group_active("database"));
         assert!(tools.is_group_active("database.write"));
 
-        tools.deactivate_group("database", ctx.ctx()).await.unwrap();
+        tools.deactivate_group("database").await.unwrap();
         assert!(!tools.is_group_active("database"));
         assert!(!tools.is_group_active("database.write"));
     }
@@ -203,8 +266,6 @@ mod tests {
     #[tokio::test]
     async fn test_activation_hooks() {
         let tools = ToolSet::default();
-        let ctx = TestServerContext::new();
-
         let activated = Arc::new(AtomicBool::new(false));
         let flag = activated.clone();
 
@@ -213,7 +274,7 @@ mod tests {
                 name: "file_ops".to_string(),
                 description: "File operations".to_string(),
                 parent: None,
-                on_activate: Some(Box::new(move |_ctx| {
+                on_activate: Some(Box::new(move || {
                     let flag = flag.clone();
                     Box::pin(async move {
                         flag.store(true, Ordering::Relaxed);
@@ -225,7 +286,7 @@ mod tests {
             })
             .unwrap();
 
-        tools.activate_group("file_ops", ctx.ctx()).await.unwrap();
+        tools.activate_group("file_ops").await.unwrap();
         assert!(activated.load(Ordering::Relaxed));
     }
 
@@ -249,8 +310,8 @@ mod tests {
         assert!(list.tools.iter().any(|t| t.name == "file_ops.activate"));
         assert!(!list.tools.iter().any(|t| t.name == "file_ops.deactivate"));
 
-        tools.activate_group("file_ops", ctx.ctx()).await.unwrap();
-        tools.deactivate_group("file_ops", ctx.ctx()).await.unwrap();
+        tools.activate_group("file_ops").await.unwrap();
+        tools.deactivate_group("file_ops").await.unwrap();
     }
 
     #[tokio::test]
@@ -263,8 +324,7 @@ mod tests {
             .register_group(group_config("network", "Network operations"))
             .unwrap();
 
-        let ctx = TestServerContext::new();
-        tools.activate_group("file_ops", ctx.ctx()).await.unwrap();
+        tools.activate_group("file_ops").await.unwrap();
 
         let groups = tools.list_groups();
         assert_eq!(groups.len(), 2);
@@ -332,19 +392,13 @@ mod tests {
         let server = Arc::new(AutomationHub::default());
         let ctx = TestServerContext::new();
         server.list_tools(ctx.ctx(), None).await.unwrap();
-        let ctx = ctx.ctx().clone();
 
         let handles: Vec<_> = (0..10)
             .map(|i| {
                 let server = server.clone();
-                let ctx = ctx.clone();
                 tokio::spawn(async move {
                     let group = if i % 2 == 0 { "file_ops" } else { "network" };
-                    let _ = server
-                        .tools
-                        .activate_group(group, &ctx)
-                        .await
-                        .unwrap_or(false);
+                    let _ = server.tools.activate_group(group).await.unwrap_or(false);
                 })
             })
             .collect();
@@ -401,7 +455,7 @@ mod tests {
         assert!(matches!(error, Error::ToolNotFound(_)), "{error:?}");
 
         // The operator changes the visible set.
-        tools.activate_group("ops", &modern).await.unwrap();
+        tools.activate_group("ops").await.unwrap();
         assert_eq!(names(&modern), ["ops.restart"]);
     }
 
@@ -422,6 +476,27 @@ mod tests {
             tools.list_tools(&modern(&ctx), None).unwrap().tools.len(),
             1
         );
+    }
+
+    #[test]
+    fn registration_refuses_invalid_tool_names() {
+        let tools = ToolSet::default();
+        let long = "x".repeat(129);
+        for name in ["my tool", "a,b", "gr\u{fc}n", "", long.as_str()] {
+            let error = tools
+                .register(name, Tool::new(name, ToolSchema::default()), ok_handler)
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidConfiguration(_)),
+                "{name}: {error:?}"
+            );
+        }
+        let longest = "x".repeat(128);
+        for name in ["My-tool_2", longest.as_str()] {
+            tools
+                .register(name, Tool::new(name, ToolSchema::default()), ok_handler)
+                .unwrap();
+        }
     }
 
     #[test]

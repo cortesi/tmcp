@@ -10,7 +10,7 @@ use serde_json::json;
 use tmcp::{
     Result, Server, ServerCtx, ServerHandle, ServerHandler,
     schema::{self},
-    testutils::{TestServerContext, make_duplex_pair},
+    testutils::{TestServerContext, WireConnection, make_duplex_pair},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -183,4 +183,88 @@ async fn tools_call_meta_progress_token_reaches_server_context() {
     }
 
     server_handle.stop().await.ok();
+}
+
+/// A server that reports progress and the `x/y` metadata of each request.
+struct MetaEcho;
+
+impl MetaEcho {
+    /// Report progress, and return the text of the `x/y` metadata.
+    fn echo(ctx: &ServerCtx) -> String {
+        ctx.send_progress("working");
+        ctx.request_meta("x/y")
+            .map_or_else(|| "none".to_owned(), ToString::to_string)
+    }
+}
+
+#[async_trait]
+impl ServerHandler for MetaEcho {
+    async fn describe(&self, _ctx: &ServerCtx) -> Result<schema::ServerDescription> {
+        Ok(schema::ServerDescription::new("meta-echo"))
+    }
+
+    async fn list_tools(
+        &self,
+        ctx: &ServerCtx,
+        _cursor: Option<schema::Cursor>,
+    ) -> Result<schema::ListToolsResult> {
+        let tool = schema::Tool::new(Self::echo(ctx), schema::ToolSchema::default());
+        Ok(schema::ListToolsResult::new().with_tool(tool))
+    }
+
+    async fn read_resource(
+        &self,
+        ctx: &ServerCtx,
+        uri: String,
+    ) -> Result<schema::ReadResourceResult> {
+        Ok(schema::ReadResourceResult::new()
+            .with_content(schema::ResourceContents::text(uri, Self::echo(ctx))))
+    }
+}
+
+#[tokio::test]
+async fn each_method_sees_the_progress_token_and_the_metadata() {
+    let mut conn = WireConnection::start(|| MetaEcho).await.expect("start");
+    conn.send(&json!({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "wire", "version": "1"}
+        }
+    }))
+    .await;
+    conn.recv().await;
+    let modern = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+    for (era, extra) in [("legacy", json!({})), ("modern", modern)] {
+        for (method, params, value) in [
+            (
+                "resources/read",
+                json!({"uri": "file:///a"}),
+                "/result/contents/0/text",
+            ),
+            ("tools/list", json!({}), "/result/tools/0/name"),
+        ] {
+            let mut params = params;
+            params["_meta"] = extra.clone();
+            params["_meta"]["progressToken"] = json!("p");
+            params["_meta"]["x/y"] = json!(1);
+            conn.send(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+                .await;
+            let progress = conn.recv().await;
+            assert_eq!(
+                progress["params"]["progressToken"], "p",
+                "{era} {method}: {progress}"
+            );
+            let response = conn.recv().await;
+            assert_eq!(
+                response.pointer(value),
+                Some(&json!("1")),
+                "{era} {method}: {response}"
+            );
+        }
+    }
 }

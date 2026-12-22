@@ -43,15 +43,9 @@ mod tests {
             Ok(())
         }
 
-        async fn pong(&self, _ctx: &ClientCtx) -> Result<()> {
-            self.calls.lock().unwrap().push("ping".into());
-            Ok(())
-        }
-
         async fn create_message(
             &self,
             _ctx: &ClientCtx,
-            _method: &str,
             _params: CreateMessageParams,
         ) -> Result<CreateMessageResult> {
             self.calls.lock().unwrap().push("create_message".into());
@@ -94,10 +88,6 @@ mod tests {
     impl ServerHandler for TestServerHandler {
         async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
             Ok(ServerDescription::new("test-server").with_version("1.0.0"))
-        }
-
-        async fn pong(&self, _ctx: &ServerCtx) -> Result<()> {
-            Ok(())
         }
     }
 
@@ -152,12 +142,16 @@ mod tests {
         let (tx, _) = mpsc::channel(4);
         let ctx = test_client_ctx(tx);
 
-        connection.pong(&ctx).await.expect("Ping failed");
+        let pong = connection
+            .handle_request(&ctx, ServerRequest::Ping { _meta: None })
+            .await
+            .expect("Ping failed");
+        assert_eq!(pong, serde_json::json!({}));
 
         let params = CreateMessageParams::user_message("Hello").with_max_tokens(1000);
 
         let result = connection
-            .create_message(&ctx, "test", params)
+            .create_message(&ctx, params)
             .await
             .expect("Create message failed");
         assert_eq!(result.model, "test-model");
@@ -166,7 +160,6 @@ mod tests {
         assert_eq!(roots.roots.len(), 1);
 
         let calls = connection.calls.lock().unwrap();
-        assert!(calls.contains(&"ping".to_string()));
         assert!(calls.contains(&"create_message".to_string()));
         assert!(calls.contains(&"list_roots".to_string()));
     }

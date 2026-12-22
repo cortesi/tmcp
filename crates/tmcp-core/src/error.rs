@@ -187,12 +187,14 @@ impl From<InputRequiredResult> for Error {
     }
 }
 
-#[derive(Debug, Clone, Error)]
-/// Error type for tool calls that should be surfaced as tool results.
+/// The error of a tool that returns [`ToolResult`]. The model sees it as a
+/// tool result with `isError`.
 ///
-/// An [`Error`] converts into it with `?` and keeps its meaning: the call is
-/// then answered with that protocol outcome, not with a tool result. This is
-/// how a tool returns an [`InputRequiredResult`].
+/// `?` converts an [`enum@Error`] or an [`InputRequiredResult`] into it. A
+/// failure becomes a tool error. An outcome that the protocol defines for the
+/// request stays that outcome: an input-required result, a missing client
+/// capability, a rejected input state, or a cancellation.
+#[derive(Debug, Clone, Error)]
 #[error("{code}: {message}")]
 pub struct ToolError {
     /// Error code identifier for the tool failure.
@@ -201,8 +203,8 @@ pub struct ToolError {
     pub message: String,
     /// Optional structured payload to return with the error.
     pub structured: Option<Value>,
-    /// The protocol outcome that this error stands for, if any.
-    outcome: Option<Box<Error>>,
+    /// The error that answers the request in place of a tool result.
+    protocol: Option<Box<Error>>,
 }
 
 /// Standard error code for invalid input parameters.
@@ -221,7 +223,7 @@ impl ToolError {
             code,
             message: message.into(),
             structured: None,
-            outcome: None,
+            protocol: None,
         }
     }
 
@@ -250,36 +252,49 @@ impl ToolError {
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(TOOL_ERROR_INTERNAL, message)
     }
-
-    /// Return the answer to the tool call: an error result for the client's
-    /// model.
-    ///
-    /// # Errors
-    ///
-    /// Returns the protocol outcome when this error came from an [`Error`].
-    pub fn into_result(self) -> Result<CallToolResult> {
-        if let Some(outcome) = self.outcome {
-            return Err(*outcome);
-        }
-        let result = CallToolResult::error(self.code, self.message);
-        Ok(match self.structured {
-            Some(structured) => result.with_structured_content(structured),
-            None => result,
-        })
-    }
 }
 
 impl From<Error> for ToolError {
     fn from(error: Error) -> Self {
-        let mut tool_error = Self::internal(error.to_string());
-        tool_error.outcome = Some(Box::new(error));
-        tool_error
+        let message = error.to_string();
+        match error {
+            Error::InvalidParams(message) => Self::invalid_input(message),
+            Error::ResourceNotFound { .. } => Self::not_found(message),
+            Error::Timeout { .. } => Self::timeout(message),
+            Error::InputRequired(_)
+            | Error::MissingClientCapability(_)
+            | Error::InputExpired(_)
+            | Error::Cancelled { .. } => Self {
+                protocol: Some(Box::new(error)),
+                ..Self::internal(message)
+            },
+            _ => Self::internal(message),
+        }
     }
 }
 
 impl From<InputRequiredResult> for ToolError {
+    /// Ask for client input: a tool returns the input-required result with
+    /// `Err(result.into())`.
     fn from(result: InputRequiredResult) -> Self {
         Error::from(result).into()
+    }
+}
+
+impl TryFrom<ToolError> for CallToolResult {
+    type Error = Error;
+
+    /// Return the tool result of the error, or the protocol error that
+    /// answers the request in its place.
+    fn try_from(error: ToolError) -> Result<Self> {
+        if let Some(protocol) = error.protocol {
+            return Err(*protocol);
+        }
+        let mut result = Self::error(error.code, error.message);
+        if let Some(structured) = error.structured {
+            result = result.with_structured_content(structured);
+        }
+        Ok(result)
     }
 }
 
@@ -317,35 +332,56 @@ pub type ToolResult<T = CallToolResult> = StdResult<T, ToolError>;
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     #[test]
-    fn a_tool_error_becomes_an_error_result() {
-        let result = ToolError::invalid_input("no name")
-            .with_structured(json!({"field": "name"}))
-            .into_result()
-            .unwrap();
-        assert!(result.is_error());
-        assert_eq!(result.text(), Some("no name"));
-        assert_eq!(result.structured_content, Some(json!({"field": "name"})));
+    fn failures_become_tool_errors() {
+        for (error, code) in [
+            (
+                Error::InvalidParams("bad".to_owned()),
+                TOOL_ERROR_INVALID_INPUT,
+            ),
+            (
+                Error::ResourceNotFound {
+                    uri: "file:///a".to_owned(),
+                },
+                TOOL_ERROR_NOT_FOUND,
+            ),
+            (
+                Error::Timeout {
+                    request_id: "1".to_owned(),
+                    timeout_ms: 5,
+                },
+                TOOL_ERROR_TIMEOUT,
+            ),
+            (Error::Transport("down".to_owned()), TOOL_ERROR_INTERNAL),
+        ] {
+            let result = CallToolResult::try_from(ToolError::from(error)).expect("a tool result");
+            assert!(result.is_error());
+            assert_eq!(result.structured_content.expect("structured")["code"], code);
+        }
     }
 
     #[test]
-    fn a_protocol_outcome_survives_a_tool_error() {
-        fn ask() -> ToolResult {
-            Err(InputRequiredResult::new()
-                .list_roots("roots")
-                .with_state(&1)?
-                .into())
+    fn protocol_outcomes_survive_the_tool_error() {
+        let input = InputRequiredResult::new()
+            .with_state(&"step")
+            .expect("state");
+        let outcome = CallToolResult::try_from(ToolError::from(input));
+        assert!(
+            matches!(&outcome, Err(Error::InputRequired(input)) if input.request_state.is_some()),
+            "{outcome:?}"
+        );
+        for error in [
+            Error::MissingClientCapability(Box::default()),
+            Error::InputExpired("used".to_owned()),
+            Error::Cancelled {
+                request_id: "1".to_owned(),
+            },
+        ] {
+            let text = error.to_string();
+            let outcome = CallToolResult::try_from(ToolError::from(error));
+            assert_eq!(outcome.expect_err("a protocol error").to_string(), text);
         }
-        let Err(Error::InputRequired(result)) = ask().unwrap_err().into_result() else {
-            panic!("the input-required result was lost");
-        };
-        assert_eq!(result.request_state.as_deref(), Some("1"));
-
-        let closed = ToolError::from(Error::ConnectionClosed).into_result();
-        assert!(matches!(closed, Err(Error::ConnectionClosed)));
     }
 }

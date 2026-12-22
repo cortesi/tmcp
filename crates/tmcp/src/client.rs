@@ -214,7 +214,6 @@ impl Client<()> {
     /// rather than allowing runtime failures from missing handlers.
     ///
     /// The handler receives callbacks when the server initiates requests:
-    /// - [`ClientHandler::pong`] - Server health checks
     /// - [`ClientHandler::create_message`] - LLM sampling requests (if
     ///   capability enabled)
     /// - [`ClientHandler::list_roots`] - Filesystem root discovery
@@ -836,7 +835,7 @@ where
                 }
                 InputRequest::CreateMessage(params) => serde_json::to_value(
                     self.connection
-                        .create_message(context, "sampling/createMessage", (**params).clone())
+                        .create_message(context, (**params).clone())
                         .await?,
                 ),
                 InputRequest::ListRoots(_) => {
@@ -1546,11 +1545,7 @@ pub async fn handle_server_request<C: ClientHandler + ?Sized>(
 
     let result = if is_server_request_method(&method) {
         match parse_typed_request::<ServerRequest>(&method, params) {
-            Ok(server_request) => {
-                connection
-                    .handle_request(context, server_request, &method)
-                    .await
-            }
+            Ok(server_request) => connection.handle_request(context, server_request).await,
             Err(e) => Err(e),
         }
     } else {

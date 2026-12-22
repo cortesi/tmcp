@@ -44,11 +44,6 @@ mod tests {
 
     #[async_trait]
     impl ClientHandler for TestClient {
-        async fn pong(&self, _context: &ClientCtx) -> Result<()> {
-            self.track_call("client_pong");
-            Ok(())
-        }
-
         async fn list_roots(&self, _context: &ClientCtx) -> Result<ListRootsResult> {
             self.track_call("list_roots");
             Ok(ListRootsResult {
@@ -65,7 +60,6 @@ mod tests {
         async fn create_message(
             &self,
             _context: &ClientCtx,
-            _method: &str,
             params: CreateMessageParams,
         ) -> Result<CreateMessageResult> {
             self.track_call("create_message");
@@ -115,11 +109,6 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for TestServer {
-        async fn pong(&self, _context: &ServerCtx) -> Result<()> {
-            self.track_call("server_pong");
-            Ok(())
-        }
-
         async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
             Ok(ServerDescription::new("test-server").with_version("1.0.0"))
         }
@@ -225,17 +214,11 @@ mod tests {
             .expect("Initialize failed");
 
         // Test 1: Server pings client during tool execution
-        client_calls.lock().unwrap().clear();
-        client
+        let result = client
             .call_tool("ping_client", ())
             .await
             .expect("ping_client tool failed");
-
-        assert_eq!(
-            client_calls.lock().unwrap().as_slice(),
-            &["client_pong"],
-            "Server should have pinged client"
-        );
+        assert_eq!(result.text(), Some("Client pinged"));
 
         // Test 2: Server queries client roots during tool execution
         client_calls.lock().unwrap().clear();
@@ -310,26 +293,19 @@ mod tests {
 
         // Client pings server (normal direction)
         client.ping().await.expect("Client->Server ping failed");
-        assert!(
-            server_calls
-                .lock()
-                .unwrap()
-                .contains(&"server_pong".to_string()),
-            "Server should respond to client ping"
-        );
 
         // Server pings client (reverse direction via tool call)
-        client_calls.lock().unwrap().clear();
-        client
+        let result = client
             .call_tool("ping_client", ())
             .await
             .expect("Server->Client ping failed");
-        assert!(
-            client_calls
-                .lock()
-                .unwrap()
-                .contains(&"client_pong".to_string()),
-            "Client should respond to server ping"
+        assert_eq!(result.text(), Some("Client pinged"));
+
+        // The framework answers a ping without a call to either handler.
+        assert_eq!(client_calls.lock().unwrap().as_slice(), &[] as &[String]);
+        assert_eq!(
+            server_calls.lock().unwrap().as_slice(),
+            &["tool_ping_client"]
         );
 
         shutdown_client_and_server(client, server_handle).await;

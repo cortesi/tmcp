@@ -8,7 +8,7 @@ mod tests {
     use std::collections::HashMap;
 
     use tmcp::{
-        Arguments, Error, Result, ServerCtx, ServerHandler, ToolError,
+        Arguments, Error, Result, ServerCtx, ServerHandler, TOOL_ERROR_INVALID_INPUT,
         schema::{self},
         testutils,
     };
@@ -97,15 +97,19 @@ mod tests {
 
                 // Validate arguments
                 let Some(args) = arguments else {
-                    return ToolError::invalid_input("Missing arguments")
-                        .into_result()
-                        .map(schema::CallToolResponse::Result);
+                    return Ok(schema::CallToolResult::error(
+                        TOOL_ERROR_INVALID_INPUT,
+                        "Missing arguments",
+                    )
+                    .into());
                 };
 
                 if args.get_value("required_param").is_none() {
-                    return ToolError::invalid_input("Missing required_param")
-                        .into_result()
-                        .map(schema::CallToolResponse::Result);
+                    return Ok(schema::CallToolResult::error(
+                        TOOL_ERROR_INVALID_INPUT,
+                        "Missing required_param",
+                    )
+                    .into());
                 }
 
                 Ok(schema::CallToolResponse::Result(

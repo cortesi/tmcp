@@ -1,262 +1,300 @@
-//! Expansion of plain (non-toolset) `#[mcp_server]` impl blocks.
+//! Expansion of `#[mcp_server]` impl blocks.
 
 use heck::ToSnakeCase;
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
-use syn::ext::IdentExt;
+use quote::{ToTokens, format_ident, quote};
+use syn::{Error, ItemImpl, Result, ext::IdentExt, spanned::Spanned};
 
 use crate::{
     codegen::{
-        build_tool_expr, delegated_descriptor_path, generate_tool_call_arm, tool_schema_expr,
-        with_tool_state_param,
+        dispatch::{dispatch, register_groups},
+        tool::{descriptor_path, flat_args_struct, tool_expr},
     },
-    model::{ForwarderParam, ServerInfo, ServerMacroArgs},
-    parse::{generic_param_idents, tokens_mention_ident},
+    handler::{CallbackCap, check_state_fn},
+    model::{ServerInfo, ServerMacroArgs},
+    parse::{generic_param_idents, parse_impl_block, path_name, tokens_mention_ident},
 };
 
-/// Generate the ServerHandler::call_tool implementation.
-pub fn generate_call_tool(info: &ServerInfo, args: &ServerMacroArgs) -> TokenStream {
-    let receiver = quote! { self };
-    let tool_matches = info
+/// Parse the `#[mcp_server]` macro inputs and emit the expanded tokens.
+pub fn expand_mcp_server(attr: TokenStream, input: &TokenStream) -> Result<TokenStream> {
+    let args = syn::parse2::<ServerMacroArgs>(attr)?;
+    let (impl_block, info) = parse_impl_block(input)?;
+    check_arguments(&args, &info, &impl_block)?;
+
+    let has_tools =
+        !(info.tools.is_empty() && args.tools.is_empty() && args.tool_groups.is_empty());
+    let (tool_methods, registration) = match &args.toolset {
+        Some(toolset) => toolset_methods(&info, &args, toolset),
+        None if has_tools => (fixed_methods(&info, &args), TokenStream::new()),
+        None => Default::default(),
+    };
+    // A ToolSet fills on the first request that reads it.
+    let prologue = args
+        .toolset
+        .as_ref()
+        .map(|_| quote! { self.__ensure_tools_registered()?; })
+        .unwrap_or_default();
+    let callbacks = args
+        .callbacks
+        .iter()
+        .map(|callback| {
+            let prologue = (callback.method == "describe").then_some(&prologue);
+            callback.expand(&impl_block, prologue)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let describe = (!args
+        .callbacks
+        .iter()
+        .any(|callback| callback.method == "describe"))
+    .then(|| describe_method(&info, &args, has_tools, &prologue));
+
+    let args_structs = info
         .tools
         .iter()
-        .map(|tool| generate_tool_call_arm(tool, &receiver, &info.struct_name));
-    let resolver = args.tool_state_fn.as_ref();
-    let delegated_matches = args.tools.iter().map(|path| {
-        let name = path
-            .segments
-            .last()
-            .expect("tool paths are non-empty")
-            .ident
-            .unraw()
-            .to_string();
-        let descriptor = delegated_descriptor_path(path);
-        quote! {
-            #name => {
-                let state = match self.#resolver(arguments.as_ref()).await {
-                    Ok(state) => state,
-                    Err(error) => return error.into_result().map(::tmcp::schema::CallToolResponse::Result),
-                };
-                #descriptor::call(state, context, arguments).await
-            }
-        }
-    });
-    let group_dispatch = args.tool_groups.iter().map(|group| {
-        quote! {
-            if <#group as ::tmcp::ToolGroup>::NAMES.contains(&name.as_str()) {
-                let state = match self.#resolver(arguments.as_ref()).await {
-                    Ok(state) => state,
-                    Err(error) => return error.into_result().map(::tmcp::schema::CallToolResponse::Result),
-                };
-                return <#group as ::tmcp::ToolGroup>::call(
-                    state,
-                    context,
-                    &name,
-                    arguments,
-                )
-                .await;
-            }
-        }
-    });
+        .filter_map(|tool| flat_args_struct(tool, &info.struct_name));
+    let names = info.tools.iter().map(|tool| &tool.name);
+    let self_ty = &info.self_ty;
+    let (impl_generics, _, where_clause) = info.generics.split_for_impl();
 
+    Ok(quote! {
+        #(#args_structs)*
+        #impl_block
+
+        impl #impl_generics #self_ty #where_clause {
+            /// Exact names of tools declared as methods on this server.
+            pub const NAMES: &'static [&'static str] = &[#(#names),*];
+
+            #registration
+        }
+
+        #[::tmcp::__private::async_trait::async_trait]
+        impl #impl_generics ::tmcp::ServerHandler for #self_ty #where_clause {
+            #describe
+            #(#callbacks)*
+            #tool_methods
+        }
+    })
+}
+
+/// Check the macro arguments against each other and the impl block.
+fn check_arguments(args: &ServerMacroArgs, info: &ServerInfo, impl_block: &ItemImpl) -> Result<()> {
+    let delegated = args.tools.first().or(args.tool_groups.first());
+    match (delegated, &args.tool_state_fn) {
+        (Some(path), None) => {
+            return Err(Error::new(
+                path.span(),
+                "delegated tools and tool groups require tool_state_fn",
+            ));
+        }
+        (None, Some(function)) => {
+            return Err(Error::new(
+                function.span(),
+                "tool_state_fn requires at least one entry in tools or tool_groups",
+            ));
+        }
+        (Some(_), Some(function)) => check_state_fn(impl_block, function)?,
+        (None, None) => {}
+    }
+    if let (Some(param), None) = (&args.tool_state_param, &args.tool_state_fn) {
+        return Err(Error::new(
+            param.name.span(),
+            "tool_state_param requires tool_state_fn",
+        ));
+    }
+    if let Some(path) = args
+        .tools
+        .iter()
+        .find(|path| info.tools.iter().any(|tool| tool.name == path_name(path)))
+    {
+        return Err(Error::new(
+            path.span(),
+            format!("duplicate tool name `{}`", path_name(path)),
+        ));
+    }
+    if args.toolset.is_some() {
+        return Ok(());
+    }
+    if let Some(group) = info.groups.first() {
+        return Err(Error::new(
+            group.ident.span(),
+            "#[group] methods require #[mcp_server(toolset = field)]",
+        ));
+    }
+    if info.tools.is_empty() && delegated.is_none() && args.resources().is_none() {
+        return Err(Error::new(
+            info.self_ty.span(),
+            "No tool methods, delegated tools, tool groups, or resource callbacks found. Use \
+             #[tool], tools, tool_groups, or a resource callback argument",
+        ));
+    }
+    Ok(())
+}
+
+/// Build the expression for the definitions of the tools of a server: its
+/// methods, its delegated tools, and its delegated tool groups.
+fn tools_expr(info: &ServerInfo, args: &ServerMacroArgs) -> TokenStream {
+    let own = info
+        .tools
+        .iter()
+        .map(|tool| tool_expr(tool, &info.struct_name));
+    let own = quote! { ::std::vec![#(#own),*] };
+    if args.tools.is_empty() && args.tool_groups.is_empty() {
+        return own;
+    }
+    let descriptors = args.tools.iter().map(descriptor_path);
+    let groups = &args.tool_groups;
+    let state_param = args.tool_state_param.as_ref().map(|param| {
+        let (name, ty, description) = (
+            param.name.unraw().to_string(),
+            &param.ty,
+            &param.description,
+        );
+        quote! {
+            .map(|tool| {
+                ::tmcp::__private::with_state_param::<#ty>(tool, #name, #description)
+            })
+        }
+    });
     quote! {
+        {
+            let mut tools = #own;
+            let delegated = [
+                ::std::vec![#(#descriptors::schema()),*],
+                #(<#groups as ::tmcp::ToolGroup>::schemas()),*
+            ];
+            tools.extend(delegated.into_iter().flatten() #state_param);
+            tools
+        }
+    }
+}
+
+/// Build the tool methods of a server with a fixed list of tools.
+///
+/// A static holds the list, unless its expressions mention the generic
+/// parameters of the impl block or `Self`, which a static cannot name.
+fn fixed_methods(info: &ServerInfo, args: &ServerMacroArgs) -> TokenStream {
+    let tools = tools_expr(info, args);
+    let self_type = format_ident!("Self");
+    let mut scoped = generic_param_idents(&info.generics);
+    scoped.push(&self_type);
+    let list = if tokens_mention_ident(tools.clone(), &scoped) {
+        quote! { &::tmcp::__private::fixed_tools(#tools) }
+    } else {
+        quote! {
+            {
+                static TOOLS: ::std::sync::LazyLock<
+                    ::tmcp::Result<::std::vec::Vec<::tmcp::schema::Tool>>,
+                > = ::std::sync::LazyLock::new(|| ::tmcp::__private::fixed_tools(#tools));
+                &TOOLS
+            }
+        }
+    };
+    let dispatch = dispatch(info, args);
+    quote! {
+        async fn list_tools(
+            &self,
+            _context: &::tmcp::ServerCtx,
+            cursor: Option<::tmcp::schema::Cursor>,
+        ) -> ::tmcp::Result<::tmcp::schema::ListToolsResult> {
+            ::tmcp::__private::list_fixed_tools(#list, cursor)
+        }
+
         async fn call_tool(
             &self,
             context: &::tmcp::ServerCtx,
             name: String,
             arguments: Option<::tmcp::Arguments>,
         ) -> ::tmcp::Result<::tmcp::schema::CallToolResponse> {
-            match name.as_str() {
-                #(#tool_matches)*
-                #(#delegated_matches)*
-                _ => {
-                    #(#group_dispatch)*
-                    Err(::tmcp::Error::ToolNotFound(name))
-                }
-            }
+            let name = name.as_str();
+            #dispatch
         }
     }
 }
 
-/// Generate the ServerHandler::list_tools implementation.
-///
-/// The tool list (including schemars schema generation) is memoized in a
-/// `LazyLock` when its expressions do not reference impl generics or `Self`.
-/// Other expressions stay in the impl scope and are evaluated per call.
-pub fn generate_list_tools(info: &ServerInfo, args: &ServerMacroArgs) -> TokenStream {
-    let mut tools: Vec<_> = info
-        .tools
-        .iter()
-        .map(|tool| {
-            let name = &tool.name;
-            let name_expr = quote! { #name };
-            let schema = tool_schema_expr(tool, &info.struct_name);
-            build_tool_expr(tool, &name_expr, &schema)
-        })
-        .collect();
-    tools.extend(args.tools.iter().map(|path| {
-        let descriptor = delegated_descriptor_path(path);
-        with_tool_state_param(quote! { #descriptor::schema() }, args)
-    }));
-    let groups = &args.tool_groups;
-    let group_tools = groups.iter().map(|group| {
-        let tool = with_tool_state_param(quote! { tool }, args);
-        quote! {
-            tools.extend(
-                <#group as ::tmcp::ToolGroup>::schemas()
-                    .into_iter()
-                    .map(|tool| #tool),
-            );
-        }
-    });
-
-    let tools_expr = quote! {
-        {
-            let mut tools = vec![#(#tools),*];
-            #(#group_tools)*
-            tools
-        }
-    };
-    let self_type = format_ident!("Self");
-    let mut scoped_idents = generic_param_idents(&info.generics);
-    scoped_idents.push(&self_type);
-    let body = if !tokens_mention_ident(tools_expr.clone(), &scoped_idents) {
-        quote! {
-            static TOOLS: ::std::sync::LazyLock<Vec<::tmcp::schema::Tool>> =
-                ::std::sync::LazyLock::new(|| #tools_expr);
-            let tools = TOOLS.clone();
-        }
-    } else {
-        quote! {
-            let tools = #tools_expr;
-        }
-    };
-
-    quote! {
-        async fn list_tools(
-            &self,
-            _context: &::tmcp::ServerCtx,
-            _cursor: Option<::tmcp::schema::Cursor>,
-        ) -> ::tmcp::Result<::tmcp::schema::ListToolsResult> {
-            #body
-            let mut tools = tools;
-            // The same order as a ToolSet: sorted by name.
-            tools.sort_by(|a, b| a.name.cmp(&b.name));
-            for pair in tools.windows(2) {
-                if pair[0].name == pair[1].name {
-                    return Err(::tmcp::Error::InvalidConfiguration(
-                        format!("duplicate tool name `{}`", pair[0].name),
-                    ));
-                }
-            }
-            for tool in &tools {
-                tool.header_params().map_err(|error| {
-                    ::tmcp::Error::InvalidConfiguration(error.to_string())
-                })?;
-            }
-            let mut result = ::tmcp::schema::ListToolsResult::new();
-            result.tools = tools;
-            Ok(result)
-        }
-    }
-}
-
-/// How the generated initializer should advertise tools.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ToolCapability {
-    /// Do not advertise tools.
-    Omit,
-    /// Advertise a static tool list without list change notifications.
-    Static,
-    /// Advertise a dynamic tool list with list change notifications.
-    Dynamic,
-}
-
-/// Generate the ServerHandler::describe implementation.
-///
-/// Toolset-backed servers run the registration guard before describing and
-/// advertise a dynamic tool list. A custom `describe_fn` replaces the
-/// default description entirely.
-pub fn generate_describe(info: &ServerInfo, args: &ServerMacroArgs, toolset: bool) -> TokenStream {
-    let prologue = if toolset {
-        quote! { self.__ensure_tools_registered()?; }
-    } else {
-        quote! {}
-    };
-
-    if let Some(describe_fn) = &args.describe_fn {
-        return quote! {
-            async fn describe(
-                &self,
-                context: &::tmcp::ServerCtx,
-            ) -> ::tmcp::Result<::tmcp::schema::ServerDescription> {
-                #prologue
-                self.#describe_fn(context).await
-            }
-        };
-    }
-
-    let tools_capability = if toolset {
-        ToolCapability::Dynamic
-    } else if info.tools.is_empty() && args.tools.is_empty() && args.tool_groups.is_empty() {
-        ToolCapability::Omit
-    } else {
-        ToolCapability::Static
-    };
-    generate_default_describe(info, args, tools_capability, &prologue)
-}
-
-/// Generate the default describe implementation with a custom prologue.
-fn generate_default_describe(
+/// Build the tool methods of a server with a `ToolSet`, and the method that
+/// fills the set.
+fn toolset_methods(
     info: &ServerInfo,
     args: &ServerMacroArgs,
-    tools_capability: ToolCapability,
+    toolset: &syn::Ident,
+) -> (TokenStream, TokenStream) {
+    let groups = register_groups(info, &quote! { None });
+    let tools = tools_expr(info, args);
+    let registration = quote! {
+        #[doc(hidden)]
+        fn __ensure_tools_registered(&self) -> ::tmcp::Result<()> {
+            let toolset = &self.#toolset;
+            toolset.ensure_registered(|| {
+                #groups
+                ::tmcp::__private::register_tools(toolset, #tools)
+            })
+        }
+    };
+    let dispatch = dispatch(info, args);
+    let methods = quote! {
+        async fn list_tools(
+            &self,
+            context: &::tmcp::ServerCtx,
+            cursor: Option<::tmcp::schema::Cursor>,
+        ) -> ::tmcp::Result<::tmcp::schema::ListToolsResult> {
+            self.__ensure_tools_registered()?;
+            self.#toolset.list_tools(context, cursor)
+        }
+
+        async fn call_tool(
+            &self,
+            context: &::tmcp::ServerCtx,
+            name: String,
+            arguments: Option<::tmcp::Arguments>,
+        ) -> ::tmcp::Result<::tmcp::schema::CallToolResponse> {
+            self.__ensure_tools_registered()?;
+            let name = name.as_str();
+            if let Some(handler) = self.#toolset.visible_handler(context, name)? {
+                return handler(context, arguments).await.map(Into::into);
+            }
+            #dispatch
+        }
+    };
+    (methods, registration)
+}
+
+/// Build the default `describe` method.
+fn describe_method(
+    info: &ServerInfo,
+    args: &ServerMacroArgs,
+    has_tools: bool,
     prologue: &TokenStream,
 ) -> TokenStream {
-    let snake_case_name = info.struct_name.to_snake_case();
-    let description = &info.description;
-
-    let name_expr = args
-        .name
-        .as_ref()
-        .map(|expr| quote! { #expr })
-        .unwrap_or_else(|| quote! { #snake_case_name });
-
-    let version_expr = args
-        .version
-        .as_ref()
-        .map(|expr| quote! { #expr })
-        .unwrap_or_else(|| quote! { env!("CARGO_PKG_VERSION") });
-
-    let instructions_setter = if let Some(instructions) = &args.instructions {
-        quote! { init = init.with_instructions(#instructions); }
-    } else if description.is_empty() {
-        quote! {}
-    } else {
-        quote! { init = init.with_instructions(#description); }
+    let name = args.name.as_ref().map_or_else(
+        || info.struct_name.to_snake_case().to_token_stream(),
+        ToTokens::to_token_stream,
+    );
+    let version = args.version.as_ref().map_or_else(
+        || quote! { env!("CARGO_PKG_VERSION") },
+        ToTokens::to_token_stream,
+    );
+    let tools = match (&args.toolset, has_tools) {
+        (Some(_), _) => quote! { .with_tools_list_changed() },
+        (None, true) => quote! { .with_tools() },
+        (None, false) => TokenStream::new(),
     };
-
-    let tools_capability_setter = match tools_capability {
-        ToolCapability::Omit => quote! {},
-        ToolCapability::Static => quote! { init = init.with_tools(); },
-        ToolCapability::Dynamic => quote! { init = init.with_tools_list_changed(); },
-    };
-
-    let resources_capability_setter = if args.has_resource_callbacks() {
-        if args.resources_list_changed() {
-            quote! { init = init.with_resources_list_changed(); }
+    let resources = args.resources().map(|list_changed| {
+        if list_changed {
+            quote! { .with_resources_list_changed() }
         } else {
-            quote! { init = init.with_resources(); }
+            quote! { .with_resources() }
         }
-    } else {
-        quote! {}
-    };
-
-    let tasks_setter = if args.tasks() {
-        quote! { init = init.with_tasks(); }
-    } else {
-        quote! {}
-    };
+    });
+    let tasks = args
+        .has_cap(CallbackCap::Tasks)
+        .then(|| quote! { .with_tasks() });
+    let docs = (!info.description.is_empty()).then(|| info.description.to_token_stream());
+    let instructions = args
+        .instructions
+        .as_ref()
+        .map(ToTokens::to_token_stream)
+        .or(docs)
+        .map(|instructions| quote! { .with_instructions(#instructions) });
 
     quote! {
         async fn describe(
@@ -264,67 +302,12 @@ fn generate_default_describe(
             _context: &::tmcp::ServerCtx,
         ) -> ::tmcp::Result<::tmcp::schema::ServerDescription> {
             #prologue
-            let mut init = ::tmcp::schema::ServerDescription::new(#name_expr)
-                .with_version(#version_expr);
-            #tools_capability_setter
-            #resources_capability_setter
-            #tasks_setter
-            #instructions_setter
-            Ok(init)
+            Ok(::tmcp::schema::ServerDescription::new(#name)
+                .with_version(#version)
+                #tools
+                #resources
+                #tasks
+                #instructions)
         }
-    }
-}
-
-/// Generate all configured ServerHandler forwarding methods.
-///
-/// Each forwarder's trait method signature and forwarding call are derived
-/// from its [`crate::model::ForwarderSpec`] table entry.
-pub fn generate_server_forwarders(args: &ServerMacroArgs) -> TokenStream {
-    let methods = args.forwarders.iter().map(|binding| {
-        let spec = binding.spec;
-        let fn_name = &binding.fn_name;
-        let trait_method = format_ident!("{}", spec.trait_method);
-
-        let mut param_decls = Vec::new();
-        let mut forwarded = Vec::new();
-        for shape in spec.params {
-            match shape {
-                ForwarderParam::Ctx => {
-                    param_decls.push(quote! { context: &::tmcp::ServerCtx });
-                    forwarded.push(quote! { context });
-                }
-                ForwarderParam::Str(name) => {
-                    let ident = format_ident!("{}", name);
-                    param_decls.push(quote! { #ident: String });
-                    forwarded.push(quote! { #ident });
-                }
-                ForwarderParam::Cursor => {
-                    param_decls.push(quote! { cursor: Option<::tmcp::schema::Cursor> });
-                    forwarded.push(quote! { cursor });
-                }
-                ForwarderParam::InputResponses => {
-                    param_decls.push(quote! { input_responses: ::tmcp::schema::InputResponses });
-                    forwarded.push(quote! { input_responses });
-                }
-            }
-        }
-
-        let return_type = match spec.payload {
-            Some(payload) => {
-                let payload = format_ident!("{}", payload);
-                quote! { ::tmcp::Result<::tmcp::schema::#payload> }
-            }
-            None => quote! { ::tmcp::Result<()> },
-        };
-
-        quote! {
-            async fn #trait_method(&self #(, #param_decls)*) -> #return_type {
-                self.#fn_name(#(#forwarded),*).await
-            }
-        }
-    });
-
-    quote! {
-        #(#methods)*
     }
 }
