@@ -97,9 +97,9 @@ impl InFlight {
 /// A clone may outlive the call. It stops working once its connection closes.
 #[derive(Clone)]
 pub struct ClientCtx {
-    /// Sender for client notifications
+    /// Sender for client notifications.
     pub(crate) notification_tx: mpsc::Sender<schema::ClientNotification>,
-    /// The current request ID, if this context is handling a request
+    /// The current request ID, if this context is handling a request.
     pub(crate) request_id: Option<schema::RequestId>,
     /// Cancellation of the server request that this context handles.
     cancel: Option<CancellationToken>,
@@ -108,7 +108,7 @@ pub struct ClientCtx {
 }
 
 impl ClientCtx {
-    /// Create a new `ClientCtx` with the given notification sender
+    /// Create a new `ClientCtx` with the given notification sender.
     pub(crate) fn new(notification_tx: mpsc::Sender<schema::ClientNotification>) -> Self {
         Self {
             notification_tx,
@@ -118,7 +118,7 @@ impl ClientCtx {
         }
     }
 
-    /// Send a notification to the server
+    /// Send a notification to the server.
     pub fn notify(&self, notification: schema::ClientNotification) -> Result<()> {
         self.notification_tx
             .try_send(notification)
@@ -205,7 +205,7 @@ pub struct ServerCtx {
     pub(crate) shared: Arc<Shared>,
     /// The client that receives the requests of this server.
     peer: ClientPeer,
-    /// The current request ID, if this context is handling a request
+    /// The current request ID, if this context is handling a request.
     request_id: Option<schema::RequestId>,
     /// Per-request transport extensions.
     extensions: Extensions,
@@ -371,7 +371,7 @@ impl ServerCtx {
         }
     }
 
-    /// Send a notification to the client
+    /// Send a notification to the client.
     ///
     /// Progress and log messages belong to the current request. They stop when
     /// the request is answered or cancelled, and a log message goes out only
@@ -768,7 +768,7 @@ impl ServerCtx {
         ctx
     }
 
-    /// Send a request to the client and wait for response
+    /// Send a request to the client and wait for response.
     async fn request<T>(&self, request: schema::ServerRequest) -> Result<T>
     where
         T: DeserializeOwned + Send + 'static,

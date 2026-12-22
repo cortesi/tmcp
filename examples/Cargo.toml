@@ -31,12 +31,8 @@ name = "basic_client"
 path = "basic_client.rs"
 
 [[example]]
-name = "basic_client_stdio"
-path = "basic_client_stdio.rs"
-
-[[example]]
-name = "client_with_connection"
-path = "client_with_connection.rs"
+name = "client_input"
+path = "client_input.rs"
 
 [[example]]
 name = "conformance_client"
@@ -51,8 +47,8 @@ name = "dynamic_registration"
 path = "dynamic_registration.rs"
 
 [[example]]
-name = "ghusers"
-path = "ghusers.rs"
+name = "long_tool"
+path = "long_tool.rs"
 
 [[example]]
 name = "oauth_client"
@@ -71,16 +67,16 @@ name = "progressive_visibility"
 path = "progressive_visibility.rs"
 
 [[example]]
-name = "stream_connection"
-path = "stream_connection.rs"
+name = "resources"
+path = "resources.rs"
 
 [[example]]
 name = "task_probe_server"
 path = "task_probe_server.rs"
 
 [[example]]
-name = "timeout_server"
-path = "timeout_server.rs"
+name = "weather_client"
+path = "weather_client.rs"
 
 [[example]]
 name = "weather_server"

@@ -1,149 +1,166 @@
 # Protocol eras
 
-tmcp speaks two eras of the Model Context Protocol, on both clients and servers.
+tmcp speaks two eras of the Model Context Protocol, on clients and servers.
 
-- **Legacy**: 2025-11-25 and 2025-06-18 (and 2025-03-26 in the current default set). A connection
-  starts with `initialize`, and has a session.
+- **Legacy**: 2025-11-25 and 2025-06-18. A connection starts with `initialize` and has a session.
+  The server can send requests to the client.
 - **Modern**: 2026-07-28. There is no handshake and no session. Each request carries its protocol
-  version, client capabilities, client software, and log level in `_meta`.
+  version, client capabilities, client software, and log level in `_meta`. The server cannot send
+  requests to the client.
 
-A peer can support both eras at the same time. This lets one tmcp program talk to old and new peers,
-and lets a relay connect a peer of one era to a peer of the other.
+One program can support both eras at the same time. It then talks to old and new peers, and a relay
+can connect a peer of one era to a peer of the other.
 
 ## Choosing the versions
 
 `Client::with_protocol_versions` and `Server::with_protocol_versions` take a
 `SupportedProtocolVersions`, in order of preference.
 
-| Set                                            | Behavior                                    |
-| ---------------------------------------------- | ------------------------------------------- |
-| `SupportedProtocolVersions::default()`         | Legacy versions only, for now               |
-| `SupportedProtocolVersions::legacy_only()`     | Legacy versions only                        |
-| `SupportedProtocolVersions::modern_only()`     | 2026-07-28 only: no legacy layer at all     |
-| A set with 2026-07-28 and a legacy version     | Dual era                                    |
+| Set                                        | Versions                               |
+| ------------------------------------------ | -------------------------------------- |
+| `SupportedProtocolVersions::default()`     | 2026-07-28, 2025-11-25, and 2025-06-18 |
+| `SupportedProtocolVersions::modern_only()` | 2026-07-28                             |
+| `SupportedProtocolVersions::legacy_only()` | 2025-11-25 and 2025-06-18              |
+| `SupportedProtocolVersions::new([..])`     | The versions that you give             |
 
-A dual-era set, such as the one below, is the usual choice for a program that must reach every
-peer:
+Clients and servers have the same default. Narrow the set only for a reason, for example:
 
-```rust
-use tmcp::schema::{ProtocolVersion, SupportedProtocolVersions};
-
-let versions = SupportedProtocolVersions::new([
-    ProtocolVersion::V2026_07_28,
-    ProtocolVersion::V2025_11_25,
-])
-.unwrap();
-```
+- A client that depends on requests from its server needs `legacy_only()`.
+- `modern_only()` shows what breaks in a program without the legacy era.
 
 ## How each side finds the era
 
 **Servers** choose the era of each request.
 
-- A request with `io.modelcontextprotocol/protocolVersion` in its `_meta` is modern. A version that
-  the server does not support gets `-32022`, which lists the supported versions.
-- `initialize` starts a legacy session. Requests in the session are legacy.
-- A server without modern versions acts as a server of 2025-11-25. It ignores the modern `_meta`,
-  and answers `server/discover` with `-32601`, so that a probing client falls back.
+- A request whose `_meta` has `io.modelcontextprotocol/protocolVersion` is modern. A version that
+  the server does not support gets the error `-32022`, which lists the supported versions.
+- `initialize` starts a legacy session. The later requests of the session are legacy.
+- A server without a modern version acts as a server of 2025-11-25. It ignores the modern `_meta`
+  and answers `server/discover` with `-32601`, so a client falls back to `initialize`.
 
-**Clients** find the era in `Client::init`.
+**Clients** find the era when they connect, in `Client::init`.
 
-1. A client with a modern version sends `server/discover`. A modern answer ends the search, and a
-   `-32022` that names a shared version starts one more probe.
-2. Any other answer means a legacy server. A client with a legacy version then sends `initialize`.
-   A client without one fails, and a timeout stays `Error::Timeout`.
-3. The probe of a client with a fallback waits at most `with_discovery_timeout` (10 s by default),
-   or the request timeout if that is shorter.
+1. A client with a modern version sends `server/discover`. A result with a shared modern version
+   makes the connection modern. After `-32022`, the client tries a shared version once more.
+2. Any other answer, or none in time, means a legacy server. A client with a legacy version then
+   sends `initialize`. A client without one fails.
+3. The probe of `connect_process` and `connect_child` waits for the request timeout, because a
+   command can take long to start. Other connections wait 10 seconds, or the request timeout if
+   that is shorter. `Client::with_discovery_timeout` sets another time.
 
-`Client::era` and `ServerCtx::era` report the result.
+Some legacy servers exit on any request before `initialize`. `Client::connect_process` starts such a
+command once more, and uses the legacy handshake.
 
-## The era-neutral API
+`Client::era`, `Client::protocol_version`, and `ServerCtx::era` report the result.
 
-These APIs work in both eras, and they stay when the legacy layer goes.
+## The common API
 
-| API                                                  | Use                                             |
-| ---------------------------------------------------- | ----------------------------------------------- |
-| `ServerHandler::describe`, `ServerDescription`       | The server's identity and capabilities          |
-| `RequestContext`, `ServerCtx::era`                   | The protocol context of a request               |
-| `ServerCtx::elicit`, `create_message`, `list_roots`  | Ask the client for input                        |
-| `InputRequiredResult`, `ServerCtx::input`           | Explicit client input, without a held handler   |
-| `ServerHandler::custom_request`, `Client::send_request` | Custom methods from client to server         |
-| `Client::listen`, `resource_subscriptions_changed`   | Change notifications                            |
-| `Client::set_level`                                  | The log level of later requests                 |
-| `Server::with_cache_hints`, `with_cache`             | Cache hints of modern results                   |
-| `TaskStore`, `ServerCtx::accepts_tasks`              | The Tasks extension (modern requests only)      |
-| `Client::server`, `McpApi`                           | What a client knows about its server            |
+These APIs work in both eras.
 
-### Asking the client for input
+| API                                                     | Use                                           |
+| ------------------------------------------------------- | --------------------------------------------- |
+| `ServerHandler::describe`, `ServerDescription`          | The identity and the capabilities of a server |
+| `ServerHandler::on_connect`, `RequestContext`           | What the server knows about its client        |
+| `Client::call_tool`, `Client::request`                  | Tool calls and other requests                 |
+| `ServerCtx::elicit`, `create_message`, `list_roots`     | Client input, while the handler waits         |
+| `InputRequiredResult`, `ServerCtx::input`               | Client input, without a handler that waits    |
+| `ServerHandler::custom_request`, `Client::send_request` | Custom methods, from client to server         |
+| `Client::listen`, `resource_subscriptions_changed`      | Change notifications                          |
+| `Client::set_level`                                     | The log level of later requests               |
+| `Client::server`, `McpApi`                              | What a client knows about its server          |
 
-In a legacy session, `ServerCtx::elicit` sends `elicitation/create` to the client, and waits for the
-answer. A modern request has no server-to-client requests. There, the server holds the handler,
-answers the request with an `input_required` result, and resumes the handler when the client
-retries with its answers. The handler code is the same in both eras. `Client` answers input
-requests with its `ClientHandler`, and retries, on its own.
+### Client input
 
-A handler that must not stay in memory between rounds uses the explicit API instead. It returns an
-`InputRequiredResult` with its own `requestState`, and reads the answers with `ServerCtx::input`.
+In a legacy session, `ServerCtx::elicit` sends `elicitation/create` to the client and waits for the
+answer. In a modern request, the server keeps the handler and answers the request with an
+`input_required` result. The client then sends the request again with the answers, and the handler
+goes on. `Client` does this without help from the application: it asks its `ClientHandler`, at most
+32 times for one request (`Client::with_input_rounds`).
 
-## Legacy-only APIs
+The handler waits in one process, so the second request must reach that process. A server behind a
+load balancer uses `InputRequiredResult` instead:
 
-Each legacy-only API sits behind one door, so that its uses are easy to find and to remove.
+- The handler returns the result with its questions and, with `with_state`, its own state.
+- On the next request the handler runs from the start, and reads the answers with
+  `ServerCtx::input` and the state with `ServerCtx::input_state`.
+- tmcp signs the state. The client can read it, but cannot change it. Give all instances the same
+  key with `Server::with_state_key`.
 
-| Legacy-only API                                         | Modern replacement                                    |
-| ------------------------------------------------------- | ----------------------------------------------------- |
-| `ServerCtx::legacy()` `.send_request`, `.ping`           | `ServerHandler::custom_request`, from client to server |
-| `ClientHandler::custom_request`, `pong`                  | Custom methods on the server                           |
-| `ServerHandler::subscribe_resource`, `unsubscribe_resource` | `resource_subscriptions_changed` and `Client::listen` |
-| `Client::subscribe`, `unsubscribe`                       | `Client::listen`                                      |
-| HTTP sessions, the GET stream, `Last-Event-ID`           | One POST for each request, and `Client::listen`       |
-| `ToolSet` group activation tools                         | Activation by the operator, with `ToolSet::activate_group` |
+In a legacy session, tmcp sends the questions of an `InputRequiredResult` as requests, and runs the
+handler again.
 
-The tasks of 2025-11-25 are gone. Their replacement, the Tasks extension, works in modern requests
-only.
+## APIs of one era
 
-## Behavior that differs between the eras
+| Legacy only                                         | Modern alternative                                        |
+| --------------------------------------------------- | --------------------------------------------------------- |
+| `ServerCtx::legacy()` with `send_request`           | `ServerHandler::custom_request`, from client to server    |
+| `ServerCtx::legacy()` with `ping`                   | None                                                      |
+| `ServerCtx::legacy()` with `notify`                 | None: logs and progress belong to a request               |
+| `ClientHandler::custom_request`                     | `Client::send_request`                                    |
+| Activation tools of `ToolSet` groups                | `ToolSet::activate_group`, by the operator of the server  |
 
-- **Capabilities.** A modern `ServerCtx::elicit`, `create_message`, or `list_roots` fails with
-  `-32021` when the client did not declare the capability on the request. The legacy path sends the
-  request anyway.
-- **Change notifications.** A modern client receives list changes and resource updates only through
-  a subscription from `Client::listen`. A legacy session receives them on the connection.
+| Modern only                                         | Legacy behavior                                           |
+| --------------------------------------------------- | --------------------------------------------------------- |
+| `TaskStore`, and the other parts of the Tasks extension | `ServerCtx::accepts_tasks` is false. Return the result. |
+| `Server::with_cache_hints`, `with_cache`            | Results carry no hints                                    |
+| `#[mcp(header = "..")]` on tool parameters          | Requests carry no `Mcp-Param-*` headers                   |
+
+The tasks of 2025-11-25 are not supported.
+
+## Behavior that differs
+
+- **Capabilities of the client.** In a modern request, `ServerCtx::elicit`, `create_message`, and
+  `list_roots` fail with `-32021` when the client did not declare the capability. In a legacy
+  session, the server sends the request anyway.
+- **Capabilities of the server.** A modern request for a feature that `describe` leaves out gets
+  `-32601`. In a legacy session, the request reaches the handler.
+- **Change notifications.** A modern client receives them only through `Client::listen`. A legacy
+  client receives list changes on the connection, and `Client::listen` selects from these.
+- **Log messages.** A modern client receives them only after `Client::set_level`. A legacy client
+  receives all of them until it sets a level.
 - **Ping.** `Client::ping` sends `server/discover` to a modern server.
-- **Resource not found.** The error code is `-32602` in modern requests, and `-32002` in legacy
-  sessions.
-- **Progressive discovery.** A modern request sees the tools that the operator activated. A legacy
-  session can also activate groups itself.
-- **Tool lists.** A modern client over HTTP leaves out each tool whose `x-mcp-header` annotations
-  break the rules. It also mirrors annotated arguments into `Mcp-Param-*` headers.
+- **Missing resources.** The error code is `-32602` in a modern request, and `-32002` in a legacy
+  session. `Client` reports `Error::ResourceNotFound` for both.
+- **Structured results that are not objects.** Only the modern era allows them. A legacy client gets
+  the value as JSON text in the content of the result, and the tool list leaves out the output
+  schema.
+- **Invalid header annotations.** Over HTTP, a modern client leaves out each tool whose
+  `x-mcp-header` annotations break the rules.
 
 ## HTTP
 
-A modern HTTP request is one POST without a session. The server checks its `MCP-Protocol-Version`,
-`Mcp-Method`, `Mcp-Name`, and `Mcp-Param-*` headers against its body. It answers with JSON when the
-response is ready at once, and else with an SSE stream that sends keep-alives
-(`HttpBuilder::with_keep_alive`). Closing the stream cancels the request. One handler instance
-serves every modern request of a server, while each legacy session keeps its own instance. A server
-without legacy versions answers GET and DELETE with `405`.
+A modern HTTP request is one POST without a session. The body of the POST decides the era, so the
+server ignores a session header on a modern request.
 
-## Removal rehearsal
+- **Handlers.** All modern requests of a server share one handler. Each legacy session has a handler
+  of its own. Do not keep the state of a client in a handler: key it by the `RequestPrincipal` in
+  `ServerCtx::extensions`.
+- **Responses.** The server answers with JSON when the response is ready within one second and no
+  notification comes first. Otherwise, it answers with an SSE stream. A silent stream sends
+  keep-alive comments (`HttpBuilder::with_keep_alive`). A client cancels a request when it closes
+  the stream.
+- **Headers.** The server checks `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, and `Mcp-Param-*`
+  against the body. A difference gets `-32020`.
+- **Host names.** A server that listens on a loopback address accepts only `localhost`, `127.0.0.1`,
+  and `[::1]` in the `Host` header, in both eras. Any other name gets a 403, because a web page can
+  point its own name at a local server. Behind a proxy that keeps the public name, list this name
+  with `HttpBuilder::with_allowed_hosts`. A server on another address, or in the router of another
+  application, accepts every name until you list some.
+- **Notifications.** A modern client sends no notifications over HTTP. The server refuses a
+  notification or a response outside a legacy session with a 400.
+- **Legacy sessions.** A server without a legacy version answers GET and DELETE with a 405.
 
-`SupportedProtocolVersions::modern_only()` runs a client or a server as if the legacy layer were
-gone. A run of the whole test suite with modern-only defaults found these results:
+## Hosts
 
-- The tests that failed exercise legacy features by design: server-to-client requests, `ping`,
-  legacy wire fixtures, HTTP sessions, change notifications without a subscription, and elicitation
-  by clients that declare no capability.
-- The client's discovery probe ignored the request timeout, and reported a timeout as a legacy
-  server. This is fixed.
+These hosts completed `tools/list` and `tools/call` with a server that supports only 2026-07-28. Both
+send `server/discover` first, and use `initialize` with an older server. The test was on 2026-12-22,
+over standard input and output.
 
-## Ecosystem checks
+| Host        | Version |
+| ----------- | ------- |
+| Claude Code | 2.1.355 |
+| Codex       | 0.178.0 |
 
-The default version set stays legacy-only until the hosts that launch tmcp servers are known to
-speak 2026-07-28:
-
-| Host                     | 2026-07-28 | Checked |
-| ------------------------ | ---------- | ------- |
-| Claude hosted connectors | Unknown    | No      |
-| Claude Code              | Unknown    | No      |
-| Codex                    | Unknown    | No      |
-
-A server with a dual-era set serves every one of these hosts in the meantime.
+The test did not cover tasks, client input, the display of progress, or subscriptions. Other hosts,
+such as the hosted connectors of claude.ai, are not tested. A server with the default versions also
+serves a host that knows only the legacy era.

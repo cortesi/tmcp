@@ -125,7 +125,7 @@ pub fn error_response(id: RequestId, error: Error) -> JSONRPCResponse {
     jsonrpc_response_in::<()>(Era::Modern, id, Err(error))
 }
 
-/// Trait to identify notification types and their methods
+/// Trait to identify notification types and their methods.
 pub trait NotificationTrait: serde::Serialize {
     /// Return the JSON-RPC method name for this notification.
     fn method(&self) -> String;

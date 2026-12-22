@@ -32,7 +32,7 @@ pub struct ClientCapabilities {
 }
 
 impl ClientCapabilities {
-    /// Add an experimental capability
+    /// Add an experimental capability.
     pub fn with_experimental_capability(mut self, key: impl Into<String>, value: Value) -> Self {
         self.experimental
             .get_or_insert_with(HashMap::new)

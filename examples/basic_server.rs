@@ -1,11 +1,6 @@
-//! Basic MCP server example that pairs with basic_client.rs
+//! One MCP server over TCP, HTTP, or standard input and output.
 //!
-//! This server can run in three modes:
-//! 1. TCP mode: listens on TCP port 3000 (by default)
-//! 2. HTTP mode: listens on HTTP port 8080 (by default)
-//! 3. Stdio mode: communicates via stdin/stdout
-//!
-//! All modes provide a simple echo and ping tool that can be called by clients.
+//! The `basic_client` example connects to it over TCP and HTTP.
 //!
 //! Usage:
 //!   cargo run --example basic_server -- tcp [--host HOST] [--port PORT]
@@ -53,12 +48,12 @@ struct AddResponse {
     sum: f64,
 }
 
-/// Basic server connection that provides echo, ping, and add tools
+/// The server, which keeps no state.
 #[derive(Debug, Default)]
-struct BasicServer {}
+struct BasicServer;
 
 #[mcp_server]
-/// Basic MCP server that provides echo and ping tools
+/// Echoes messages and adds numbers.
 impl BasicServer {
     #[tool]
     /// Echoes back the provided message

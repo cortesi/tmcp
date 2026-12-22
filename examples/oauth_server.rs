@@ -1,104 +1,58 @@
-//! Example MCP server with custom token validation.
+//! An MCP server over HTTP that needs a bearer token.
 //!
-//! Demonstrates the pattern used by applications that protect an MCP endpoint
-//! with:
-//! - A custom `TokenValidator` backed by application-specific logic (e.g.
-//!   database sessions)
-//! - `AuthConfig` with a public-facing `base_url` for correct RFC 9728 metadata
-//! - Access to validated `AuthInfo` in tool handlers via
-//!   `ServerCtx::extensions()`
-//!
-//! The server exposes a single `status` tool that returns the authenticated
-//! user's identity.
+//! The application checks the tokens with a `TokenValidator` of its own. For
+//! JWTs of an identity provider, use `JwtValidator`.
 //!
 //! Try it:
 //!   cargo run --example oauth_server
-//!   curl -X POST http://127.0.0.1:8080/mcp                    # → 401
-//!   curl http://127.0.0.1:8080/.well-known/oauth-protected-resource/mcp  # → metadata
+//!   curl -i -X POST http://127.0.0.1:8080/mcp        # 401 with a challenge
+//!   curl http://127.0.0.1:8080/.well-known/oauth-protected-resource/mcp
+//!   cargo run --example basic_client -- http \
+//!     --url http://127.0.0.1:8080/mcp --token demo-token
 
 use std::{result::Result as StdResult, sync::Arc};
 
 use async_trait::async_trait;
-use tmcp::{
-    Arguments, Result, Server, ServerCtx, ServerHandler,
-    schema::{
-        CallToolResponse, CallToolResult, Cursor, ListToolsResult, ServerCapabilities,
-        ServerDescription, Tool, ToolSchema,
-    },
-};
+use tmcp::{Error, Result, Server, ServerCtx, ToolResult, mcp_server, schema::CallToolResult};
 use tmcp_http::{
     ServerHttpExt,
     auth::server::{AuthConfig, AuthError, AuthInfo, TokenValidator},
 };
 use tracing_subscriber::fmt;
 
-/// Application-specific token validator.
-///
-/// In production this would look up session UUIDs or OAuth access tokens in a
-/// database.
-struct AppTokenValidator;
+// snips-start: server
+/// Checks the tokens of the application.
+struct Sessions;
 
 #[async_trait]
-impl TokenValidator for AppTokenValidator {
+impl TokenValidator for Sessions {
     async fn validate(&self, token: &str) -> StdResult<AuthInfo, AuthError> {
-        if token == "demo-admin-token" {
-            Ok(AuthInfo {
-                subject: "admin@example.com".to_string(),
-                scopes: ["mcp"].into_iter().map(String::from).collect(),
-                audiences: Vec::new(),
-                extra: serde_json::json!({ "is_admin": true }),
-            })
-        } else {
-            Err(AuthError::Invalid)
+        // Look the token up in a database here.
+        if token != "demo-token" {
+            return Err(AuthError::Invalid);
         }
+        Ok(AuthInfo {
+            subject: "ada@example.com".to_owned(),
+            scopes: ["notes".to_owned()].into(),
+            audiences: Vec::new(),
+            extra: serde_json::Value::Null,
+        })
     }
 }
 
-/// MCP server handler that reads auth info from the request context.
-struct AppMcpServer;
+/// A server that knows its user.
+struct AppServer;
 
-#[async_trait]
-impl ServerHandler for AppMcpServer {
-    async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
-        Ok(ServerDescription::new("app-mcp")
-            .with_version("0.1.0")
-            .with_capabilities(ServerCapabilities::default().with_tools())
-            .with_instructions("Example MCP server with bearer-token auth."))
-    }
-
-    async fn list_tools(
-        &self,
-        _context: &ServerCtx,
-        _cursor: Option<Cursor>,
-    ) -> Result<ListToolsResult> {
-        Ok(ListToolsResult::default().with_tool(
-            Tool::new("status", ToolSchema::default())
-                .with_description("Return server status")
-                .with_read_only_hint(true),
-        ))
-    }
-
-    async fn call_tool(
-        &self,
-        context: &ServerCtx,
-        name: String,
-        _arguments: Option<Arguments>,
-    ) -> Result<CallToolResponse> {
-        if name != "status" {
-            return Err(tmcp::Error::ToolNotFound(name));
-        }
-
-        // AuthInfo is injected by BearerAuthLayer → HTTP transport → ServerCtx
-        // extensions.
-        let auth = context
+#[mcp_server]
+impl AppServer {
+    /// Return the name of the user.
+    #[tool(read_only)]
+    async fn whoami(&self, ctx: &ServerCtx) -> ToolResult<CallToolResult> {
+        let user = ctx
             .extensions()
             .get::<AuthInfo>()
-            .expect("auth info present after bearer middleware");
-
-        Ok(CallToolResponse::Result(
-            CallToolResult::new()
-                .with_text_content(format!("ok — authenticated as {}", auth.subject)),
-        ))
+            .ok_or_else(|| Error::InternalError("no authorization".into()))?;
+        Ok(CallToolResult::new().with_text_content(user.subject.clone()))
     }
 }
 
@@ -106,20 +60,14 @@ impl ServerHandler for AppMcpServer {
 async fn main() -> Result<()> {
     fmt::init();
 
-    let validator: Arc<dyn TokenValidator> = Arc::new(AppTokenValidator);
-
-    // AuthConfig carries the public base URL so that WWW-Authenticate
-    // challenges and protected resource metadata contain absolute URIs
-    // (required by RFC 9728).
-    let auth_config = AuthConfig::new("https://example.com", validator);
-
-    let handle = Server::new(|| AppMcpServer)
+    // The public URL of the server goes into its metadata and its challenges.
+    let auth = AuthConfig::new("http://127.0.0.1:8080", Arc::new(Sessions)).with_scopes(["notes"]);
+    let handle = Server::new(|| AppServer)
         .http()
         .with_endpoint_path("/mcp")
-        .with_auth(&auth_config)
+        .with_auth(&auth)
         .serve("127.0.0.1:8080")
         .await?;
-
-    tracing::info!("MCP server listening on http://127.0.0.1:8080/mcp");
     handle.join().await
 }
+// snips-end: server

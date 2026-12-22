@@ -32,6 +32,7 @@ struct ProbeParams {
     confirm: bool,
 }
 
+// snips-start: server
 /// Task probe server state.
 struct TaskProbeServer {
     /// The tasks of the server.
@@ -74,6 +75,7 @@ async fn run_probe(task: TaskHandle, params: ProbeParams) -> Result<CallToolResu
     }
     Ok(probe_result(&params.token))
 }
+// snips-end: server
 
 /// Return the final result of a probe.
 fn probe_result(token: &str) -> CallToolResult {

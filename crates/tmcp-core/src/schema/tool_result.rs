@@ -273,9 +273,6 @@ impl CallToolResult {
     }
 
     /// Get the first text content block, if any.
-    ///
-    /// This is a convenience method for the common pattern of extracting
-    /// a single text response from a tool call.
     pub fn text(&self) -> Option<&str> {
         self.content.iter().find_map(|block| match block {
             ContentBlock::Text(text) => Some(text.text.as_str()),

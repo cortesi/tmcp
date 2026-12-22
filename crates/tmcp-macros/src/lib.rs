@@ -1,21 +1,17 @@
-//! Macros to make defining MCP servers easier
+//! The macros of `tmcp`, which re-exports them.
 //!
-//! Using the `#[mcp_server]` macro on an impl block, this crate picks up all
-//! methods marked with `#[tool]` and derives the necessary
-//! `ServerHandler::call_tool`, `ServerHandler::list_tools` and
-//! `ServerHandler::describe` methods. Resource callbacks can be wired into
-//! the same generated `ServerHandler` implementation for servers whose
-//! resources are discovered dynamically. The name of the server is derived from
-//! the name of the struct converted to snake_case (e.g., MyServer becomes
-//! my_server), and the description is derived from the doc comment on the impl
-//! block. The version defaults to the consuming crate's `CARGO_PKG_VERSION`.
+//! `#[mcp_server]` on an impl block implements `ServerHandler` for the type.
+//! It finds the methods with `#[tool]`, and writes `list_tools`, `call_tool`,
+//! and `describe` from them. By default:
+//! - The name of the server is the name of the type in snake case: `MyServer`
+//!   becomes `my_server`.
+//! - The version is the `CARGO_PKG_VERSION` of the crate that uses the macro.
+//! - The instructions are the doc comment of the impl block. Clients can give
+//!   them to their model, so write them for the model.
 //!
-//! The macro supports customization through attributes:
-//! - `describe_fn`: Specify a custom describe function instead of using the
-//!   default
-//! - `name`: Override the server name used in initialization
-//! - `version`: Override the server version used in initialization
-//! - `instructions`: Override the server instructions used in initialization
+//! The macro accepts these arguments:
+//! - `describe_fn`: Use this method instead of the generated `describe`
+//! - `name`, `version`, `instructions`: Override the defaults above
 //! - `toolset`: Use a ToolSet field for progressive discovery
 //! - `tools`: Delegate a static list of tools to annotated free functions
 //! - `tool_groups`: Delegate generated groups of annotated free functions
@@ -28,7 +24,7 @@
 //!   method
 //! - `connect_fn`: Forward `on_connect`, without the remote address, to an
 //!   async method
-//! - `shutdown_fn`: Forward shutdown handling to an async method
+//! - `shutdown_fn`: Forward `on_shutdown` to an async method
 //! - `tasks`: Serve the Tasks extension from a `TaskStore`: the name of a field
 //!   of the server, or an expression such as `self.state.tasks`
 //!
@@ -72,10 +68,16 @@
 //! returns `ToolResult<State>`. `tool_state_param = (name: Type,
 //! "Description.")` adds one required argument to each delegated tool schema.
 //!
-//! The parameter struct (ToolParams in this example) must implement
-//! `schemars::JsonSchema` and `serde::Deserialize`.
+//! The parameter struct (`ToolParams` in this example) must implement
+//! `schemars::JsonSchema` and `serde::Deserialize`. `#[tool_params]` derives
+//! both.
 //!
-//! Resource callback methods must use these signatures:
+//! `#[mcp(header = "Name")]` on a field of a `#[tool_params]` struct, or on a
+//! flat parameter, sends the argument as an `Mcp-Param-Name` header too, in
+//! modern requests over HTTP. A proxy can then route a call without its body.
+//! The parameter must be a string, an integer, or a boolean.
+//!
+//! The callback methods must use these signatures:
 //!
 //! ```ignore
 //! async fn resources(
@@ -96,11 +98,13 @@
 //!     cursor: Option<schema::Cursor>,
 //! ) -> Result<schema::ListResourceTemplatesResult>
 //!
+//! async fn connect(&self, context: &ServerCtx) -> Result<()>
+//!
 //! async fn shutdown(&self) -> Result<()>
 //! ```
 //!
-//! The `#[tool]` attribute can also accept metadata that feeds into tool
-//! annotations and execution hints. Supported arguments:
+//! The doc comment of a tool is its description. `#[tool]` accepts these
+//! arguments:
 //! - `read_only`, `destructive`, `idempotent`, `open_world` (or `read_only =
 //!   true/false`, etc.)
 //! - `title = "..."` (tool display title)
@@ -117,28 +121,22 @@
 //! Example usage:
 //!
 //! ```ignore
-//! use tmcp::{ServerCtx, schema};
-//! use serde::{Serialize, Deserialize};
+//! use tmcp::{ToolResult, mcp_server, schema, tool_params};
 //!
-//! #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+//! #[tool_params]
 //! struct EchoParams {
-//!     /// The message to echo back
+//!     /// The message to echo back.
 //!     message: String,
 //! }
 //!
-//! /// Basic server connection that provides an echo tool
-//! #[derive(Debug, Default)]
-//! struct Basic {}
+//! struct Basic;
 //!
 //! #[mcp_server]
-//! /// This is the description field for the server.
+//! /// Use `echo` to test the connection.
 //! impl Basic {
+//!     /// Return the message.
 //!     #[tool]
-//!     async fn echo(
-//!         &self,
-//!         context: &ServerCtx,
-//!         params: EchoParams,
-//!     ) -> Result<schema::CallToolResult> {
+//!     async fn echo(&self, params: EchoParams) -> ToolResult {
 //!         Ok(schema::CallToolResult::new().with_text_content(params.message))
 //!     }
 //! }
@@ -153,7 +151,7 @@
 //!         Ok(schema::ServerDescription::new("my_custom_server")
 //!             .with_version("2.0.0")
 //!             .with_tools()
-//!             .with_instructions("Custom server with advanced features"))
+//!             .with_instructions("Call `status` first."))
 //!     }
 //! }
 //! ```
@@ -185,9 +183,10 @@
 //!
 //! A group is a struct that derives `Group` and carries its tools in a
 //! `#[group]` impl block. The group name defaults to the snake_case struct name
-//! and the description to the struct's doc comment; both can be overridden,
-//! along with activation hooks, through the `#[group(...)]` attribute on the
-//! struct:
+//! and the description to the struct's doc comment. The `#[group(...)]`
+//! attribute on the struct overrides them with `name` and `description`, sets
+//! hooks with `on_activate` and `on_deactivate`, and can hide the
+//! `deactivate` tool of the group with `show_deactivator = false`:
 //!
 //! ```ignore
 //! /// Arithmetic helpers.
@@ -242,7 +241,8 @@ fn finish_item(expansion: syn::Result<TokenStream>, item: &TokenStream) -> proc_
     }))
 }
 
-/// Derive the ServerHandler methods from an impl block.
+/// Implement `ServerHandler` for a type from an impl block with `#[tool]`
+/// methods. The crate documentation lists the arguments.
 #[proc_macro_attribute]
 pub fn mcp_server(
     attr: proc_macro::TokenStream,
@@ -313,7 +313,9 @@ pub fn group(
     )
 }
 
-/// Add serde + schemars derives for tool parameter structs.
+/// Derive `Deserialize` and `JsonSchema` for the parameters of a tool.
+///
+/// `#[mcp(header = "Name")]` on a field sends it as an HTTP header too.
 #[proc_macro_attribute]
 pub fn tool_params(
     _attr: proc_macro::TokenStream,
@@ -323,7 +325,8 @@ pub fn tool_params(
     derives::expand_tool_params(item).into()
 }
 
-/// Add serde + schemars derives plus ToolResponse for tool result structs.
+/// Derive `Serialize`, `JsonSchema`, and `ToolResponse` for the structured
+/// result of a tool.
 #[proc_macro_attribute]
 pub fn tool_result(
     _attr: proc_macro::TokenStream,

@@ -1,114 +1,47 @@
-//! Minimal weather server example.
+//! An MCP server with one tool, over standard input and output.
+//!
+//! The `weather_client` example starts this server.
 
-use serde_json::json;
-use tmcp::{
-    Result, Server, ServerCtx, ToolError, ToolResult, mcp_server,
-    schema::{LoggingLevel, ServerDescription, ServerNotification},
-    tool_params, tool_result,
-};
+use tmcp::{Result, Server, ToolError, ToolResult, mcp_server, tool_params, tool_result};
 
-/// Example server.
-#[derive(Default)]
-struct WeatherServer;
-
-/// Parameters for the weather tool.
-// Tool input schema is automatically derived from the struct using serde and schemars.
-#[derive(Debug)]
+/// The arguments of the weather tool. The doc comments of the fields go into
+/// the input schema.
 #[tool_params]
 struct WeatherParams {
     /// City name to query.
     city: String,
 }
 
-#[derive(Debug)]
+/// The structured result of the weather tool.
 #[tool_result]
-/// Structured response for the weather tool.
-struct WeatherResponse {
-    /// City name queried.
-    city: String,
-    /// Temperature in Celsius.
+struct Weather {
+    /// Temperature in degrees Celsius.
     temperature_c: f64,
     /// Human-readable conditions.
     conditions: String,
 }
 
-/// Structured response for the ping tool.
-#[derive(Debug)]
-#[tool_result]
-struct PingResponse {
-    /// Ping response message.
-    message: String,
-}
+/// The server. The factory in `main` makes one for each connection.
+#[derive(Default)]
+struct WeatherServer;
 
-/// Parameters for emitting a log message.
-#[derive(Debug)]
-#[tool_params]
-struct LogParams {
-    /// Message to include in the server log notification.
-    message: String,
-}
-
-/// Result of emitting a log message.
-#[derive(Debug)]
-#[tool_result]
-struct LogResponse {
-    /// Whether the log notification was queued.
-    logged: bool,
-}
-
-// The `mcp_server` macro generates the necessary boilerplate to expose methods
-// as MCP tools.
-#[mcp_server(describe_fn = describe)]
+/// Reports the weather of a few cities.
+#[mcp_server]
 impl WeatherServer {
-    /// Customize the description to advertise logging support.
-    async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
-        let init = ServerDescription::new("weather_server")
-            .with_version(env!("CARGO_PKG_VERSION"))
-            .with_tools_list_changed()
-            .with_logging()
-            .with_instructions("Minimal weather server example");
-        Ok(init)
-    }
-
-    // The doc comment becomes the tool's description in the MCP schema.
-    #[tool]
-    /// Get current weather for a city
-    async fn get_weather(&self, params: WeatherParams) -> ToolResult<WeatherResponse> {
-        // Simulate weather API call
-        let temperature = 22.5;
-        let conditions = "Partly cloudy";
-
-        Ok(WeatherResponse {
-            city: params.city,
-            temperature_c: temperature,
-            conditions: conditions.to_string(),
-        })
-    }
-
-    #[tool]
-    /// Respond with a simple pong
-    async fn ping(&self) -> ToolResult<PingResponse> {
-        Ok(PingResponse {
-            message: "pong".to_string(),
-        })
-    }
-
-    #[tool]
-    /// Emit a logging notification using ServerCtx
-    async fn log_message(&self, ctx: &ServerCtx, params: LogParams) -> ToolResult<LogResponse> {
-        let payload = json!({ "message": params.message });
-        ctx.notify(ServerNotification::logging_message(
-            LoggingLevel::Info,
-            Some("weather_server".to_string()),
-            payload,
-        ))
-        .map_err(|e| ToolError::new(e.to_string()))?;
-        Ok(LogResponse { logged: true })
+    /// Get the current weather of a city.
+    #[tool(read_only)]
+    async fn get_weather(&self, params: WeatherParams) -> ToolResult<Weather> {
+        match params.city.as_str() {
+            "Dunedin" => Ok(Weather {
+                temperature_c: 11.5,
+                conditions: "Partly cloudy".to_owned(),
+            }),
+            city => Err(ToolError::new(format!("no weather station in {city}"))),
+        }
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    Server::new(WeatherServer::default).serve_stdio().await?;
-    Ok(())
+    Server::new(WeatherServer::default).serve_stdio().await
 }

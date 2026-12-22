@@ -25,8 +25,8 @@
 //! so the connection stays open. Limit the attempts: a server can refuse a
 //! token however often it is replaced.
 //!
-//! The `dynamic_registration` example shows the whole path. The `ghusers`
-//! example uses a server without metadata.
+//! The `dynamic_registration` example shows the whole path. The `oauth_client`
+//! example has a pre-registered client ID.
 //!
 //! # Servers
 //!
@@ -47,7 +47,6 @@ mod discovery;
 mod oauth_client;
 /// Client metadata and dynamic registration.
 mod registration;
-/// OAuth 2.1 resource-server support for tmcp servers.
 pub mod server;
 /// Shared URL, header, and HTTP helpers for OAuth components.
 pub(crate) mod util;

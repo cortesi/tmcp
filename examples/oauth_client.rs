@@ -1,4 +1,11 @@
 //! MCP client with a pre-registered OAuth client ID.
+//!
+//! For the MCP server of GitHub, create an OAuth app at
+//! <https://github.com/settings/developers> with the callback URL
+//! `http://localhost:8080/callback`, and give its ID and secret:
+//!   cargo run --example oauth_client -- --scopes read:user \
+//!     --endpoint https://api.githubcopilot.com/mcp/ --client-id ID \
+//!     --client-secret SECRET
 
 use std::{error::Error, sync::Arc};
 
@@ -45,6 +52,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
     let args = Args::parse();
 
+    // snips-start: client
     // Find the authorization server of the MCP server
     let resource = ProtectedResource::discover(&args.endpoint, None).await?;
     let server = resource.authorization_server(None).await?;
@@ -83,6 +91,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let server = client
         .connect_http_with_oauth(&args.endpoint, oauth)
         .await?;
+    // snips-end: client
     info!("Connected: {:?}", server.server_info);
     for tool in client.list_tools(None).await?.tools {
         info!(

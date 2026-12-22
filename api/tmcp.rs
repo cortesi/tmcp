@@ -7,103 +7,71 @@
 
 //! # tmcp
 //!
-//! A complete Rust implementation of the Model Context Protocol (MCP),
-//! providing both client and server capabilities for building AI-integrated
-//! applications.
+//! Clients and servers for the Model Context Protocol (MCP), on Tokio. They
+//! speak the versions 2026-07-28, 2025-11-25, and 2025-06-18:
+//! [`schema::SupportedProtocolVersions`] selects from these.
 //!
-//! ## Overview
+//! # Servers
 //!
-//! tmcp offers an ergonomic API for implementing MCP servers and clients with
-//! support for tools, resources, and prompts. The library uses async/await
-//! patterns with Tokio and provides procedural macros to eliminate boilerplate.
-//!
-//! ## Features
-//!
-//! - **Derive Macros**: Simple `#[mcp_server]` attribute for automatic
-//!   implementation
-//! - **Multiple Transports**: TCP, HTTP (with SSE), and stdio support
-//! - **Type Safety**: Strongly typed protocol messages with serde
-//! - **Async-First**: Built on Tokio for high-performance async I/O
-//!
-//! ## Transport Options
-//!
-//! - **TCP**: `server.serve_tcp("127.0.0.1:3000")`
-//! - **Stdio**: `server.serve_stdio()` for subprocess integration
-//! - **HTTP**: the `tmcp-http` crate, which also adds OAuth
-//!
-//! ## Crates
-//!
-//! The crates have no features. `tmcp-core` holds the protocol types:
-//! [`schema`], [`Arguments`], [`Error`], and the [`McpApi`] snapshots. It has
-//! no runtime and compiles for `wasm32-unknown-unknown`. This crate builds the
-//! Tokio clients, servers, connections, and transports on it, and re-exports
-//! it. `tmcp-http` adds the streamable HTTP transport and OAuth.
-//!
-//! ## Building Servers: Macro vs Trait
-//!
-//! tmcp provides two approaches for implementing MCP servers:
-//!
-//! ### The `#[mcp_server]` Macro
-//!
-//! Best for servers that primarily expose derived tools and optionally forward
-//! resource handling to dynamic methods. The macro automatically:
-//! - Generates [`ServerHandler`] trait implementation
-//! - Derives tool schemas from function signatures using `schemars`
-//! - Registers tools in `list_tools` and routes calls in `call_tool`
-//! - Forwards resource protocol methods configured with `resources_fn`,
-//!   `read_resource_fn`, or `resource_templates_fn`
-//! - Provides sensible defaults for `initialize`
+//! A server is a type that implements [`ServerHandler`]. The [`mcp_server`]
+//! macro writes this implementation from the methods with `#[tool]`:
 //!
 //! ```ignore
-//! use schemars::JsonSchema;
-//! use serde::Deserialize;
-//! use tmcp::{mcp_server, schema::CallToolResult, tool, ServerCtx, ToolResult};
+//! use tmcp::{Result, Server, ToolResult, mcp_server, schema::CallToolResult, tool_params};
 //!
-//! #[derive(Debug, Deserialize, JsonSchema)]
+//! struct Greeter;
+//!
+//! #[tool_params]
 //! struct GreetParams {
+//!     /// The name of the person.
 //!     name: String,
 //! }
 //!
 //! #[mcp_server]
-//! impl MyServer {
+//! /// Greets people by name.
+//! impl Greeter {
+//!     /// Greet a person.
 //!     #[tool]
-//!     async fn greet(&self, _ctx: &ServerCtx, params: GreetParams) -> ToolResult {
-//!         Ok(CallToolResult::new().with_text_content(format!(
-//!             "Hello, {}!",
-//!             params.name
-//!         )))
+//!     async fn greet(&self, params: GreetParams) -> ToolResult {
+//!         Ok(CallToolResult::new().with_text_content(format!("Hello, {}!", params.name)))
 //!     }
+//! }
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<()> {
+//!     Server::new(|| Greeter).serve_stdio().await
 //! }
 //! ```
 //!
-//! ### The [`ServerHandler`] Trait
+//! The arguments of the macro forward resources and other parts of the protocol
+//! to methods of the server. Implement [`ServerHandler`] by hand for the parts
+//! that the macro does not cover, such as prompts.
+//! [`delegate_server_handler`] combines the two: an implementation by hand
+//! forwards the methods that it leaves out to an inner handler.
 //!
-//! Use the trait directly when you need:
-//! - **Custom initialization**: Validate clients, negotiate capabilities, or
-//!   reject connections
-//! - **Prompts or uncommon protocol hooks**: Full access to MCP features beyond
-//!   tools and resources
-//! - **Fine-grained error handling**: Custom error responses and logging
+//! # Clients
 //!
-//! ```ignore
-//! use tmcp::{ServerHandler, ServerCtx, Result};
-//! use async_trait::async_trait;
+//! [`Client`] connects to a server and calls it. Each connect method
+//! initializes the connection, except those whose name ends in `raw` and
+//! [`Client::connect`]. A [`ClientHandler`] answers the server when it asks for
+//! input.
 //!
-//! struct MyServer;
+//! # Transports
 //!
-//! #[async_trait]
-//! impl ServerHandler for MyServer {
-//!     async fn describe(&self, ctx: &ServerCtx) -> Result<ServerDescription> {
-//!         // Capabilities, server information, and instructions
-//!     }
+//! | Transport | Server | Client |
+//! | --- | --- | --- |
+//! | Standard input and output | [`Server::serve_stdio`] | [`Client::connect_process`], [`Client::connect_stdio`] |
+//! | TCP | [`Server::serve_tcp`] | [`Client::connect_tcp`] |
+//! | Unix socket | `Server::serve_unix` | `Client::connect_unix` |
+//! | Any byte stream | [`Server::serve_stream`] | [`Client::connect_stream`] |
+//! | HTTP, with OAuth | The `tmcp-http` crate | The `tmcp-http` crate |
 //!
-//!     async fn list_tools(&self, ctx: &ServerCtx, ...) -> Result<ListToolsResult> {
-//!         // Dynamic tool registration
-//!     }
-//! }
-//! ```
+//! # Crates
 //!
-//! See [`ServerHandler`] documentation for the default behavior philosophy.
+//! `tmcp-core` holds the protocol types: [`schema`], [`Arguments`], [`Error`],
+//! and the [`McpApi`] snapshots. It has no runtime, and compiles for
+//! `wasm32-unknown-unknown`. `tmcp-macros` holds the macros. This crate
+//! re-exports both. No crate has Cargo features.
 
 use std::{
     collections::HashMap,
@@ -154,12 +122,12 @@ use tokio_util::sync::CancellationToken;
 /// The limit applies to the params of a custom request and to its result.
 pub const CUSTOM_PAYLOAD_LIMIT: usize = _;
 
-/// Handler trait that client implementers must implement.
+/// How a client answers its server, and what it does with notifications.
 ///
-/// Each client connection will have its own instance of the implementation.
-/// All methods take `&self` to allow concurrent request handling.
-/// Implementations should use interior mutability (`Arc<Mutex<_>>`,
-/// `RwLock<_>`, etc.) for any mutable state.
+/// [`Client::with_handler`](crate::Client::with_handler) installs the one
+/// handler of a client. The methods take `&self`, because requests can run at
+/// the same time: keep mutable state in a [`Mutex`](std::sync::Mutex) or a
+/// similar type.
 #[async_trait]
 pub trait ClientHandler: Send + Sync {
     /// Handle a sampling request from the server by creating a message.
@@ -211,9 +179,8 @@ pub trait ClientHandler: Send + Sync {
     /// Dispatches a parsed server request to the appropriate handler method.
     ///
     /// The default implementation answers a ping, and calls the trait method
-    /// of each other request. You can override this to implement
-    /// global behaviors (middleware, logging) or to handle custom request
-    /// types before delegating to the default logic.
+    /// of each other request. An override replaces all of this, and cannot
+    /// call the default.
     async fn handle_request(
         &self,
         context: &ClientCtx,
@@ -224,7 +191,7 @@ pub trait ClientHandler: Send + Sync {
     /// Handle a server request for the client's filesystem roots.
     async fn list_roots(&self, _context: &ClientCtx) -> crate::Result<ListRootsResult> {}
 
-    /// Handle a notification sent from the server
+    /// Handle a notification sent from the server.
     ///
     /// The default implementation ignores the notification. Implementations
     /// can override this method to react to server-initiated notifications.
@@ -239,14 +206,14 @@ pub trait ClientHandler: Send + Sync {
     ) -> crate::Result<()> {
     }
 
-    /// Called after the initialization handshake completes.
+    /// Called when the connection is initialized.
     async fn on_connect(&self, _context: &ClientCtx) -> crate::Result<()> {}
 
-    /// Called when the connection is being closed
+    /// Called when the connection is being closed.
     async fn on_shutdown(&self, _context: &ClientCtx) -> crate::Result<()> {}
 }
 
-/// Default no-op implementation of ClientHandler for unit type
+/// The handler of a client without callbacks.
 impl ClientHandler for () {}
 
 /// Trait implemented by group structs (usually via `#[derive(Group)]`).
@@ -271,18 +238,16 @@ pub trait Group: GroupDispatch {
     }
 }
 
-/// Handler trait for implementing MCP servers.
+/// How a server answers its clients.
 ///
-/// This trait defines how a server responds to client requests. The factory
+/// The factory
 /// passed to [`crate::Server::new`] creates one handler for each stdio, stream,
 /// TCP, or Unix connection, and for each legacy HTTP session. All modern HTTP
 /// requests of a server share one handler, so do not keep the state of a client
 /// in it: key such state by the
 /// [`RequestPrincipal`](crate::RequestPrincipal) in [`ServerCtx::extensions`].
 ///
-/// # Default Behavior Philosophy
-///
-/// Methods follow a consistent default behavior pattern based on their purpose:
+/// # Defaults
 ///
 /// **Listing methods** return empty lists by default. Overriding one does not
 /// advertise it: declare the capability in [`describe`](Self::describe).
@@ -290,33 +255,25 @@ pub trait Group: GroupDispatch {
 /// - [`list_resources`](Self::list_resources) → empty resource list
 /// - [`list_prompts`](Self::list_prompts) → empty prompt list
 ///
-/// **Dispatch methods** return errors by default. If a client requests
-/// something you haven't implemented, they get a clear error rather than silent
-/// failure:
+/// **Dispatch methods** return errors by default:
 /// - [`call_tool`](Self::call_tool) → `Error::ToolNotFound`
 /// - [`read_resource`](Self::read_resource) → `Error::ResourceNotFound`
 /// - [`get_prompt`](Self::get_prompt) → `Error::PromptNotFound`
 ///
-/// **Lifecycle methods** are no-ops by default, allowing you to hook into
-/// events only when needed:
+/// **Lifecycle methods** do nothing by default:
 /// - [`on_connect`](Self::on_connect), [`on_shutdown`](Self::on_shutdown)
 /// - [`notification`](Self::notification)
 ///
 /// # Concurrency
 ///
-/// All methods take `&self` to allow concurrent request handling from the same
-/// client. For mutable state, use interior mutability patterns like
-/// `Arc<Mutex<_>>` or `RwLock<_>`.
+/// The methods take `&self`, because requests can run at the same time: keep
+/// mutable state in a [`Mutex`](std::sync::Mutex) or a similar type.
 ///
-/// # Choosing Between Trait and Macro
+/// # The macro
 ///
-/// For simple servers with just tools, consider the
-/// [`#[mcp_server]`](crate::mcp_server) macro which generates the trait
-/// implementation automatically. Use this trait directly when you need:
-/// - A custom [`describe`](Self::describe) (capabilities that depend on the
-///   server's state)
-/// - Resources, prompts, or other MCP features beyond tools
-/// - Fine-grained control over error handling
+/// The [`mcp_server`](crate::mcp_server) macro implements this trait for a
+/// server of tools and resources, also with a `describe` of its own. Implement
+/// the trait by hand for the other methods, such as those of prompts.
 #[async_trait]
 pub trait ServerHandler: Send + Sync {
     /// Call a tool.
@@ -398,7 +355,7 @@ pub trait ServerHandler: Send + Sync {
     /// capabilities of the request that asks.
     async fn describe(&self, context: &ServerCtx) -> crate::Result<ServerDescription>;
 
-    /// Get a prompt
+    /// Get a prompt.
     async fn get_prompt(
         &self,
         _context: &ServerCtx,
@@ -421,9 +378,9 @@ pub trait ServerHandler: Send + Sync {
     /// The default implementation answers `ping` and `logging/setLevel`: the
     /// connection keeps the level and filters its log messages by it. For
     /// each other request it calls the trait method. The context carries the
-    /// progress token and the other `_meta` fields of the request. You can
-    /// override this to implement global behaviors (middleware, logging) or to
-    /// handle custom request types before delegating to the default logic.
+    /// progress token and the other `_meta` fields of the request. An override
+    /// replaces all of this, and cannot call the default. Custom methods go to
+    /// [`Self::custom_request`].
     async fn handle_request(
         &self,
         context: &ServerCtx,
@@ -431,7 +388,7 @@ pub trait ServerHandler: Send + Sync {
     ) -> crate::Result<Value> {
     }
 
-    /// List available prompts
+    /// List available prompts.
     async fn list_prompts(
         &self,
         _context: &ServerCtx,
@@ -439,7 +396,7 @@ pub trait ServerHandler: Send + Sync {
     ) -> crate::Result<ListPromptsResult> {
     }
 
-    /// List resource templates
+    /// List resource templates.
     async fn list_resource_templates(
         &self,
         _context: &ServerCtx,
@@ -447,7 +404,7 @@ pub trait ServerHandler: Send + Sync {
     ) -> crate::Result<ListResourceTemplatesResult> {
     }
 
-    /// List available resources
+    /// List available resources.
     async fn list_resources(
         &self,
         _context: &ServerCtx,
@@ -455,7 +412,7 @@ pub trait ServerHandler: Send + Sync {
     ) -> crate::Result<ListResourcesResult> {
     }
 
-    /// List available tools
+    /// List available tools.
     async fn list_tools(
         &self,
         _context: &ServerCtx,
@@ -463,7 +420,7 @@ pub trait ServerHandler: Send + Sync {
     ) -> crate::Result<ListToolsResult> {
     }
 
-    /// Handle a notification sent from the client
+    /// Handle a notification sent from the client.
     ///
     /// The default implementation ignores the notification. Servers can
     /// override this to react to client-initiated notifications such as
@@ -511,7 +468,7 @@ pub trait ServerHandler: Send + Sync {
     /// a shared handler stops, after the last request.
     async fn on_shutdown(&self) -> crate::Result<()> {}
 
-    /// Read a resource
+    /// Read a resource.
     async fn read_resource(
         &self,
         _context: &ServerCtx,
@@ -609,17 +566,14 @@ impl Client<()> {
 
     /// Answer the server with `handler`.
     ///
-    /// The handler receives callbacks when the server initiates requests:
-    /// - [`ClientHandler::create_message`] - LLM sampling requests (if
-    ///   capability enabled)
-    /// - [`ClientHandler::list_roots`] - Filesystem root discovery
-    /// - [`ClientHandler::elicit`] - User input requests
-    /// - [`ClientHandler::custom_request`] - Requests with methods outside the
-    ///   MCP schema
+    /// Declare the capability of each method that the handler implements, with
+    /// [`Self::with_capabilities`]:
+    /// - Sampling for [`ClientHandler::create_message`]
+    /// - Roots for [`ClientHandler::list_roots`]
+    /// - Elicitation for [`ClientHandler::elicit`]
     ///
-    /// Without a custom handler, the default `()` handler returns errors for
-    /// server-initiated requests, which is appropriate for clients that don't
-    /// need to respond to server callbacks.
+    /// [`ClientHandler::custom_request`] needs no capability. The default
+    /// handler, `()`, refuses every request.
     pub fn with_handler<C: ClientHandler>(self, handler: C) -> Client<C>;
 }
 
@@ -642,7 +596,7 @@ impl<C: 'static + ClientHandler> Client<C> {
     /// may still finish. Tasks extension only.
     pub async fn cancel_task(&self, task_id: impl Into<String> + Send) -> crate::Result<()>;
 
-    /// Handle completion requests
+    /// Ask the server to complete the value of an argument.
     pub async fn complete(
         &self,
         reference: Reference,
@@ -653,7 +607,7 @@ impl<C: 'static + ClientHandler> Client<C> {
     /// Return the era of the connection, after [`Self::init`].
     pub fn era(&self) -> Option<Era>;
 
-    /// Get a prompt by name with optional arguments
+    /// Get a prompt by name with optional arguments.
     pub async fn get_prompt(
         &self,
         name: impl Into<String> + Send,
@@ -669,25 +623,25 @@ impl<C: 'static + ClientHandler> Client<C> {
     /// closes the transport or after [`Self::disconnect`] starts.
     pub fn is_connected(&self) -> bool;
 
-    /// List available prompts with optional pagination
+    /// List available prompts with optional pagination.
     pub async fn list_prompts(
         &self,
         cursor: impl Into<Option<Cursor>> + Send,
     ) -> crate::Result<ListPromptsResult>;
 
-    /// List resource templates with optional pagination
+    /// List resource templates with optional pagination.
     pub async fn list_resource_templates(
         &self,
         cursor: impl Into<Option<Cursor>> + Send,
     ) -> crate::Result<ListResourceTemplatesResult>;
 
-    /// List available resources with optional pagination
+    /// List available resources with optional pagination.
     pub async fn list_resources(
         &self,
         cursor: impl Into<Option<Cursor>> + Send,
     ) -> crate::Result<ListResourcesResult>;
 
-    /// List available tools with optional pagination
+    /// List available tools with optional pagination.
     pub async fn list_tools(
         &self,
         cursor: impl Into<Option<Cursor>> + Send,
@@ -720,7 +674,7 @@ impl<C: 'static + ClientHandler> Client<C> {
     /// Return the protocol version of the connection, after [`Self::init`].
     pub fn protocol_version(&self) -> Option<&ProtocolVersion>;
 
-    /// Read a resource by URI
+    /// Read a resource by URI.
     pub async fn read_resource(
         &self,
         uri: impl Into<String> + Send,
@@ -777,7 +731,7 @@ impl<C: 'static + ClientHandler> Client<C> {
     /// Return the description of the server, after [`Self::init`].
     pub fn server(&self) -> Option<&ServerDescription>;
 
-    /// Set the logging level
+    /// Ask for the log messages of `level` and above.
     ///
     /// A legacy connection sends `logging/setLevel`. A modern connection
     /// sets the log level of each later request instead, in its `_meta`.
@@ -866,35 +820,22 @@ impl<C: 'static + ClientHandler> Client<C> {
     /// Dropping the future kills the process.
     pub async fn connect_process(&mut self, command: Command) -> crate::Result<SpawnedServer>;
 
-    /// Spawn a process and connect to it via its stdin/stdout without
-    /// initialization.
+    /// Spawn a process, and connect to it over its standard input and output,
+    /// without the initialization. Call [`Self::init`] next.
     ///
-    /// This method spawns a new process and establishes an MCP connection
-    /// through its standard input and output streams.
-    ///
-    /// # Arguments
-    /// * `command` - A configured tokio::process::Command ready to be spawned
-    ///
-    /// # Returns
-    /// Returns the spawned Child process handle, allowing you to manage the
-    /// process lifecycle (e.g., wait for completion, kill it, etc.)
+    /// Returns the process.
     pub async fn connect_process_raw(&mut self, command: Command) -> crate::Result<Child>;
 
-    /// Connect via stdio and initialize the connection
+    /// Connect to the server that started this process, over standard input and
+    /// output, and initialize the connection.
     ///
-    /// This is a convenience method that creates a stdio transport,
-    /// connects to the server, and performs the initialization handshake.
+    /// [`Self::connect_process`] starts a server and connects to it.
     pub async fn connect_stdio(&mut self) -> crate::Result<ServerDescription>;
 
-    /// Connect using generic AsyncRead and AsyncWrite streams and initialize
-    /// the connection.
+    /// Connect over a pair of byte streams, such as the two halves of a socket,
+    /// and initialize the connection.
     ///
-    /// This method allows you to connect to a server using any pair of
-    /// AsyncRead and AsyncWrite streams, such as process stdio, pipes,
-    /// or custom implementations.
-    ///
-    /// Use [`connect_stream_raw`](Self::connect_stream_raw) if you need to
-    /// control initialization manually.
+    /// [`Self::connect_stream_raw`] leaves out the initialization.
     pub async fn connect_stream<R, W>(
         &mut self,
         reader: R,
@@ -904,24 +845,15 @@ impl<C: 'static + ClientHandler> Client<C> {
         R: 'static + AsyncRead + Send + Sync + Unpin,
         W: 'static + AsyncWrite + Send + Sync + Unpin;
 
-    /// Connect using generic AsyncRead and AsyncWrite streams without
-    /// initialization.
-    ///
-    /// This method establishes a transport connection but does not perform the
-    /// MCP initialization handshake.
+    /// Connect over a pair of byte streams, without the initialization. Call
+    /// [`Self::init`] next.
     pub async fn connect_stream_raw<R, W>(&mut self, reader: R, writer: W) -> crate::Result<()>
     where
         R: 'static + AsyncRead + Send + Sync + Unpin,
         W: 'static + AsyncWrite + Send + Sync + Unpin;
 
-    /// Connect to a TCP server and initialize the connection
-    ///
-    /// This is a convenience method that creates a TCP transport,
-    /// connects to the server, and performs the initialization handshake.
-    ///
-    /// # Arguments
-    /// * `addr` - Server address in the format "host:port" (e.g.,
-    ///   "localhost:3000", "127.0.0.1:8080")
+    /// Connect to the TCP server at `addr`, such as `localhost:3000`, and
+    /// initialize the connection.
     pub async fn connect_tcp(
         &mut self,
         addr: impl Into<String>,
@@ -999,7 +931,7 @@ impl ClientCtx {
     #[must_use]
     pub fn is_cancelled(&self) -> bool;
 
-    /// Send a notification to the server
+    /// Send a notification to the server.
     pub fn notify(&self, notification: ClientNotification) -> crate::Result<()>;
 
     /// Return the ID of the server request that this context handles.
@@ -1182,7 +1114,7 @@ impl RequestContext {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RequestPrincipal(pub String);
 
-/// MCP Server implementation
+/// An MCP server: a factory of handlers, and the settings that they share.
 ///
 /// A clone shares the handler factory, so each transport can serve many
 /// connections from one configured server.
@@ -1231,9 +1163,7 @@ impl Server {
     /// Return the protocol versions that the server accepts.
     pub fn protocol_versions(&self) -> &SupportedProtocolVersions;
 
-    /// Serve connections from stdin/stdout.
-    ///
-    /// This is a convenience method for the common stdio use case.
+    /// Serve one connection over standard input and output, until it ends.
     ///
     /// `stdout` is reserved for JSON-RPC traffic while this server is running.
     /// Do not print human logs to `stdout` or install a tracing/logging
@@ -1241,38 +1171,33 @@ impl Server {
     /// or another sink instead.
     pub async fn serve_stdio(self) -> crate::Result<()>;
 
-    /// Serve connections from stdin/stdout using an internal Tokio runtime.
-    ///
-    /// This is a convenience for binaries that aren't already running within a
-    /// Tokio runtime.
+    /// Run [`Self::serve_stdio`] on a Tokio runtime of its own, for a program
+    /// without one.
     pub fn serve_stdio_blocking(self) -> crate::Result<()>;
 
-    /// Serve using generic AsyncRead and AsyncWrite streams
-    /// This is a convenience method that creates a StreamTransport from the
-    /// provided streams
+    /// Serve one connection over a pair of byte streams, until it ends.
     pub async fn serve_stream<R, W>(self, reader: R, writer: W) -> crate::Result<()>
     where
         R: 'static + AsyncRead + Send + Sync + Unpin,
         W: 'static + AsyncWrite + Send + Sync + Unpin;
 
-    /// Serve TCP connections by accepting them in a loop
+    /// Serve the TCP connections on `addr`.
     ///
     /// Each connection gets a handler of its own. The returned
-    /// [`ListenerHandle`] stops the loop. The open connections continue until
-    /// they complete or their clients disconnect.
+    /// [`ListenerHandle`] stops the listener. The open connections continue
+    /// until they complete or their clients disconnect.
     pub async fn serve_tcp(
         self,
         addr: impl ToSocketAddrs,
     ) -> crate::Result<ListenerHandle<SocketAddr>>;
 
-    /// Serve Unix domain socket connections at `path` by accepting them in a
-    /// loop.
+    /// Serve the connections on a Unix domain socket at `path`.
     ///
     /// The server binds a new socket file at `path`, which must not exist, and
     /// gives it mode 0600, so that only its owner can connect. A socket in a
     /// directory that only the owner can enter closes the window between the
     /// bind and the mode change. The returned [`ListenerHandle`] stops the
-    /// loop and removes the socket file.
+    /// listener and removes the socket file.
     pub async fn serve_unix(self, path: impl AsRef<Path>)
     -> crate::Result<ListenerHandle<PathBuf>>;
 
@@ -1500,7 +1425,7 @@ impl ServerCtx {
     /// actions.
     pub fn notification_only(notification_tx: Sender<ServerNotification>) -> Self;
 
-    /// Send a notification to the client
+    /// Send a notification to the client.
     ///
     /// Progress and log messages belong to the current request. They stop when
     /// the request is answered or cancelled, and a log message goes out only
@@ -1636,16 +1561,15 @@ impl ServerHandle {
     #[must_use]
     pub fn endpoint_addr(&self) -> Option<String>;
 
-    /// Create a ServerHandle using generic AsyncRead and AsyncWrite streams
-    /// This is a convenience method that creates a StreamTransport from the
-    /// provided streams
+    /// Serve one connection of `server` over a pair of byte streams, and return
+    /// its handle.
     pub async fn from_stream<R, W>(server: Server, reader: R, writer: W) -> crate::Result<Self>
     where
         R: 'static + AsyncRead + Send + Sync + Unpin,
         W: 'static + AsyncWrite + Send + Sync + Unpin;
 
-    /// Create a ServerHandle from a transport
-    /// This allows using any transport implementation
+    /// Serve one connection of `server` over `transport`, and return its
+    /// handle.
     pub async fn from_transport(
         server: Server,
         transport: Box<dyn Transport>,
@@ -1697,11 +1621,8 @@ impl ServerHandle {
 
 impl Drop for ServerHandle {}
 
-/// Handle to an MCP server spawned as a subprocess.
-///
-/// Returned by [`Client::connect_process`] or [`Client::connect_child`] after
-/// successfully initializing an MCP server. Contains the process handle for
-/// lifecycle management and the server's initialization response.
+/// A server that runs as a child process, from [`Client::connect_process`] or
+/// [`Client::connect_child`].
 pub struct SpawnedServer {
     /// The spawned server process.
     ///
@@ -1820,8 +1741,8 @@ impl TaskStore {
     /// each second.
     pub fn new() -> Self;
 
-    /// Run `work` as a task of the request of `ctx`, and return the task
-    /// handle that answers the request.
+    /// Run `work` as a task of the request of `ctx`, and return the
+    /// [`Task`] that answers the request.
     ///
     /// The task exists before this returns, so a `tasks/get` for it succeeds
     /// at once. The work runs in the background, and its outcome is the
@@ -2265,7 +2186,6 @@ pub mod __private {
 }
 
 pub mod legacy {
-    //! Operations of the legacy era only.
     //! Operations that exist only in the legacy era of MCP (2025-11-25 and
     //! earlier).
     //!
@@ -2340,7 +2260,6 @@ pub mod legacy {
 }
 
 pub mod testutils {
-    //! Test utilities for building tmcp integration tests.
     //! Helpers to test handlers and servers in memory.
 
     /// Test context for [`ClientHandler`] implementations.
@@ -2350,10 +2269,10 @@ pub mod testutils {
     pub struct TestClientContext {/* private fields */}
 
     impl TestClientContext {
-        /// Get a reference to the ClientCtx
+        /// Get a reference to the ClientCtx.
         pub fn ctx(&self) -> &ClientCtx;
 
-        /// Create a new test client context with notification channels
+        /// Create a new test client context with notification channels.
         pub fn new() -> Self;
 
         /// Try to receive a notification, returning None if no notification is
@@ -2368,10 +2287,10 @@ pub mod testutils {
     pub struct TestServerContext {/* private fields */}
 
     impl TestServerContext {
-        /// Get a reference to the ServerCtx
+        /// Get a reference to the ServerCtx.
         pub fn ctx(&self) -> &ServerCtx;
 
-        /// Create a new test server context with notification channels
+        /// Create a new test server context with notification channels.
         pub fn new() -> Self;
 
         /// Try to receive a notification, returning None if no notification is
@@ -2484,13 +2403,13 @@ pub mod testutils {
 pub mod transport {
     //! Transport traits and adapters.
 
-    /// Transport trait for different connection types
+    /// Transport trait for different connection types.
     #[async_trait]
     pub trait Transport: Send + Sync {
-        /// Connect to the transport
+        /// Connect to the transport.
         async fn connect(&mut self) -> crate::Result<()>;
 
-        /// Get a framed stream for reading/writing JSON-RPC messages
+        /// Get a framed stream for reading/writing JSON-RPC messages.
         fn framed(self: Box<Self>) -> crate::Result<Box<dyn TransportStream>>;
 
         /// Return the address of the peer: "stdio" for a stdio connection, the
@@ -2499,7 +2418,7 @@ pub mod transport {
         fn remote_addr(&self) -> String {}
     }
 
-    /// Trait for a bidirectional stream of JSON-RPC messages
+    /// Trait for a bidirectional stream of JSON-RPC messages.
     pub trait TransportStream:
         Send
         + Sink<JSONRPCMessage, Error = Error>
@@ -2625,7 +2544,7 @@ pub mod transport {
 
     impl Transport for StdioTransport {}
 
-    /// Wrapper to turn any AsyncRead + AsyncWrite stream into a Transport
+    /// Wrapper to turn any AsyncRead + AsyncWrite stream into a Transport.
     pub struct StreamTransport<S> {/* private fields */}
 
     impl<S> StreamTransport<S> {
@@ -2641,7 +2560,7 @@ pub mod transport {
     {
     }
 
-    /// TCP client transport for outgoing network connections
+    /// TCP client transport for outgoing network connections.
     pub struct TcpClientTransport {/* private fields */}
 
     impl TcpClientTransport {

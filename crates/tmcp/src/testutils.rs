@@ -206,7 +206,7 @@ pub struct TestServerContext {
 }
 
 impl TestServerContext {
-    /// Create a new test server context with notification channels
+    /// Create a new test server context with notification channels.
     pub fn new() -> Self {
         let (notification_tx, notification_rx) = mpsc::channel(TEST_NOTIFICATION_BUFFER);
         let ctx = ServerCtx::notification_only(notification_tx);
@@ -216,7 +216,7 @@ impl TestServerContext {
         }
     }
 
-    /// Get a reference to the ServerCtx
+    /// Get a reference to the ServerCtx.
     pub fn ctx(&self) -> &ServerCtx {
         &self.ctx
     }
@@ -248,7 +248,7 @@ pub struct TestClientContext {
 }
 
 impl TestClientContext {
-    /// Create a new test client context with notification channels
+    /// Create a new test client context with notification channels.
     pub fn new() -> Self {
         let (notification_tx, notification_rx) = mpsc::channel(TEST_NOTIFICATION_BUFFER);
         let ctx = test_client_ctx(notification_tx);
@@ -258,7 +258,7 @@ impl TestClientContext {
         }
     }
 
-    /// Get a reference to the ClientCtx
+    /// Get a reference to the ClientCtx.
     pub fn ctx(&self) -> &ClientCtx {
         &self.ctx
     }

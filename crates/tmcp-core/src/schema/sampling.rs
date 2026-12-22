@@ -44,10 +44,8 @@ pub struct CreateMessageParams {
 }
 
 impl CreateMessageParams {
-    /// Create a simple user message request.
-    ///
-    /// This is a convenience method for the common case of sending a single
-    /// user text message with reasonable defaults (max_tokens: 1024).
+    /// Create a request with one text message of the user, and a limit of
+    /// 1024 tokens.
     ///
     /// # Example
     ///
@@ -166,8 +164,6 @@ pub struct SamplingMessage {
 impl SamplingMessage {
     /// Create a user message with text content.
     ///
-    /// This is a convenience method for creating simple user messages.
-    ///
     /// # Example
     ///
     /// ```ignore
@@ -182,8 +178,6 @@ impl SamplingMessage {
     }
 
     /// Create an assistant message with text content.
-    ///
-    /// This is a convenience method for creating simple assistant messages.
     ///
     /// # Example
     ///

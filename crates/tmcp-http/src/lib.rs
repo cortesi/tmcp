@@ -10,7 +10,6 @@
 
 #![warn(missing_docs)]
 
-/// OAuth and authorization helpers.
 pub mod auth;
 /// The HTTP builder of a server.
 mod builder;

@@ -2,64 +2,164 @@
 
 ## Unreleased
 
-- Add the 2026-07-28 revision of MCP beside the legacy revisions, on clients and servers, over
-  stdio, streams, and Streamable HTTP. A dual-era version set serves and reaches peers of both
-  eras. See `docs/protocol-eras.md`. The default version set stays legacy-only for now.
-- Breaking: `ServerHandler::initialize` is replaced by `ServerHandler::describe`, which returns a
-  `ServerDescription` for both eras. `Client::init` and the HTTP connects return a
-  `ServerDescription`, whose `server_info` is optional.
-- Breaking: server-to-client requests are legacy only: `ServerCtx::send_request` and `ping_client`
-  move behind `ServerCtx::legacy()`. Custom methods from client to server use
-  `ServerHandler::custom_request` and `Client::send_request` in both eras.
-- Add `Client::listen` for subscriptions to change notifications in both eras, and
+This release adds the 2026-07-28 revision of MCP, and splits the library into crates. Most programs
+need changes: see [Migration from 0.6.0](#migration-from-060).
+
+### New
+
+- **MCP 2026-07-28.** Clients and servers speak it beside 2025-11-25 and 2025-06-18, on every
+  transport. All three versions are on by default. `SupportedProtocolVersions::modern_only` and
+  `legacy_only` narrow the set. [docs/protocol-eras.md](docs/protocol-eras.md) explains the
+  differences.
+- **Subscriptions.** `Client::listen` follows the tool, prompt, and resource lists, single
+  resources, and tasks. A server learns of the followed resources in
   `ServerHandler::resource_subscriptions_changed`.
-- Add client input in both eras: `ServerCtx::elicit`, `create_message`, and `list_roots` hold the
-  handler across retries in modern requests. Add the explicit `InputRequiredResult` API and
-  `RequestStateCodec`.
-- Breaking: the legacy tasks of 2025-11-25 are removed: the task requests, the task capabilities,
-  `Tool.execution`, the `task` parameter of `call_tool`, and `#[tool(task_support)]`. Add the Tasks
-  extension in its place, for modern requests: `TaskStore`, `ServerHandler::get_task`,
-  `update_task`, and `cancel_task`, `Client::await_task`, and `Client::call_tool_response`.
-- Add cache hints to modern results: `Server::with_cache_hints` and the `with_cache` builders.
-- Add `x-mcp-header` support: `Tool::header_params`, `#[mcp(header = "...")]` on tool parameters
-  and `#[tool_params]` fields, header mirroring in the HTTP client, and checks in the HTTP server.
-- Breaking: `ToolSet::list_tools` takes the `ServerCtx`, and `ToolSetView::context` gives it to
-  visibility predicates. Modern requests see no group activation tools.
-- `ToolSchema::compile` bounds the depth and size of a schema. Add
-  `ToolSchema::output_from_json_schema`, which keeps the generated root of an output schema.
-- Breaking: `McpApi` captures a `ServerDescription` in `server` instead of an `InitializeResult` in
-  `initialize`, so `surface_digest` changes for every server.
-- Breaking: OAuth checks the `iss` of the authorization response (RFC 9207), and binds tokens to
-  their issuer. `OAuth2Config` gains `issuer` and `iss_parameter_supported`,
-  `OAuth2CallbackServer::wait_for_callback` returns an `AuthorizationCallback`, `exchange_code`
-  takes it, and `set_token` returns a `Result`. Dynamic registration sends an `application_type`.
-- Breaking: `AUTHORIZATION_FAILED` is `-32010`, outside the error codes that MCP reserves.
-- Breaking: `Server` is `Clone`, and the hidden `from_factory` and `into_factory` hooks are gone.
-- Transport logs show the kind, ID, method, error code, and size of each message, and never its
-  payload. Before, the codec, the client, the server, and the HTTP transport logged whole messages
-  at debug and info level. Logged method names and string IDs stop at 64 characters.
-- `Client::with_request_timeout` and `Client::without_request_timeout` also apply to a client with
-  a handler, and after the connect.
-- Add custom requests from a server to its client: `CustomRequest`, `ServerCtx::send_request`, and
-  `ClientHandler::custom_request`, with deadlines, cancellation in both directions, and payload
-  limits (`Error::PayloadTooLarge`).
-- `ClientCtx` gives the request ID and the cancellation of a server request. A client sends no
-  response for a server request that the server cancelled.
-- Add `ServerCtx::in_process`, `ServerCtx::for_request`, `ServerCtx::request_id`, and a public
-  `ServerCtx::with_extensions`, and the free function `handle_request`, so that a host can drive a
-  server handler without a transport.
-- Add `Client::request_handle_with_timeout` for a deadline on one request.
-- Add `ServerCtx::elicit_with_timeout` for the deadline of one elicitation, such as a wait for a
-  person that is longer than the default deadline of the connection.
-- A request timeout shorter than one millisecond rounds up to one millisecond. Before, it disabled
-  the deadline, as a zero timeout does.
-- The deadline of a request starts before its send, so a blocked transport counts toward it, and a
-  pending response that is first polled after its deadline fails at once. A request that is dropped
-  during its send releases its pending slot, and a dropped custom request sends its cancellation.
-- A server sends the cancellation of an abandoned custom request through its own unbounded queue,
-  so full notification and response queues no longer drop it.
-- The completion of a request and its cancellation have one order: a cancellation that reaches the
-  handler always suppresses the response.
+- **Client input in modern requests.** `ServerCtx::elicit`, `create_message`, and `list_roots` work
+  in both eras. A handler can also return an `InputRequiredResult`, so that no handler waits for the
+  answer. `Server::with_state_key` lets several server processes share its signed state.
+- **The Tasks extension.** `TaskStore` runs tasks, and `#[mcp_server(tasks = ..)]` connects it to a
+  server. `Client::call_tool` waits for the task of a tool call. `Client::await_task`, `get_task`,
+  and `cancel_task` work with a task by its ID.
+- **Tool parameters in HTTP headers.** `#[mcp(header = "..")]` on a parameter, or `x-mcp-header` in
+  a schema, sends the argument as an `Mcp-Param-*` header. The server checks it against the body.
+- **Cache hints.** `Server::with_cache_hints` sets them for a server, and `with_cache` for one
+  result.
+- **Custom requests.** `Client::send_request` and `ServerHandler::custom_request` carry methods of
+  your own to the server. `ServerCtx::legacy()` and `ClientHandler::custom_request` carry them to a
+  legacy client. `Error::PayloadTooLarge` reports a payload over the limit of the receiver.
+- **Servers without a transport.** `handle_request`, `ServerCtx::in_process`, and
+  `ServerCtx::for_request` let a host call a `ServerHandler` directly.
+- **Unix sockets.** `Server::serve_unix` and `Client::connect_unix`.
+- **OAuth.**
+  - `ProtectedResource::discover` finds the authorization server of an endpoint, also from the
+    challenge in `Error::AuthorizationFailed`.
+  - `OAuth2Client::begin_step_up` asks for more scopes.
+  - `OAuth2Client::with_token_store` shares tokens between processes through a `TokenStore`.
+  - `ClientHttpExt::connect_http_with_bearer` connects with a fixed token.
+- **Contexts.** `ServerCtx::connection_closed`, `request_meta`, and `request_id` tell a handler
+  about its request. `ClientCtx` has the ID and the cancellation of a server request.
+- **Clients.** `Client::disconnect`, `is_connected`, `server`, `era`, and `protocol_version`.
+- **Deadlines.** `ToolCall::with_timeout`, `ServerCtx::elicit_with_timeout`, and
+  `ServerCtx::create_message_with_timeout` set the deadline of one request.
+- **`#[tool]`** takes `description` and `input_schema` as expressions.
+- **`HttpBuilder`** has `with_allowed_hosts` and `with_keep_alive`.
+
+### Changed
+
+- **Crates instead of features.** `tmcp-core` has the protocol types and needs no async runtime.
+  `tmcp` has the clients, the servers, and the local transports. `tmcp-http` has HTTP and OAuth. No
+  crate has Cargo features.
+- **Description of a server.** `ServerHandler::describe` replaces `initialize`, and returns a
+  `ServerDescription`. `Client::init` and the connect methods return the same type. Its
+  `server_info` is optional.
+- **Handlers of an HTTP server.** All modern requests share one handler. Each legacy session keeps a
+  handler of its own.
+- **Host names.** An HTTP server on a loopback address refuses requests whose `Host` is not a
+  loopback name. Behind a proxy that keeps the public name, use `HttpBuilder::with_allowed_hosts`.
+- **Requests.** `Client::call_tool` returns a `ToolCall`, and `Client::request` a `PendingRequest`.
+  To cancel a request, drop it.
+- **Tool results.** A structured result carries the same JSON as text. A tool error is a text
+  message, without a code and without structured content.
+- **Tool titles.** `#[tool(title = "..")]` sets the title of the tool instead of the one in its
+  annotations.
+- **Tool groups.** Modern clients do not see the activation tools of a `ToolSet`, because they have
+  no session. `ToolSet::activate_group` works for both eras.
+- **OAuth checks.** A client checks the issuer of the authorization response, binds its tokens to
+  the issuer, and refuses an authorization server without PKCE S256.
+- **HTTP errors.** A request that fails in the HTTP client returns `Error::Transport`, not an error
+  of the server.
+- **Timeouts.** A request timeout below 1 ms rounds up to 1 ms, and only zero disables the deadline.
+  The deadline includes the time to send the request. `Client::with_request_timeout` also works on a
+  client with a handler.
+- **Shutdown.** At the end of its input, a server finishes the open requests and sends their
+  responses. A client that closes cancels the open requests of the server.
+- **Logs.** The transports log the kind, ID, method, error code, and size of a message, and never
+  its payload.
+- **Frames.** A frame of a stream transport can have up to 64 MiB, in both directions. The limit was
+  16 MiB, for incoming frames only.
+- **API snapshots.** `McpApi::surface_digest` changes for every server.
+
+### Removed
+
+- Protocol version 2025-03-26.
+- The tasks of 2025-11-25, with their requests, capabilities, and types. The Tasks extension
+  replaces them.
+- The callbacks `ServerHandler::pong`, `set_level`, `list_roots`, and `create_message`, and
+  `ClientHandler::pong`. The library handles `ping` and log levels itself.
+- `ServerCtx::cancel` and `ClientCtx::cancel`.
+- The error codes `AUTHORIZATION_FAILED` and `URL_ELICITATION_REQUIRED`, and the `TOOL_ERROR_*`
+  constants.
+- `BearerAuthMiddleware`, `WwwAuthenticate`, and `insufficient_scope_response`.
+
+### Migration from 0.6.0
+
+Dependencies:
+
+| 0.6.0                                                   | Now                                  |
+| ------------------------------------------------------- | ------------------------------------ |
+| Feature `http` or `auth`                                | Crate `tmcp-http`                    |
+| Features `render`, `schema-validation`, and `testutils` | Always available: remove the feature |
+| `tmcp::auth`                                            | `tmcp_http::auth`                    |
+
+Servers:
+
+| 0.6.0                                                                   | Now                                                     |
+| ----------------------------------------------------------------------- | ------------------------------------------------------- |
+| `ServerHandler::initialize(ctx, version, caps, info)`                   | `ServerHandler::describe(ctx)`. The client is in `ctx`. |
+| `InitializeResult::new(name)`                                           | `ServerDescription::new(name)`                          |
+| `.with_tools(Some(true))`, `.with_tools(None)`                          | `.with_tools_list_changed()`, `.with_tools()`           |
+| `.with_prompts(..)`, `.with_resources(.., ..)`                          | The same pattern, and `.with_resources_subscribe()`     |
+| `#[mcp_server(initialize_fn = ..)]`                                     | `#[mcp_server(describe_fn = ..)]`                       |
+| `ServerHandler::subscribe_resource`, `unsubscribe_resource`             | `ServerHandler::resource_subscriptions_changed`         |
+| `call_tool(ctx, name, args, task)`                                      | `call_tool(ctx, name, args)`                            |
+| `#[tool(defaults)]`                                                     | Remove it                                               |
+| `#[tool(task_support = ..)]`                                            | A `TaskStore`, and `#[mcp_server(tasks = ..)]`          |
+| `ToolError::new(code, message)`                                         | `ToolError::new(message)`                               |
+| `ToolError::invalid_input(message)`, `not_found`, `timeout`, `internal` | `ToolError::new(message)`                               |
+| `CallToolResult::error(code, message)`                                  | `CallToolResult::error(message)`                        |
+| `ServerCtx::send_progress_with_total(message, total)`                   | `send_progress_update(Some(total), Some(message))`      |
+| `ToolSet::list_tools(cursor)`                                           | `ToolSet::list_tools(ctx, cursor)`                      |
+| `ToolSet::activate_group(name, ctx)`, `deactivate_group`                | `activate_group(name)`, `deactivate_group(name)`        |
+| `TcpServerHandle`                                                       | `ListenerHandle`                                        |
+| `inspect_server_with(handler, options)`                                 | `inspect_server(handler)`                               |
+
+Clients:
+
+| 0.6.0                                                     | Now                                                                                          |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `Client::initialize(..)`                                  | `Client::init()`                                                                             |
+| `call_tool_structured::<T>(name, args)`                   | `call_tool(name, args).structured::<T>()`                                                    |
+| `call_tool_json::<T>(name, args)`                         | `call_tool(name, args).structured::<T>()`, or `CallToolResult::json`                         |
+| `call_tool_with_progress(name, args, token)`              | `call_tool(name, args).with_progress_token(token)`                                           |
+| `call_tool_with_task(name, args, task)`                   | `call_tool(name, args)`                                                                      |
+| `request_with_timeout(request, timeout)`                  | `request(request, timeout).await?.await`                                                     |
+| `request_handle`, `wait_cancellable`, `Client::cancel`    | `request(request, None)`. Drop the `PendingRequest` to cancel.                               |
+| `Client::subscribe_resource(uri)`, `unsubscribe_resource` | `listen(SubscriptionFilter::default().with_resource(uri))`. Drop the subscription to end it. |
+| `ClientHandler::create_message(ctx, method, params)`      | `create_message(ctx, params)`                                                                |
+| `with_roots_capability(..)`, `with_elicitation_form()`    | `with_roots()`, `with_elicitation()`                                                         |
+| `SpawnedServer::server_info`                              | `SpawnedServer::server`                                                                      |
+| `inspect_client(&client, initialize)`                     | `inspect_client(&client)`                                                                    |
+| `McpApi::initialize`                                      | `McpApi::server`                                                                             |
+| `SupportedProtocolVersions::latest()`                     | `preferred()`                                                                                |
+| `Error::TransportDisconnected`                            | `Error::ConnectionClosed`                                                                    |
+| `Error::AuthorizationFailed(message)`                     | `Error::AuthorizationFailed { message, challenge }`                                          |
+| `ElicitValue::Number(f64)`                                | `ElicitValue::Number(serde_json::Number)`                                                    |
+
+HTTP and OAuth:
+
+| 0.6.0                                                         | Now                                                                    |
+| ------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `server.http(addr).serve()`                                   | `server.http().serve(addr)`, with `ServerHttpExt`                      |
+| `server.http_embed().into_router().await?`                    | `server.http().into_router()`                                          |
+| `client.connect_http(url)`                                    | The same call, with `ClientHttpExt`                                    |
+| `AuthConfig::with_endpoint_path(path)`                        | `HttpBuilder::with_endpoint_path(path)`                                |
+| `BearerAuthLayer::new(validator, path)`                       | `BearerAuthLayer::new(&config, path)`                                  |
+| `AuthorizationDiscoveryClient`                                | `ProtectedResource::discover`, `AuthorizationServerMetadata::discover` |
+| `OAuth2Config { .. }`                                         | `OAuth2Config::new`                                                    |
+| `OAuth2Client::register_dynamic`, `DynamicRegistrationClient` | `OAuth2Config::register`, then `OAuth2Client::new`                     |
+| `wait_for_callback()`, which returns `(code, state)`          | `wait_for_callback(&flow)`, which returns an `AuthorizationCallback`   |
+| `exchange_code(code, state, ..)`                              | `exchange_code(flow, callback)`                                        |
+| `set_token(token)`                                            | `set_token(token.with_issuer(issuer)).await?`                          |
 
 ## v0.6.0
 
