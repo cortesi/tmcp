@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Number;
 
 use super::RequestMeta;
 use crate::macros::with_open_meta;
@@ -254,12 +255,31 @@ pub enum ElicitAction {
 pub enum ElicitValue {
     /// A string value.
     String(String),
-    /// A numeric value.
-    Number(f64),
+    /// A numeric value, as the client wrote it.
+    Number(Number),
     /// A boolean value.
     Boolean(bool),
     /// A list of strings, from multi-select fields.
     StringArray(Vec<String>),
+}
+
+/// Convert a Rust value into the variant of [`ElicitValue`] that holds it.
+macro_rules! value_conversion {
+    ($($from:ty => $variant:ident),* $(,)?) => {
+        $(impl From<$from> for ElicitValue {
+            fn from(value: $from) -> Self {
+                Self::$variant(value.into())
+            }
+        })*
+    };
+}
+
+value_conversion! {
+    &str => String,
+    String => String,
+    i64 => Number,
+    bool => Boolean,
+    Vec<String> => StringArray,
 }
 
 /// Restricted schema definitions that only allow primitive types.
@@ -309,9 +329,12 @@ pub enum MultiSelectEnumSchema {
 }
 
 /// Define the builders that every field schema has, with the type of its
-/// default value.
+/// default value and the function that stores it.
 macro_rules! field_builders {
     ($default:ty) => {
+        field_builders!($default, Some);
+    };
+    ($default:ty, $store:expr) => {
         /// Set the display title of the field.
         pub fn with_title(mut self, title: impl Into<String>) -> Self {
             self.title = Some(title.into());
@@ -326,7 +349,7 @@ macro_rules! field_builders {
 
         /// Set the value of the field before the user changes it.
         pub fn with_default(mut self, default: impl Into<$default>) -> Self {
-            self.default = Some(default.into());
+            self.default = $store(default.into());
             self
         }
     };
@@ -454,6 +477,24 @@ pub enum NumberSchemaType {
     Integer,
 }
 
+/// Return the JSON number of `value`: an integer when it is whole, so that the
+/// bounds and the default of an integer field are integers on the wire. An
+/// infinity bounds nothing, and has no number.
+fn number(value: f64) -> Option<Number> {
+    /// The largest range in which `f64` has every integer.
+    const EXACT: f64 = (1_i64 << 53) as f64;
+    if value.fract() == 0.0 && value.abs() <= EXACT {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "a whole number in the exact range"
+        )]
+        let whole = value as i64;
+        Some(whole.into())
+    } else {
+        Number::from_f64(value)
+    }
+}
+
 /// Schema for a numeric form field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -469,13 +510,13 @@ pub struct NumberSchema {
     pub description: Option<String>,
     /// Minimum allowed value.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub minimum: Option<f64>,
+    pub minimum: Option<Number>,
     /// Maximum allowed value.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub maximum: Option<f64>,
+    pub maximum: Option<Number>,
     /// Default value for the field.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub default: Option<f64>,
+    pub default: Option<Number>,
 }
 
 impl NumberSchema {
@@ -489,17 +530,17 @@ impl NumberSchema {
         Self::of_type(NumberSchemaType::Integer)
     }
 
-    field_builders!(f64);
+    field_builders!(f64, number);
 
     /// Set the smallest value.
     pub fn with_minimum(mut self, minimum: impl Into<f64>) -> Self {
-        self.minimum = Some(minimum.into());
+        self.minimum = number(minimum.into());
         self
     }
 
     /// Set the largest value.
     pub fn with_maximum(mut self, maximum: impl Into<f64>) -> Self {
-        self.maximum = Some(maximum.into());
+        self.maximum = number(maximum.into());
         self
     }
 
@@ -821,7 +862,7 @@ mod tests {
                 "type": "object",
                 "properties": {
                     "ok": {"type": "boolean", "title": "Go on?"},
-                    "count": {"type": "integer", "minimum": 1.0, "default": 2.0}
+                    "count": {"type": "integer", "minimum": 1, "default": 2}
                 },
                 "required": ["ok"]
             }
@@ -931,11 +972,37 @@ mod tests {
     }
 
     #[test]
+    fn numbers_keep_their_wire_form() {
+        let wire = json!({
+            "action": "accept",
+            "content": {"age": 5, "big": 9_007_199_254_740_993_i64, "ratio": 0.5}
+        });
+        let result: ElicitResult = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_string(&result.content.as_ref().unwrap()["age"]).unwrap(),
+            "5"
+        );
+        assert_eq!(serde_json::to_value(result).unwrap(), wire);
+
+        let wire = json!({"type": "integer", "default": 2, "maximum": 9_007_199_254_740_993_i64});
+        let schema: NumberSchema = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(schema).unwrap(), wire);
+        let unbounded = NumberSchema::new().with_maximum(f64::INFINITY);
+        assert_eq!(
+            serde_json::to_value(unbounded).unwrap(),
+            json!({"type": "number"})
+        );
+    }
+
+    #[test]
     fn results_carry_content_only_when_accepted() {
-        let accepted = ElicitResult::accept([("ok".to_owned(), ElicitValue::Boolean(true))]);
+        let accepted = ElicitResult::accept([
+            ("ok".to_owned(), true.into()),
+            ("name".to_owned(), "a".into()),
+        ]);
         assert_eq!(
             serde_json::to_value(&accepted).unwrap(),
-            json!({"action": "accept", "content": {"ok": true}})
+            json!({"action": "accept", "content": {"ok": true, "name": "a"}})
         );
         assert_eq!(
             serde_json::to_value(ElicitResult::decline()).unwrap(),
