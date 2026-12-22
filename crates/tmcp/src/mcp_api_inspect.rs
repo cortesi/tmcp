@@ -37,12 +37,12 @@ pub async fn inspect_server(handler: &(impl ServerHandler + ?Sized)) -> Result<M
         ..
     } = &server.capabilities;
     Ok(McpApi {
-        tools: collect_pages(tools.is_some(), "tools/list", async |cursor| {
+        tools: collect_pages(tools.is_some(), "tools/list", |cursor| async move {
             let page = handler.list_tools(ctx, cursor).await?;
             Ok((page.tools, page.next_cursor))
         })
         .await?,
-        resources: collect_pages(resources.is_some(), "resources/list", async |cursor| {
+        resources: collect_pages(resources.is_some(), "resources/list", |cursor| async move {
             let page = handler.list_resources(ctx, cursor).await?;
             Ok((page.resources, page.next_cursor))
         })
@@ -50,13 +50,13 @@ pub async fn inspect_server(handler: &(impl ServerHandler + ?Sized)) -> Result<M
         resource_templates: collect_pages(
             resources.is_some(),
             "resources/templates/list",
-            async |cursor| {
+            |cursor| async move {
                 let page = handler.list_resource_templates(ctx, cursor).await?;
                 Ok((page.resource_templates, page.next_cursor))
             },
         )
         .await?,
-        prompts: collect_pages(prompts.is_some(), "prompts/list", async |cursor| {
+        prompts: collect_pages(prompts.is_some(), "prompts/list", |cursor| async move {
             let page = handler.list_prompts(ctx, cursor).await?;
             Ok((page.prompts, page.next_cursor))
         })
@@ -82,12 +82,12 @@ pub async fn inspect_client<C: ClientHandler + 'static>(client: &Client<C>) -> R
         ..
     } = &server.capabilities;
     Ok(McpApi {
-        tools: collect_pages(tools.is_some(), "tools/list", async |cursor| {
+        tools: collect_pages(tools.is_some(), "tools/list", |cursor| async move {
             let page = client.list_tools(cursor).await?;
             Ok((page.tools, page.next_cursor))
         })
         .await?,
-        resources: collect_pages(resources.is_some(), "resources/list", async |cursor| {
+        resources: collect_pages(resources.is_some(), "resources/list", |cursor| async move {
             let page = client.list_resources(cursor).await?;
             Ok((page.resources, page.next_cursor))
         })
@@ -95,13 +95,13 @@ pub async fn inspect_client<C: ClientHandler + 'static>(client: &Client<C>) -> R
         resource_templates: collect_pages(
             resources.is_some(),
             "resources/templates/list",
-            async |cursor| {
+            |cursor| async move {
                 let page = client.list_resource_templates(cursor).await?;
                 Ok((page.resource_templates, page.next_cursor))
             },
         )
         .await?,
-        prompts: collect_pages(prompts.is_some(), "prompts/list", async |cursor| {
+        prompts: collect_pages(prompts.is_some(), "prompts/list", |cursor| async move {
             let page = client.list_prompts(cursor).await?;
             Ok((page.prompts, page.next_cursor))
         })
@@ -131,11 +131,14 @@ fn inspection_context() -> (ServerCtx, mpsc::Receiver<ServerNotification>) {
 
 /// Collect every page that `fetch` returns for the method `operation`, or
 /// nothing when the server does not advertise it.
-async fn collect_pages<T>(
+async fn collect_pages<T, F>(
     advertised: bool,
     operation: &str,
-    fetch: impl AsyncFn(Option<Cursor>) -> Result<(Vec<T>, Option<Cursor>)>,
-) -> Result<Vec<T>> {
+    fetch: impl Fn(Option<Cursor>) -> F,
+) -> Result<Vec<T>>
+where
+    F: Future<Output = Result<(Vec<T>, Option<Cursor>)>>,
+{
     let mut items = Vec::new();
     if !advertised {
         return Ok(items);
@@ -155,5 +158,30 @@ async fn collect_pages<T>(
             )));
         }
         cursor = Some(next);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::schema::ServerDescription;
+
+    /// A server without anything.
+    struct Bare;
+
+    #[async_trait]
+    impl ServerHandler for Bare {
+        async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("bare"))
+        }
+    }
+
+    #[test]
+    fn an_inspection_can_run_on_a_spawned_task() {
+        fn assert_send(_future: impl Future + Send) {}
+        assert_send(inspect_client(&Client::new("client", "1")));
+        assert_send(inspect_server(&Bare));
     }
 }

@@ -297,7 +297,7 @@ impl InProcessClient {
         } else {
             debug!("In-process request {request_id} timed out after {timeout_ms}ms");
             return Err(Error::Timeout {
-                request_id: request_id.to_string(),
+                request_id: Some(request_id.to_string()),
                 timeout_ms,
             });
         };
@@ -834,7 +834,7 @@ impl ServerCtx {
             Some(deadline) => timeout_at(deadline, answer)
                 .await
                 .map_err(|_| Error::Timeout {
-                    request_id: format!("{method} input"),
+                    request_id: Some(format!("{method} input")),
                     timeout_ms,
                 })?,
         };

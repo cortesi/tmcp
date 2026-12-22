@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use serde::{Serialize, Serializer, ser::Error as _};
 use serde_json::{Value, json};
 use tmcp::{
-    Client, ClientCtx, ClientHandler, Error, PendingRequest, Result,
+    Arguments, Client, ClientCtx, ClientHandler, Error, PendingRequest, Result,
     schema::{
         CallToolResponse, ClientCapabilities, ClientRequest, ElicitRequestParams, ElicitResult,
         Era, ListToolsResult, ProgressToken,
@@ -23,7 +23,7 @@ use tmcp::{
 use tokio::{
     join,
     sync::Notify,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 
 use crate::peer::{PROMPT, Peer, connect, connected, ping};
@@ -224,7 +224,7 @@ async fn the_deadline_of_a_call_covers_its_rounds() {
     );
     let error = result.expect_err("the call is too long");
     assert!(
-        matches!(&error, Error::Timeout { request_id, timeout_ms: 6_000 } if request_id == "tools/call ask"),
+        matches!(&error, Error::Timeout { request_id: Some(id), timeout_ms: 6_000 } if id == "tools/call ask"),
         "{error:?}"
     );
     assert_eq!(last["method"], "tools/call");
@@ -343,7 +343,7 @@ async fn a_pending_request_waits_in_a_struct_and_cancels_on_drop() {
     let (client, mut peer) = connected(Era::Modern).await;
     let list = async || Listing {
         tools: client
-            .request(ClientRequest::list_tools(None))
+            .request(ClientRequest::list_tools(None), PROMPT)
             .await
             .expect("send"),
     };
@@ -358,10 +358,78 @@ async fn a_pending_request_waits_in_a_struct_and_cancels_on_drop() {
     assert_cancelled(&mut peer, &serde_json::to_value(&ids[1]).expect("an ID")).await;
     let page = json!({"resultType": "complete", "tools": [], "ttlMs": 0, "cacheScope": "private"});
     peer.answer(&sent["id"], page).await;
-    let listed = first
-        .tools
-        .with_timeout(PROMPT)
-        .await
-        .expect("the response");
+    let listed = first.tools.await.expect("the response");
     assert!(listed.tools.is_empty());
+}
+
+#[tokio::test]
+async fn a_request_has_the_deadline_of_its_caller_from_the_start_of_its_send() {
+    // The server reads nothing, and its buffer is smaller than the request.
+    let (client, _peer) = connect(Client::new("client", "1"), Era::Modern, 1024).await;
+    let request = ClientRequest::call_tool(
+        "large",
+        Some(Arguments::from_struct(json!({"data": "x".repeat(4096)})).expect("arguments")),
+    );
+    let sent = client.request::<Value>(request, Duration::from_millis(50));
+    let error = timeout(PROMPT, sent)
+        .await
+        .expect("the deadline ends the send")
+        .expect_err("a blocked send");
+    assert!(
+        matches!(
+            &error,
+            Error::Timeout {
+                request_id: Some(_),
+                timeout_ms: 50
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_task_that_asks_too_often_is_cancelled() {
+    let (client, count) = asked(Answer::AcceptAfter(Duration::ZERO));
+    let client = client.with_input_rounds(2);
+    let (client, mut peer) = connect(client, Era::Modern, 64 * 1024).await;
+    let (result, ()) = join!(client.call_tool("job", ()).into_future(), async {
+        peer.serve("tools/call", task("task", "working", &json!({})))
+            .await;
+        for round in 0..3 {
+            let question = questions()["name"].clone();
+            let asks = json!({"inputRequests": {format!("name-{round}"): question}});
+            peer.serve("tasks/get", task("complete", "input_required", &asks))
+                .await;
+            if round < 2 {
+                peer.serve("tasks/update", json!({"resultType": "complete"}))
+                    .await;
+            }
+        }
+    });
+    let error = result.expect_err("a third round");
+    assert!(matches!(error, Error::Protocol(_)), "{error:?}");
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+    peer.serve("tasks/cancel", json!({"resultType": "complete"}))
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_poll_of_a_task_waits_for_its_interval() {
+    let (client, _) = asked(Answer::Refuse);
+    let (client, mut peer) = connect(client, Era::Modern, 64 * 1024).await;
+    let slow = json!({"pollIntervalMs": 5000});
+    let (result, waited) = join!(client.call_tool("job", ()).into_future(), async {
+        peer.serve("tools/call", task("task", "working", &slow))
+            .await;
+        let created = Instant::now();
+        let finished = task("complete", "completed", &json!({"result": done()}));
+        // The poll comes later than any prompt message.
+        let poll = peer.lines.next_line().await.expect("read").expect("a poll");
+        let poll: Value = serde_json::from_str(&poll).expect("a message");
+        assert_eq!(poll["method"], "tasks/get");
+        peer.answer(&poll["id"], finished).await;
+        created.elapsed()
+    });
+    result.expect("the result of the task");
+    assert!(waited >= Duration::from_secs(5), "{waited:?}");
 }

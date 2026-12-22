@@ -330,7 +330,7 @@ mod tests {
         let mut calls = Vec::new();
         for _ in 0..9 {
             let call = client
-                .request::<ListToolsResult>(ClientRequest::list_tools(None))
+                .request::<ListToolsResult>(ClientRequest::list_tools(None), None)
                 .await
                 .expect("send");
             calls.push(call);
@@ -364,7 +364,7 @@ mod tests {
             .await
             .expect("connect");
         let send = |cursor: &'static str| {
-            client.request::<ListToolsResult>(ClientRequest::list_tools(Some(cursor.into())))
+            client.request::<ListToolsResult>(ClientRequest::list_tools(Some(cursor.into())), None)
         };
         let mut running = Vec::new();
         for _ in 0..8 {
@@ -574,7 +574,7 @@ mod tests {
                 .expect("connect");
             assert_eq!(next_get(&mut gets).await.0, None);
             let request = client
-                .request::<ListToolsResult>(ClientRequest::list_tools(None))
+                .request::<ListToolsResult>(ClientRequest::list_tools(None), None)
                 .await
                 .expect("send");
             assert_eq!(json!(request.id()), json!("req-2"));
@@ -669,7 +669,7 @@ mod tests {
             .await
             .expect("connect");
         let request = client
-            .request::<ListToolsResult>(ClientRequest::list_tools(None))
+            .request::<ListToolsResult>(ClientRequest::list_tools(None), None)
             .await
             .expect("send");
         let id = json!(request.id());

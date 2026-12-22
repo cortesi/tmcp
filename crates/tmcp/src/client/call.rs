@@ -32,6 +32,16 @@ const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
 /// The shortest poll interval that the client honors, in milliseconds.
 const MIN_POLL_INTERVAL_MS: u64 = 10;
 
+/// How many requests about a task can fail in a row before the client stops
+/// to follow it.
+const MAX_FAILED_POLLS: usize = 5;
+
+/// Return how long to wait before the next poll of `task`.
+fn poll_interval(task: &Task) -> Duration {
+    let millis = task.poll_interval_ms.unwrap_or(DEFAULT_POLL_INTERVAL_MS);
+    Duration::from_millis(millis.max(MIN_POLL_INTERVAL_MS))
+}
+
 /// A tool call, from [`Client::call_tool`].
 ///
 /// Await it for the [`CallToolResult`]. The `with_` methods configure the call
@@ -183,12 +193,14 @@ impl<'a, C: ClientHandler + 'static> ToolCall<'a, C> {
                 CallToolResponse::Result(result) => return Ok(result),
                 CallToolResponse::Task(task) => task,
             };
+            let interval = poll_interval(&task);
             let mut waited = WaitedTask {
                 requests: &client.requests,
                 task_id: task.task_id,
                 finished: false,
             };
-            let outcome = client.finish_task(&waited.task_id, timeout).await?;
+            let task_id = &waited.task_id;
+            let outcome = client.finish_task(task_id, Some(interval), timeout).await?;
             waited.finished = true;
             outcome
         };
@@ -226,7 +238,7 @@ impl CallDeadline {
         match self.limit {
             Some(limit) if !limit.is_zero() => timeout(limit, call).await.unwrap_or_else(|_| {
                 Err(Error::Timeout {
-                    request_id: format!("tools/call {}", self.tool),
+                    request_id: Some(format!("tools/call {}", self.tool)),
                     timeout_ms: timeout_millis(limit),
                 })
             }),
@@ -254,11 +266,13 @@ impl Drop for WaitedTask<'_> {
         if self.finished || !self.requests.is_connected() {
             return;
         }
-        let requests = self.requests.clone();
+        // Prepare the request now: it then belongs to this connection, and does
+        // not go to the next server of the client.
         let request = ClientRequest::cancel_task(&self.task_id);
+        let cancel = self.requests.prepare::<_, EmptyResult>(&request, None);
         runtime.spawn(async move {
-            let cancelled: Result<EmptyResult> = requests.request(&request, None).await;
-            if let Err(error) = cancelled {
+            let cancelled = async { cancel?.send().await?.await };
+            if let Err(error) = cancelled.await {
                 debug!("Failed to cancel an abandoned task: {error}");
             }
         });
@@ -281,13 +295,7 @@ impl<C: ClientHandler + 'static> Client<C> {
                 Err(Error::InputRequired(input)) => input,
                 outcome => return outcome,
             };
-            // Refuse the round before anyone answers it in vain.
-            if rounds == self.input_rounds {
-                return Err(Error::Protocol(format!(
-                    "the server asked for client input more than {rounds} times"
-                )));
-            }
-            rounds += 1;
+            self.start_round(&mut rounds)?;
             let responses = if input.input_requests.is_empty() {
                 None
             } else {
@@ -297,32 +305,77 @@ impl<C: ClientHandler + 'static> Client<C> {
         }
     }
 
+    /// Count a round of client input in `rounds`. Refuse one past the limit
+    /// before anyone answers it in vain.
+    fn start_round(&self, rounds: &mut usize) -> Result<()> {
+        if *rounds == self.input_rounds {
+            return Err(Error::Protocol(format!(
+                "the server asked for client input more than {rounds} times"
+            )));
+        }
+        *rounds += 1;
+        Ok(())
+    }
+
     /// Wait for the task `task_id` of a tool call to finish, and return its
     /// result. Tasks extension only.
     ///
     /// The client polls the task at the interval that the server suggests, and
-    /// answers each input request with the client handler. A failed task is its
+    /// answers each input request with the client handler. It polls again after
+    /// a failure of the transport, unless several follow one another. A task
+    /// that asks for input more often than [`Self::with_input_rounds`] allows
+    /// is an error of the client. A failed task is its
     /// JSON-RPC error, and a cancelled one is [`Error::Cancelled`].
     ///
     /// Dropping the future, or an error of the client, leaves the task
     /// running. See [`Self::cancel_task`].
     pub async fn await_task(&self, task_id: &str) -> Result<CallToolResult> {
-        self.finish_task(task_id, None).await?
+        self.finish_task(task_id, None, None).await?
+    }
+
+    /// Send a request about a task, and again after each `interval` while the
+    /// transport fails: the task goes on without the client.
+    async fn request_of_task<T: DeserializeOwned>(
+        &self,
+        request: &ClientRequest,
+        interval: Duration,
+        timeout: Option<Duration>,
+    ) -> Result<T> {
+        let mut failures = 0;
+        loop {
+            match self.requests.request(request, timeout).await {
+                Err(error @ (Error::Transport(_) | Error::Timeout { .. }))
+                    if failures < MAX_FAILED_POLLS =>
+                {
+                    debug!("A request about a task failed: {error}");
+                    failures += 1;
+                    sleep(interval).await;
+                }
+                outcome => return outcome,
+            }
+        }
     }
 
     /// Wait for a task to finish, and return its outcome. The outer error is a
     /// failure to follow the task, which may still run.
+    ///
+    /// `interval` is the poll interval of a task that the server has just
+    /// described. Without it, the first poll goes out at once.
     async fn finish_task(
         &self,
         task_id: &str,
+        interval: Option<Duration>,
         timeout: Option<Duration>,
     ) -> Result<Result<CallToolResult>> {
         let mut answered = HashSet::new();
+        let mut rounds = 0;
+        let mut interval = interval.unwrap_or_default();
         loop {
-            let task: Task = self
-                .requests
-                .request(&ClientRequest::get_task(task_id), timeout)
-                .await?;
+            sleep(interval).await;
+            let retry = interval.max(Duration::from_millis(MIN_POLL_INTERVAL_MS));
+            let request = ClientRequest::get_task(task_id);
+            let task: Task = self.request_of_task(&request, retry, timeout).await?;
+            interval = poll_interval(&task);
             match task.state {
                 TaskState::Completed { result } => {
                     return Ok(serde_json::from_value(Value::Object(result)).map_err(Error::from));
@@ -340,19 +393,18 @@ impl<C: ClientHandler + 'static> Client<C> {
                     // key seen before is already answered.
                     input_requests.0.retain(|key, _| !answered.contains(key));
                     if !input_requests.is_empty() {
+                        self.start_round(&mut rounds)?;
                         answered.extend(input_requests.0.keys().cloned());
                         let responses = self.answer_requests(&input_requests).await?;
-                        let _: EmptyResult = self
-                            .requests
-                            .request(&ClientRequest::update_task(task_id, responses), timeout)
-                            .await?;
-                        continue;
+                        let request = ClientRequest::update_task(task_id, responses);
+                        let _: EmptyResult =
+                            self.request_of_task(&request, interval, timeout).await?;
+                        // The task can go on at once.
+                        interval = Duration::ZERO;
                     }
                 }
                 TaskState::Working => {}
             }
-            let interval = task.poll_interval_ms.unwrap_or(DEFAULT_POLL_INTERVAL_MS);
-            sleep(Duration::from_millis(interval.max(MIN_POLL_INTERVAL_MS))).await;
         }
     }
 }

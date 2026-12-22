@@ -23,10 +23,7 @@ pub use self::{
     connect::SpawnedServer,
     subscription::{Subscription, SubscriptionRegistry},
 };
-use self::{
-    connect::{DEFAULT_DISCOVERY_TIMEOUT, Established},
-    connection::Connection,
-};
+use self::{connect::Established, connection::Connection};
 use crate::{
     Arguments, Error, Result,
     connection::ClientHandler,
@@ -68,8 +65,9 @@ pub struct Client<C: ClientHandler = ()> {
     capabilities: ClientCapabilities,
     /// MCP protocol versions in client preference order.
     protocol_versions: SupportedProtocolVersions,
-    /// How long the `server/discover` probe of `init` waits for an answer.
-    discovery_timeout: Duration,
+    /// How long the `server/discover` probe of `init` waits for an answer,
+    /// when the caller set a time.
+    discovery_timeout: Option<Duration>,
     /// The most rounds of client input that one request runs.
     input_rounds: usize,
     /// The connection to the server.
@@ -85,18 +83,13 @@ impl Client<()> {
             info: Implementation::new(name, version),
             capabilities: ClientCapabilities::default(),
             protocol_versions: SupportedProtocolVersions::default(),
-            discovery_timeout: DEFAULT_DISCOVERY_TIMEOUT,
+            discovery_timeout: None,
             input_rounds: DEFAULT_INPUT_ROUNDS,
             connection: None,
         }
     }
 
-    /// Set a custom handler for server-initiated requests.
-    ///
-    /// This method uses a **type state pattern**: it transforms `Client<()>`
-    /// into `Client<C>` where `C` implements [`ClientHandler`]. This
-    /// compile-time change ensures the handler is set before connecting,
-    /// rather than allowing runtime failures from missing handlers.
+    /// Answer the server with `handler`.
     ///
     /// The handler receives callbacks when the server initiates requests:
     /// - [`ClientHandler::create_message`] - LLM sampling requests (if
@@ -157,10 +150,17 @@ impl<C: ClientHandler + 'static> Client<C> {
         self
     }
 
-    /// Set how long [`Self::init`] waits for the answer to its
-    /// `server/discover` probe before it treats the server as legacy.
+    /// Set how long the client waits for the answer to its `server/discover`
+    /// probe before it treats the server as legacy. A zero duration waits
+    /// without a deadline.
+    ///
+    /// Without it, [`Self::connect_process`] and [`Self::connect_child`] wait
+    /// for the request timeout of the client, because a command can take long
+    /// to start. Every other connection waits 10 seconds, or the request
+    /// timeout when that is shorter. A client without a legacy version has no
+    /// fallback, and always waits for the request timeout.
     pub fn with_discovery_timeout(mut self, timeout: Duration) -> Self {
-        self.discovery_timeout = timeout;
+        self.discovery_timeout = Some(timeout);
         self
     }
 
@@ -168,8 +168,8 @@ impl<C: ClientHandler + 'static> Client<C> {
     /// 32.
     ///
     /// A request that asks again after the last round fails, and the client
-    /// handler does not see what it asks for. Zero refuses every request for
-    /// input on a modern connection.
+    /// handler does not see what it asks for. The rounds of a task count in the
+    /// same way. Zero refuses every request for input on a modern connection.
     pub fn with_input_rounds(mut self, rounds: usize) -> Self {
         self.input_rounds = rounds;
         self
@@ -229,19 +229,28 @@ impl<C: ClientHandler + 'static> Client<C> {
     /// that a server answers with a task decodes only as a
     /// [`CallToolResponse`].
     ///
+    /// `timeout` is the deadline of the request, which includes its send. A
+    /// zero duration disables it, and `None` takes the default of the client.
+    /// A request past its deadline is cancelled, and fails with
+    /// [`Error::Timeout`].
+    ///
     /// ```ignore
+    /// let limit = Duration::from_secs(5);
     /// let pending = client
-    ///     .request::<ListToolsResult>(ClientRequest::list_tools(None))
-    ///     .await?
-    ///     .with_timeout(Duration::from_secs(5));
+    ///     .request::<ListToolsResult>(ClientRequest::list_tools(None), limit)
+    ///     .await?;
     /// let id = pending.id().clone();
     /// let tools = pending.await?;
     /// ```
     pub async fn request<T: DeserializeOwned>(
         &self,
         request: ClientRequest,
+        timeout: impl Into<Option<Duration>> + Send,
     ) -> Result<PendingRequest<T>> {
-        self.requests.prepare(&request, None)?.send().await
+        self.requests
+            .prepare(&request, timeout.into())?
+            .send()
+            .await
     }
 
     /// Send a custom request to the server and wait for its result.

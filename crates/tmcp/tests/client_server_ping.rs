@@ -200,7 +200,7 @@ mod tests {
             .await
             .expect("connect client");
         let pending = client
-            .request::<EmptyResult>(ClientRequest::ping())
+            .request::<EmptyResult>(ClientRequest::ping(), None)
             .await
             .expect("send pending request");
         let mut lines = BufReader::new(server_reader).lines();

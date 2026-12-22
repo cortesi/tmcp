@@ -6,7 +6,7 @@ use std::{collections::HashSet, future::Future, mem, sync::Arc};
 
 use serde_json::Value;
 use tokio::{runtime::Handle, sync::Mutex};
-use tracing::{debug, error, info};
+use tracing::{debug, error};
 
 use crate::{
     Error, Result,
@@ -84,11 +84,14 @@ impl LegacyClient<'_> {
         let registration =
             registry.register(self.requests.next_request_id(), Some(accepted.clone()));
         let subscription = Subscription::emulated(registration, accepted, follow);
-        for uri in &uris {
-            registry
-                .followed
-                .update(self.requests, registry, uri)
-                .await?;
+        for uri in uris {
+            // On its own task: another subscription can rely on a request that
+            // the drop of this future would cancel.
+            let (requests, registry) = (self.requests.clone(), Arc::clone(registry));
+            let update = async move { registry.followed.update(&requests, &registry, &uri).await };
+            tokio::spawn(update)
+                .await
+                .map_err(|error| Error::InternalError(format!("subscribe failed: {error}")))??;
         }
         Ok(subscription)
     }
@@ -109,7 +112,8 @@ impl FollowedResources {
     /// unsubscribe when none does.
     ///
     /// The updates run one at a time, so the requests for a resource reach the
-    /// server in the order of the changes that they carry.
+    /// server in the order of the changes that they carry. Run each one to its
+    /// end: a dropped one would cancel its request, whatever the server did.
     async fn update(
         &self,
         requests: &RequestHandler,
@@ -124,14 +128,9 @@ impl FollowedResources {
         let client = LegacyClient { requests };
         match (registry.follows(uri), followed.contains(uri)) {
             (true, false) => {
-                // Record it before the send: the caller can drop this future
-                // after the server has the request.
+                client.request(ClientRequest::subscribe(uri)).await?;
                 followed.insert(uri.to_owned());
-                let subscribed = client.request(ClientRequest::subscribe(uri)).await;
-                if subscribed.is_err() {
-                    followed.remove(uri);
-                }
-                subscribed
+                Ok(())
             }
             (false, true) => {
                 followed.remove(uri);
@@ -185,11 +184,11 @@ pub fn serve_request<C: ClientHandler + 'static>(
     request: JSONRPCRequest,
     requests: RequestHandler,
 ) {
-    info!("Client received request from server: {:?}", request.id);
+    debug!("Client received request from server: {:?}", request.id);
     tokio::spawn(async move {
         let response = handle_server_request(handler.as_ref(), &context, request).await;
         if context.finish_request() {
-            info!(
+            debug!(
                 "Client suppressing response for cancelled request: {:?}",
                 context.request_id()
             );
