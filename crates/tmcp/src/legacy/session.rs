@@ -14,7 +14,10 @@ use crate::{
         ClientCapabilities, Era, Implementation, LoggingLevel, ProtocolVersion, ServerCapabilities,
         ServerNotification, SupportedProtocolVersions, legacy::InitializeResult,
     },
-    server::{dispatch::Shared, subscriptions::follows},
+    server::{
+        dispatch::Shared,
+        subscriptions::{ChangeQueue, follows},
+    },
 };
 
 /// The legacy state of a server connection.
@@ -24,6 +27,9 @@ pub struct LegacyState {
     pub session: OnceLock<LegacySession>,
     /// The resource URIs that the client subscribed to.
     followed: Mutex<BTreeSet<String>>,
+    /// The changes that found no room in the queue of the writer, which sends
+    /// them later.
+    pub deferred: ChangeQueue,
 }
 
 impl LegacyState {
@@ -31,6 +37,14 @@ impl LegacyState {
     pub fn followed(&self) -> Vec<String> {
         let followed = self.followed.lock().expect("legacy resources lock");
         followed.iter().cloned().collect()
+    }
+
+    /// Keep a change that found no room in the queue of the writer.
+    pub fn defer(&self, notification: ServerNotification) {
+        self.deferred.push(notification, |uri| {
+            let followed = self.followed.lock().expect("legacy resources lock");
+            followed.iter().find(|above| follows(above, uri)).cloned()
+        });
     }
 
     /// Return whether the client receives `notification`, which concerns the

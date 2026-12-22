@@ -225,6 +225,10 @@ pub trait ServerHandler: Send + Sync {
     /// Describe the server: its software, its capabilities, and its
     /// instructions.
     ///
+    /// A modern request for a feature that the capabilities leave out, such
+    /// as `prompts/list` without prompts, gets [`Error::MethodNotFound`], and
+    /// does not reach the handler.
+    ///
     /// The framework answers `server/discover` and the legacy `initialize`
     /// handshake from the description, and sets its protocol versions. The
     /// request context of `context` gives the version and the client

@@ -109,9 +109,7 @@ impl ModernEndpoint {
     /// Send a server-wide notification to the subscriptions that asked for
     /// its kind.
     pub fn notify(&self, notification: &ServerNotification) {
-        if let Err(error) = self.shared.announce(notification) {
-            error!("Failed to send server notification: {error}");
-        }
+        self.shared.broadcast(notification);
     }
 
     /// Serve one modern request.

@@ -25,7 +25,7 @@ use super::{
     rounds,
     scope::{Outlet, Scope},
     state::StateBinding,
-    subscriptions::{self, SubscriptionHub},
+    subscriptions::{self, ChangeQueue, SubscriptionHub},
 };
 use crate::{
     Error, Result, ServerCtx, ServerHandler,
@@ -54,8 +54,25 @@ pub enum Audience {
 struct Described {
     /// The server software, for the `_meta` of the results.
     server_info: Option<Implementation>,
-    /// Whether the server declares the `logging` capability.
-    logging: bool,
+    /// The capabilities of the server, unless it cannot describe itself.
+    capabilities: Option<ServerCapabilities>,
+}
+
+/// Return whether `capabilities` advertise the feature that `method` belongs
+/// to. A method outside the features needs none.
+fn advertises(capabilities: &ServerCapabilities, method: &str) -> bool {
+    match method {
+        "tools/list" | "tools/call" => capabilities.tools.is_some(),
+        "prompts/list" | "prompts/get" => capabilities.prompts.is_some(),
+        "resources/list" | "resources/templates/list" | "resources/read" => {
+            capabilities.resources.is_some()
+        }
+        "completion/complete" => capabilities.completions.is_some(),
+        "tasks/get" | "tasks/update" | "tasks/cancel" => {
+            capabilities.supports_extension(TASKS_EXTENSION)
+        }
+        _ => true,
+    }
 }
 
 /// The state that the requests of one connection, endpoint, or host share.
@@ -153,12 +170,26 @@ impl Shared {
         self.notify_legacy(notification)
     }
 
+    /// Send a notification that concerns the whole server, and log a failure.
+    pub fn broadcast(&self, notification: &ServerNotification) {
+        if let Err(error) = self.announce(notification) {
+            error!("Failed to send server notification: {error}");
+        }
+    }
+
     /// Send a notification to a host, or to a legacy client that admits it.
     pub fn notify_legacy(&self, notification: &ServerNotification) -> Result<()> {
         match &self.audience {
             Audience::Host(outlet) => outlet.try_send(notification.clone()),
             Audience::Connection(outlet) if self.legacy.admits(notification) => {
-                outlet.try_send(notification.clone())
+                match outlet.try_send(notification.clone()) {
+                    // The queue is full. A change must not get lost in it.
+                    Err(Error::Transport(_)) if ChangeQueue::takes(notification) => {
+                        self.legacy.defer(notification.clone());
+                        Ok(())
+                    }
+                    sent => sent,
+                }
             }
             Audience::Connection(_) | Audience::Endpoint => Ok(()),
         }
@@ -208,13 +239,13 @@ impl Shared {
         /// The description of a server that cannot describe itself.
         static UNKNOWN: Described = Described {
             server_info: None,
-            logging: false,
+            capabilities: None,
         };
         self.described
             .get_or_try_init(|| async {
                 let description = describe(handler, ctx).await?;
                 Ok::<_, Error>(Described {
-                    logging: description.capabilities.logging.is_some(),
+                    capabilities: Some(description.capabilities),
                     server_info: description.server_info,
                 })
             })
@@ -266,8 +297,18 @@ pub async fn dispatch<H: ServerHandler + ?Sized>(
     // A host adds the server software itself, and receives every log message.
     let server_info = if era == Era::Modern && !shared.is_host() {
         let described = shared.described(handler, &ctx).await;
-        if !described.logging {
+        let capabilities = described.capabilities.as_ref();
+        if !capabilities.is_some_and(|known| known.logging.is_some()) {
             ctx.without_logs();
+        }
+        // The capabilities can change, so only the current ones can refuse a
+        // request.
+        if !capabilities.is_some_and(|known| advertises(known, &method))
+            && describe(handler, &ctx)
+                .await
+                .is_ok_and(|current| !advertises(&current.capabilities, &method))
+        {
+            return Err(Error::MethodNotFound(method));
         }
         described.server_info.as_ref()
     } else {

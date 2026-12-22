@@ -381,6 +381,11 @@ impl ServerCtx {
     /// message. [`LegacyCtx::notify`] sends them to a legacy client outside a
     /// request.
     ///
+    /// Progress carries the token of the current request, from
+    /// [`Self::progress_token`], and a higher value each time. A relay passes
+    /// the values of its own server on in this way;
+    /// [`Self::send_progress`] counts by itself.
+    ///
     /// Any other notification, such as a list change or a task status,
     /// concerns the whole server. It reaches the modern subscriptions that ask
     /// for it, and a legacy client, even from a context that outlives its
@@ -388,8 +393,10 @@ impl ServerCtx {
     ///
     /// # Errors
     ///
-    /// Returns an error when the notification queue is full or closed. A
-    /// notification that the client does not receive is not an error.
+    /// Returns an error when the notification queue is full or closed, and
+    /// [`Error::InvalidRequest`] for progress with another token or a value
+    /// that does not rise. A notification that the client does not receive is
+    /// not an error.
     pub fn notify(&self, notification: schema::ServerNotification) -> Result<()> {
         if !matches!(
             notification,

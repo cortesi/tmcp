@@ -666,7 +666,9 @@ async fn structured_decodes_the_content_and_fails_on_a_tool_error() {
     #[async_trait::async_trait]
     impl ServerHandlerTrait for ErrorConnection {
         async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
-            Ok(ServerDescription::new("test-server").with_version("1.0.0"))
+            Ok(ServerDescription::new("test-server")
+                .with_version("1.0.0")
+                .with_tools())
         }
 
         async fn call_tool(

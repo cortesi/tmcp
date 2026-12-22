@@ -410,6 +410,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_list_change_survives_a_burst_of_logs() {
+        let (probe, _events) = Probe::new(|ctx, name| {
+            // The tool does not yield, so the queue of the writer fills.
+            let full = (0..1000).any(|number| ctx.send_log(LoggingLevel::Error, number).is_err());
+            assert!(full);
+            for _ in 0..2 {
+                ctx.notify(ServerNotification::tool_list_changed())?;
+            }
+            Ok(name)
+        });
+        let mut conn = probe.connect().await;
+        conn.send(&initialize()).await;
+        conn.recv().await;
+        conn.send(&legacy_call(1, "burst")).await;
+        let mut changes = 0;
+        loop {
+            let message = conn.recv().await;
+            match message["method"].as_str() {
+                Some("notifications/tools/list_changed") => changes += 1,
+                Some("notifications/message") => {}
+                _ => break,
+            }
+        }
+        assert_eq!(changes, 1);
+    }
+
+    #[tokio::test]
+    async fn raw_progress_needs_the_token_of_the_request_and_rises() {
+        let (probe, _events) = Probe::new(|ctx, _| {
+            let progress = |token: &str, value| {
+                let token = ProgressToken::String(token.to_owned());
+                let sent = ctx.notify(ServerNotification::progress(token, value, None, None));
+                sent.is_ok()
+            };
+            let mut sent = vec![
+                progress("p", 0.0),
+                progress("other", 1.0),
+                progress("p", 2.5),
+                progress("p", 2.5),
+            ];
+            ctx.send_progress("counted");
+            sent.push(progress("p", 3.0));
+            Ok(format!("{sent:?}"))
+        });
+        let mut conn = probe.connect().await;
+        conn.send(&modern_call(1, "a", &json!({"progressToken": "p"})))
+            .await;
+        for value in [0.0, 2.5, 3.5] {
+            let progress = conn.recv().await;
+            assert_eq!(progress["params"]["progress"], value, "{progress}");
+        }
+        let done = conn.recv().await;
+        assert_eq!(
+            done["result"]["content"][0]["text"], "[true, false, true, false, false]",
+            "{done}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_modern_server_serves_only_what_it_advertises() {
+        let (probe, _events) = Probe::new(|_, name| Ok(name));
+        let mut conn = probe.connect().await;
+        for (method, served) in [
+            ("tools/list", true),
+            ("prompts/list", false),
+            ("prompts/get", false),
+            ("resources/list", false),
+            ("resources/templates/list", false),
+            ("resources/read", false),
+            ("completion/complete", false),
+            ("tasks/get", false),
+        ] {
+            let mut request = modern_call(1, "a", &json!({}));
+            request["method"] = json!(method);
+            conn.send(&request).await;
+            let response = conn.recv().await;
+            let refused = response["error"]["code"] == -32601;
+            assert_eq!(refused, !served, "{method}: {response}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_notification_callback_can_ask_the_client() {
         let (mut probe, mut events) = Probe::new(|_, name| Ok(name));
         probe.asks = true;

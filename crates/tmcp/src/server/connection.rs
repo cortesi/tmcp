@@ -40,7 +40,10 @@ use crate::{
     Error, Result, ServerCtx, ServerHandler,
     context::{ClientPeer, InFlight},
     era::{self, RequestContext, Routed},
-    jsonrpc::{error_response, jsonrpc_response_in, parse_typed_notification, parse_typed_request},
+    jsonrpc::{
+        error_response, jsonrpc_response_in, notification_message, parse_typed_notification,
+        parse_typed_request,
+    },
     legacy::{
         session::{self, LegacySession},
         stream::{RequestStream, withdrawal},
@@ -295,10 +298,12 @@ struct Writer {
 }
 
 impl Writer {
-    /// Start the writer of `sink`, with the requests of the server, the queue
-    /// of its messages, and the queue of the IDs of abandoned requests.
+    /// Start the writer of `sink`, with the state of the connection, the
+    /// requests of the server, the queue of its messages, and the queue of the
+    /// IDs of abandoned requests.
     fn start(
         sink: SplitSink<Wire, JSONRPCMessage>,
+        shared: Arc<Shared>,
         requests: RequestHandler,
         queue: mpsc::Receiver<JSONRPCMessage>,
         abandoned: mpsc::UnboundedReceiver<RequestId>,
@@ -309,7 +314,7 @@ impl Writer {
         let task = tokio::spawn({
             let finish = finish.clone();
             async move {
-                if let Err(error) = write(sink, requests, queue, abandoned, finish).await {
+                if let Err(error) = write(sink, &shared, requests, queue, abandoned, finish).await {
                     error!("Error sending message to client: {error}");
                 }
                 drop(guard);
@@ -359,11 +364,13 @@ async fn send(
 /// Write the queued messages until `finish`, and then those that are left.
 async fn write(
     mut sink: SplitSink<Wire, JSONRPCMessage>,
+    shared: &Shared,
     requests: RequestHandler,
     mut queue: mpsc::Receiver<JSONRPCMessage>,
     mut abandoned: mpsc::UnboundedReceiver<RequestId>,
     finish: CancellationToken,
 ) -> Result<()> {
+    let deferred = &shared.legacy.deferred;
     loop {
         tokio::select! {
             biased;
@@ -374,6 +381,7 @@ async fn write(
                 }
                 sink.send(withdrawal(id)).await?;
             }
+            change = deferred.next() => sink.send(notification_message(&change)).await?,
             Some(message) = queue.recv() => send(&mut sink, &requests, message).await?,
             () = finish.cancelled() => break,
         }
@@ -381,6 +389,9 @@ async fn write(
     queue.close();
     while let Some(message) = queue.recv().await {
         send(&mut sink, &requests, message).await?;
+    }
+    while let Some(change) = deferred.pop() {
+        sink.send(notification_message(&change)).await?;
     }
     sink.close().await
 }
@@ -463,9 +474,15 @@ impl Connection {
         let (queue, queued) = mpsc::channel(WRITE_QUEUE);
         let (abandoned_tx, abandoned) = mpsc::unbounded_channel();
         let requests = outbound_requests(queue.clone(), abandoned_tx);
-        let writer = Writer::start(sink, requests.clone(), queued, abandoned);
         let outlet = Outlet::Connection(queue.clone());
         let shared = Shared::new(server, Audience::Connection(outlet.clone()));
+        let writer = Writer::start(
+            sink,
+            Arc::clone(&shared),
+            requests.clone(),
+            queued,
+            abandoned,
+        );
         let peer = ClientPeer::Remote {
             requests: requests.clone(),
         };
