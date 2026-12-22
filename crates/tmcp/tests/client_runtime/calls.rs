@@ -464,3 +464,17 @@ async fn the_first_poll_of_a_task_waits_for_its_interval() {
     result.expect("the result of the task");
     assert!(waited >= Duration::from_secs(5), "{waited:?}");
 }
+
+#[tokio::test]
+async fn a_disconnect_sends_the_cancellation_of_an_abandoned_call() {
+    for era in [Era::Modern, Era::Legacy] {
+        let (mut client, mut peer) = connected(era).await;
+        let call = client
+            .call_tool("slow", Arguments::new())
+            .with_timeout(Duration::from_millis(20));
+        call.await.expect_err("no answer");
+        client.disconnect().await;
+        let call = peer.recv().await;
+        assert_cancelled(&mut peer, &call["id"]).await;
+    }
+}

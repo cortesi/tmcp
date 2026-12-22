@@ -294,8 +294,10 @@ async fn write_messages(
         }
     };
     tokio::select! {
+        // At the end, what waits in the queues still goes to a server that
+        // reads: it learns which requests nobody waits for.
         biased;
-        () = closed.cancelled() => {}
         () = write => {}
+        () = closed.cancelled() => {}
     }
 }

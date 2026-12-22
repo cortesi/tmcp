@@ -56,6 +56,8 @@ need changes: see [Migration from 0.6.0](#migration-from-060).
   handler of its own.
 - **Host names.** An HTTP server on a loopback address refuses requests whose `Host` is not a
   loopback name. Behind a proxy that keeps the public name, use `HttpBuilder::with_allowed_hosts`.
+- **Declared features.** A server refuses a modern request for a feature that `describe` does not
+  declare, such as tools or prompts. `#[mcp_server]` declares the tools of its `#[tool]` methods.
 - **Requests.** `Client::call_tool` returns a `ToolCall`, and `Client::request` a `PendingRequest`.
   To cancel a request, drop it.
 - **Tool results.** A structured result carries the same JSON as text. A tool error is a text
