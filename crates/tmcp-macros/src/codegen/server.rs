@@ -3,14 +3,14 @@
 use heck::ToSnakeCase;
 use proc_macro2::TokenStream;
 use quote::{ToTokens, format_ident, quote};
-use syn::{Error, ItemImpl, Result, ext::IdentExt, spanned::Spanned};
+use syn::{Error, Expr, ItemImpl, Result, ext::IdentExt, spanned::Spanned};
 
 use crate::{
     codegen::{
         dispatch::{dispatch, register_groups},
         tool::{descriptor_path, flat_args_struct, tool_expr},
     },
-    handler::{CallbackCap, check_state_fn},
+    handler::check_state_fn,
     model::{ServerInfo, ServerMacroArgs},
     parse::{generic_param_idents, parse_impl_block, path_name, tokens_mention_ident},
 };
@@ -48,6 +48,8 @@ pub fn expand_mcp_server(attr: TokenStream, input: &TokenStream) -> Result<Token
         .any(|callback| callback.method == "describe"))
     .then(|| describe_method(&info, &args, has_tools, &prologue));
 
+    let tasks = args.tasks.as_ref().map(tasks_method);
+
     let args_structs = info
         .tools
         .iter()
@@ -70,6 +72,7 @@ pub fn expand_mcp_server(attr: TokenStream, input: &TokenStream) -> Result<Token
         #[::tmcp::__private::async_trait::async_trait]
         impl #impl_generics ::tmcp::ServerHandler for #self_ty #where_clause {
             #describe
+            #tasks
             #(#callbacks)*
             #tool_methods
         }
@@ -258,6 +261,22 @@ fn toolset_methods(
     (methods, registration)
 }
 
+/// Build the `tasks` method for a store that is a field of the server or the
+/// value of an expression.
+fn tasks_method(store: &Expr) -> TokenStream {
+    let field = match store {
+        Expr::Path(path) => path.path.get_ident(),
+        _ => None,
+    };
+    let store = field.map_or_else(|| store.to_token_stream(), |field| quote! { self.#field });
+    quote! {
+        fn tasks(&self) -> Option<&::tmcp::TaskStore> {
+            let store: &::tmcp::TaskStore = &#store;
+            Some(store)
+        }
+    }
+}
+
 /// Build the default `describe` method.
 fn describe_method(
     info: &ServerInfo,
@@ -285,9 +304,6 @@ fn describe_method(
             quote! { .with_resources() }
         }
     });
-    let tasks = args
-        .has_cap(CallbackCap::Tasks)
-        .then(|| quote! { .with_tasks() });
     let docs = (!info.description.is_empty()).then(|| info.description.to_token_stream());
     let instructions = args
         .instructions
@@ -306,7 +322,6 @@ fn describe_method(
                 .with_version(#version)
                 #tools
                 #resources
-                #tasks
                 #instructions)
         }
     }

@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests {
     use std::{
+        future::pending,
         sync::{
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -612,9 +613,7 @@ mod tests {
     #[async_trait]
     impl ServerHandler for TaskHttpServer {
         async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
-            Ok(ServerDescription::new("task-http")
-                .with_tools()
-                .with_tasks())
+            Ok(ServerDescription::new("task-http").with_tools())
         }
 
         async fn call_tool(
@@ -623,19 +622,12 @@ mod tests {
             _name: String,
             _arguments: Option<Arguments>,
         ) -> Result<CallToolResponse> {
-            let task = self.tasks.spawn(ctx, |task| async move {
-                task.cancelled().await;
-                Ok(CallToolResult::new())
-            })?;
+            let task = self.tasks.spawn(ctx, |_task| pending())?;
             Ok(CallToolResponse::Task(task))
         }
 
-        async fn get_task(&self, ctx: &ServerCtx, task_id: String) -> Result<schema::Task> {
-            self.tasks.get(ctx, &task_id)
-        }
-
-        async fn cancel_task(&self, ctx: &ServerCtx, task_id: String) -> Result<()> {
-            self.tasks.cancel(ctx, &task_id)
+        fn tasks(&self) -> Option<&tmcp::TaskStore> {
+            Some(&self.tasks)
         }
     }
 

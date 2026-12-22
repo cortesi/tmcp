@@ -27,7 +27,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     Error, Result, StateBinding,
-    connection::ServerHandler,
+    connection::{ServerHandler, describe},
     context::ServerCtx,
     custom,
     era::{self, LegacySession, RequestContext, Routed},
@@ -1342,7 +1342,7 @@ async fn discover<H: ServerHandler + ?Sized>(
     context: &ServerCtx,
     versions: &SupportedProtocolVersions,
 ) -> Result<Value> {
-    let mut description = connection.describe(context).await?;
+    let mut description = describe(connection, context).await?;
     let server_info = description.server_info.take();
     let mut result = DiscoverResult::new(description, versions);
     if let Some(server_info) = server_info {
@@ -1491,7 +1491,7 @@ async fn listen<H: ServerHandler + ?Sized>(
     {
         require_tasks_extension(context)?;
     }
-    let description = connection.describe(context).await?;
+    let description = describe(connection, context).await?;
     let accepted = subscriptions::accept(requested, &description.capabilities);
     let follows_resources = accepted.resource_subscriptions.is_some();
     let sink = context

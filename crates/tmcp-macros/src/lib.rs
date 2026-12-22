@@ -27,12 +27,8 @@
 //! - `resource_templates_fn`: Forward `resources/templates/list` to an async
 //!   method
 //! - `shutdown_fn`: Forward shutdown handling to an async method
-//! - `get_task_fn`: Forward `tasks/get` to an async method
-//! - `update_task_fn`: Forward `tasks/update` to an async method
-//! - `cancel_task_fn`: Forward `tasks/cancel` to an async method
-//!
-//! A task forwarder also declares the Tasks extension
-//! (`io.modelcontextprotocol/tasks`) in the generated description.
+//! - `tasks`: Serve the Tasks extension from a `TaskStore`: the name of a field
+//!   of the server, or an expression such as `self.state.tasks`
 //!
 //! All tool methods must be async and have one of the following signatures:
 //!
@@ -56,7 +52,9 @@
 //!
 //! A tool answers with a task by returning `Task`, or
 //! `CallToolResponse::Task`, and only when `ServerCtx::accepts_tasks` holds;
-//! `tmcp::TaskStore::spawn` makes the task.
+//! `tmcp::TaskStore::spawn` makes the task. A server that keeps its tasks in a
+//! store of its own wraps the generated handler: a `ServerHandler` impl with
+//! `#[delegate_server_handler]` adds the task methods.
 //!
 //! `ToolResult<T>` is `Result<T, ToolError>`, and the model sees a `ToolError`
 //! as a failed call. `?` converts a `tmcp::Error` too, so a tool can use

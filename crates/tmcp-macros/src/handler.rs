@@ -87,6 +87,7 @@ fn methods() -> Vec<Signature> {
                 argument: ::tmcp::schema::ArgumentInfo,
                 context_info: Option<::tmcp::schema::CompleteContext>,
             ) -> ::tmcp::Result<::tmcp::schema::CompleteResult>;
+            fn tasks(&self) -> Option<&::tmcp::TaskStore>;
             async fn get_task(
                 &self,
                 context: &::tmcp::ServerCtx,
@@ -199,8 +200,6 @@ pub enum CallbackCap {
         /// notifications.
         list_changed: bool,
     },
-    /// The callback implies the Tasks extension.
-    Tasks,
 }
 
 /// The `*_fn` arguments of `#[mcp_server]`: the argument, the `ServerHandler`
@@ -225,9 +224,6 @@ const CALLBACKS: &[(&str, &str, CallbackCap)] = &[
         "list_resource_templates",
         CallbackCap::Resources { list_changed: true },
     ),
-    ("get_task_fn", "get_task", CallbackCap::Tasks),
-    ("update_task_fn", "update_task", CallbackCap::Tasks),
-    ("cancel_task_fn", "cancel_task", CallbackCap::Tasks),
 ];
 
 /// A `*_fn` argument with the function it names.

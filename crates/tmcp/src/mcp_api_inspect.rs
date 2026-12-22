@@ -6,6 +6,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     Client, ClientHandler, McpApi, McpApiOptions, RequestContext, Result, ServerCtx, ServerHandler,
+    connection::describe,
     schema::{
         ClientRequest, Cursor, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
         ListToolsResult, Prompt, Resource, ResourceTemplate, ServerDescription, ServerNotification,
@@ -46,7 +47,7 @@ pub async fn inspect_server_with(
         client_info: Some(options.client_info),
         log_level: None,
     });
-    let server = handler.describe(&ctx).await?;
+    let server = describe(handler, &ctx).await?;
     let tools = if server.capabilities.tools.is_some() {
         collect_tools(handler, &ctx).await?
     } else {

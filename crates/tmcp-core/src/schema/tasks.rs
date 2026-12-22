@@ -6,11 +6,13 @@
 //! `tasks/update`, and may cancel the task with `tasks/cancel`. The extension
 //! is modern only: a legacy connection never receives a task.
 
+use std::result::Result as StdResult;
+
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Map, Value};
 
-use super::{ErrorObject, InputRequests};
-use crate::macros::with_open_meta;
+use super::{CallToolResult, ErrorObject, InputRequests};
+use crate::{Result, macros::with_open_meta};
 
 /// The identifier of the Tasks extension, for capability declarations.
 pub const TASKS_EXTENSION: &str = "io.modelcontextprotocol/tasks";
@@ -70,8 +72,20 @@ pub enum TaskState {
     Cancelled,
 }
 
+impl TaskState {
+    /// Return the state of a task whose tool call finished with `result`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `result` cannot be serialized.
+    pub fn completed(result: CallToolResult) -> Result<Self> {
+        let result = serde_json::to_value(result).and_then(serde_json::from_value)?;
+        Ok(Self::Completed { result })
+    }
+}
+
 impl<'de> Deserialize<'de> for TaskState {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> StdResult<Self, D::Error> {
         /// The fields of every status.
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -132,6 +146,27 @@ pub struct Task {
 }
 
 impl Task {
+    /// Create a task that the server keeps without a limit, with the time of
+    /// its creation and of its last change in ISO 8601.
+    pub fn new(
+        task_id: impl Into<String>,
+        state: TaskState,
+        created_at: impl Into<String>,
+        last_updated_at: impl Into<String>,
+    ) -> Self {
+        Self {
+            task_id: task_id.into(),
+            state,
+            status_message: None,
+            created_at: created_at.into(),
+            last_updated_at: last_updated_at.into(),
+            ttl_ms: None,
+            poll_interval_ms: None,
+            _meta: None,
+            _extra: Map::new(),
+        }
+    }
+
     /// Return the current status.
     pub fn status(&self) -> TaskStatus {
         match self.state {
