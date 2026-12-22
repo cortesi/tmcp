@@ -11,7 +11,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use super::*;
-use crate::macros::with_open_meta;
+use crate::{ToolResponse, macros::with_open_meta};
 
 /// The server's response to a tool call.
 #[with_open_meta]
@@ -468,26 +468,6 @@ fn parse_json_text(text: &str) -> Result<ExtractedToolResult<'static>, ToolResul
         })
 }
 
-/// Convert a response type into a tool result with structured content.
-pub trait ToolResponse {
-    /// Convert this response into a tool result.
-    fn into_call_tool_result(self) -> CallToolResult;
-}
-
-impl<T: ToolResponse> From<T> for CallToolResult {
-    fn from(value: T) -> Self {
-        value.into_call_tool_result()
-    }
-}
-
-impl ToolResponse for Value {
-    fn into_call_tool_result(self) -> CallToolResult {
-        CallToolResult::new()
-            .with_text_content(self.to_string())
-            .with_structured_content(self)
-    }
-}
-
 impl Default for CallToolResult {
     fn default() -> Self {
         Self::new()
@@ -559,12 +539,6 @@ impl CallToolResponse {
 impl From<CallToolResult> for CallToolResponse {
     fn from(result: CallToolResult) -> Self {
         Self::Result(result)
-    }
-}
-
-impl<T: ToolResponse> From<T> for CallToolResponse {
-    fn from(value: T) -> Self {
-        Self::Result(value.into_call_tool_result())
     }
 }
 

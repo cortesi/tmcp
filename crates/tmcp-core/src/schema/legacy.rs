@@ -59,6 +59,7 @@ impl From<InitializeResult> for ServerDescription {
 }
 
 /// Return whether `method` is a request that only the legacy era has.
+#[doc(hidden)]
 pub fn is_legacy_method(method: &str) -> bool {
     matches!(
         method,

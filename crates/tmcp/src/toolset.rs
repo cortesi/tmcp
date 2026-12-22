@@ -300,22 +300,6 @@ impl ToolSet {
         Ok(ListToolsResult::new().with_tools(tools))
     }
 
-    /// Call a tool by name.
-    ///
-    /// Returns `ToolNotFound` if the tool doesn't exist or is not currently
-    /// visible.
-    pub async fn call_tool(
-        &self,
-        ctx: &ServerCtx,
-        name: &str,
-        arguments: Option<Arguments>,
-    ) -> Result<CallToolResult> {
-        let handler = self
-            .visible_handler(ctx, name)?
-            .ok_or_else(|| Error::ToolNotFound(name.to_string()))?;
-        handler(ctx, arguments).await
-    }
-
     /// Register tool metadata without a handler (macro-only).
     #[doc(hidden)]
     pub fn register_schema(&self, tool: Tool, visibility: Visibility) -> Result<()> {

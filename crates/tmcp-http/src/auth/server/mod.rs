@@ -173,7 +173,7 @@ pub trait TokenValidator: Send + Sync {
 
 /// Builder for `WWW-Authenticate: Bearer ...` challenge headers.
 #[derive(Clone, Debug, Default)]
-pub struct WwwAuthenticate {
+pub(crate) struct WwwAuthenticate {
     /// Bearer challenge parameters.
     params: Vec<(&'static str, String)>,
 }

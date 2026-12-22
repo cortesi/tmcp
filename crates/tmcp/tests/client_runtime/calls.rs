@@ -17,7 +17,7 @@ use tmcp::{
     Client, ClientCtx, ClientHandler, Error, PendingRequest, Result,
     schema::{
         CallToolResponse, ClientCapabilities, ClientRequest, ElicitRequestParams, ElicitResult,
-        Era, ListToolsResult, ProgressToken,
+        Era, ListToolsResult,
     },
 };
 use tokio::{
@@ -161,7 +161,7 @@ async fn a_call_carries_its_metadata() {
     let (client, mut peer) = connected(Era::Modern).await;
     let call = client
         .call_tool("tool", json!({"a": 1}))
-        .with_progress_token(ProgressToken::String("progress".to_owned()))
+        .with_progress_token("progress")
         .with_meta("example.com/trace", "t1");
     let (result, request) = join!(call.into_future(), peer.serve("tools/call", done()));
     result.expect("call");

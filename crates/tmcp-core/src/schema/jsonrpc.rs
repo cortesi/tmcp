@@ -387,6 +387,24 @@ pub enum ProgressToken {
     Number(i64),
 }
 
+impl From<&str> for ProgressToken {
+    fn from(token: &str) -> Self {
+        Self::String(token.to_owned())
+    }
+}
+
+impl From<String> for ProgressToken {
+    fn from(token: String) -> Self {
+        Self::String(token)
+    }
+}
+
+impl From<i64> for ProgressToken {
+    fn from(token: i64) -> Self {
+        Self::Number(token)
+    }
+}
+
 /// An opaque token used to represent a cursor for pagination.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(transparent)]

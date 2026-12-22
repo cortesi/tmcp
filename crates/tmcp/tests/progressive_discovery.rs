@@ -448,11 +448,8 @@ mod tests {
         };
         assert_eq!(names(ctx.ctx()), ["ops.activate", "ops.deactivate"]);
         assert!(names(&modern).is_empty());
-        let error = tools
-            .call_tool(&modern, "ops.activate", None)
-            .await
-            .unwrap_err();
-        assert!(matches!(error, Error::ToolNotFound(_)), "{error:?}");
+        let refused = tools.visible_handler(&modern, "ops.activate");
+        assert!(matches!(refused, Err(Error::ToolNotFound(_))));
 
         // The operator changes the visible set.
         tools.activate_group("ops").await.unwrap();

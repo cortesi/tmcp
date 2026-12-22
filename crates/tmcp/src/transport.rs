@@ -77,7 +77,7 @@ pub struct GenericDuplex<R, W> {
 }
 
 /// Duplex wrapper for stdin/stdout, used by stdio transport.
-pub type StdioDuplex = GenericDuplex<Stdin, Stdout>;
+type StdioDuplex = GenericDuplex<Stdin, Stdout>;
 
 impl<R, W> GenericDuplex<R, W>
 where

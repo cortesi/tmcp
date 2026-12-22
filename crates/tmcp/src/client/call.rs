@@ -95,8 +95,8 @@ impl<'a, C: ClientHandler + 'static> ToolCall<'a, C> {
 
     /// Ask the server for progress notifications with this token. They go to
     /// [`ClientHandler::notification`].
-    pub fn with_progress_token(mut self, token: ProgressToken) -> Self {
-        self.meta.get_or_insert_default().progress_token = Some(token);
+    pub fn with_progress_token(mut self, token: impl Into<ProgressToken>) -> Self {
+        self.meta.get_or_insert_default().progress_token = Some(token.into());
         self
     }
 
