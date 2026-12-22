@@ -869,30 +869,8 @@ impl ServerCtx {
             .map_err(|error| Error::InvalidParams(format!("answer to {method}: {error}")))
     }
 
-    /// Send a custom request to the client and wait for its result.
-    ///
-    /// The client answers with
-    /// [`ClientHandler::custom_request`](crate::ClientHandler::custom_request),
-    /// and the result decodes into `T`. A client without an answer for the
-    /// method returns [`Error::MethodNotFound`].
-    ///
-    /// The deadline of the request starts before its send, so a slow
-    /// transport counts toward it. The client sees the request cancelled when
-    /// the server stops waiting: when the caller drops the future, for
-    /// example in `tokio::select!`, also during the send, or when the
-    /// deadline of the request passes ([`Error::Timeout`]). The cancellation
-    /// notice does not use the bounded notification queue, so a full queue
-    /// does not drop it. When the connection ends, the request fails with
-    /// [`Error::ConnectionClosed`].
-    ///
-    /// The cancellation of the current request does not cancel the custom
-    /// request. Select on [`Self::cancelled`] for that.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::PayloadTooLarge`] when the params or the result are
-    /// larger than the payload limit of the request. The server does not send
-    /// params over the limit.
+    /// Send a custom request to a legacy client, for
+    /// [`LegacyCtx::send_request`].
     pub(crate) async fn send_custom_request<T>(&self, request: CustomRequest) -> Result<T>
     where
         T: DeserializeOwned,
@@ -917,17 +895,15 @@ impl ServerCtx {
         RequestHandler::decode_response(&method, false, response)
     }
 
-    // --- MCP protocol methods for client interaction ---
-    //
-    // These methods allow a server to make requests to the connected client.
-
-    /// Send a ping request to the client and wait for the response.
+    /// Send a ping request to a legacy client, for [`LegacyCtx::ping`].
     pub(crate) async fn ping_client(&self) -> Result<()> {
         let _: schema::EmptyResult = self.request(schema::ServerRequest::ping()).await?;
         Ok(())
     }
 
-    /// Handle LLM sampling requests - ask the client to create a message
+    /// Ask the client to create a message with its model.
+    ///
+    /// [`Self::elicit`] says where a handler can ask, and how the wait ends.
     pub async fn create_message(
         &self,
         params: schema::CreateMessageParams,
@@ -936,12 +912,29 @@ impl ServerCtx {
             .await
     }
 
-    /// List available filesystem roots from the client
+    /// Ask the client for its filesystem roots.
+    ///
+    /// [`Self::elicit`] says where a handler can ask, and how the wait ends.
     pub async fn list_roots(&self) -> Result<schema::ListRootsResult> {
         self.request(schema::ServerRequest::list_roots()).await
     }
 
-    /// Handle elicitation requests - ask the client for user input
+    /// Ask the client for user input, and wait for the answer.
+    ///
+    /// The code is the same in both eras. A legacy client gets a request. A
+    /// modern client gets an input-required result, and sends the answer with
+    /// a retry of its request. The handler waits meanwhile in this process, so
+    /// the retry must reach it. From the retry on, the progress, the log
+    /// messages, and the cancellation of this context are those of the retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InputNotAllowed`] on a modern request other than
+    /// `tools/call`, `prompts/get`, and `resources/read`,
+    /// [`Error::MissingClientCapability`] when a modern client did not declare
+    /// the capability, [`Error::Timeout`] past the deadline,
+    /// [`Error::Cancelled`] when no retry can bring the answer any more, and
+    /// [`Error::ConnectionClosed`] when the connection ends.
     pub async fn elicit(
         &self,
         params: schema::ElicitRequestParams,

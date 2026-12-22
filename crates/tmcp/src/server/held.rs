@@ -572,3 +572,63 @@ async fn run(
     table.parked().handlers.remove(&held.handle);
     held.close();
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+
+    use futures::poll;
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::{schema::InputRequest, server::scope::Outlet};
+
+    /// Return the binding of a request of `principal`.
+    fn binding(principal: &str) -> StateBinding {
+        let principal = Some(RequestPrincipal(principal.to_owned()));
+        StateBinding::new("tools/call", None, principal)
+    }
+
+    /// Start a handler of `principal` that asks once and then waits, and
+    /// return its first round, which has sent the ask.
+    async fn asked(table: &Arc<HeldTable>, principal: &str, cancel: CancellationToken) -> Round {
+        let scope = Scope::new(Outlet::Channel(mpsc::channel(1).0)).for_request(cancel);
+        let round = table.start(scope, binding(principal), |held| async move {
+            let _answer = held.ask(InputRequest::ListRoots(None), None).await;
+            pending().await
+        });
+        assert!(matches!(round.next_event().await, Event::Asks(_)));
+        round
+    }
+
+    #[tokio::test]
+    async fn the_limit_counts_for_each_principal() {
+        let table = Arc::new(HeldTable::new(None));
+        for _ in 0..MAX_PARKED {
+            let round = asked(&table, "greedy", CancellationToken::new()).await;
+            round.park().expect("a free place");
+        }
+        let round = asked(&table, "greedy", CancellationToken::new()).await;
+        assert!(round.park().is_err());
+        let round = asked(&table, "other", CancellationToken::new()).await;
+        round.park().expect("a place of its own");
+    }
+
+    #[tokio::test]
+    async fn an_answered_request_does_not_cancel_the_handler() {
+        let table = Arc::new(HeldTable::new(None));
+        let cancel = CancellationToken::new();
+        let round = asked(&table, "user", cancel.clone()).await;
+        let held = Arc::clone(&round.held);
+        let cancelled = held.cancelled();
+        tokio::pin!(cancelled);
+        assert!(poll!(&mut cancelled).is_pending());
+        round.park().expect("park");
+        // The transport drops the request that the asks answered.
+        cancel.cancel();
+        assert!(poll!(&mut cancelled).is_pending());
+        table.close();
+        cancelled.await;
+    }
+}

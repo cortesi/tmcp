@@ -11,7 +11,7 @@ mod tests {
         ToolResult, ToolSet, group, mcp_server,
         schema::{
             self, CallToolResponse, CallToolResult, ServerDescription, ServerNotification,
-            SubscriptionFilter, SupportedProtocolVersions, subscription_id,
+            SubscriptionFilter, SupportedProtocolVersions, Task, subscription_id,
         },
         testutils::{WireConnection, make_duplex_pair},
     };
@@ -406,5 +406,52 @@ mod tests {
         let list = client.list_tools(None).await.unwrap();
         assert_eq!(list.tools[0].name, "maintenance.restart");
         assert!(!operator.activate_group("maintenance").await.unwrap());
+    }
+
+    /// A server with one task.
+    struct OneTask;
+
+    #[async_trait]
+    impl ServerHandler for OneTask {
+        async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("one-task").with_tasks())
+        }
+
+        async fn get_task(&self, _ctx: &ServerCtx, task_id: String) -> Result<Task> {
+            if task_id == "mine" {
+                Ok(serde_json::from_value(json!({
+                    "taskId": task_id,
+                    "status": "working",
+                    "createdAt": "2026-07-28T00:00:00Z",
+                    "lastUpdatedAt": "2026-07-28T00:00:00Z",
+                    "ttlMs": null
+                }))?)
+            } else {
+                Err(Error::InvalidParams("no such task".to_owned()))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_subscription_takes_only_the_tasks_that_the_client_may_read() {
+        let mut conn = WireConnection::start(|| OneTask).await.expect("start");
+        conn.send(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "subscriptions/listen",
+            "params": {
+                "notifications": {"taskIds": ["mine", "other"]},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities":
+                        {"extensions": {"io.modelcontextprotocol/tasks": {}}}
+                }
+            }
+        }))
+        .await;
+        let opened = conn.recv().await;
+        assert_eq!(
+            opened["params"]["notifications"]["taskIds"],
+            json!(["mine"]),
+            "{opened}"
+        );
     }
 }

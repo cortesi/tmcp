@@ -77,6 +77,7 @@ pub fn is_legacy_method(method: &str) -> bool {
 /// tool `outputSchema` whose root is not an object, and a `structuredContent`
 /// that is not an object. A tool result without content then carries that
 /// value as JSON text.
+#[doc(hidden)]
 pub fn project_legacy_result(method: &str, result: &mut Map<String, Value>) {
     result.remove("resultType");
     result.remove("ttlMs");

@@ -77,7 +77,7 @@ impl Default for CacheHints {
 }
 
 /// Return whether a complete result of `method` carries cache hints.
-pub fn is_cacheable_method(method: &str) -> bool {
+fn is_cacheable_method(method: &str) -> bool {
     matches!(
         method,
         "server/discover"
@@ -95,6 +95,7 @@ pub fn is_cacheable_method(method: &str) -> bool {
 /// the cache hints of a cacheable complete result that has none, and the
 /// server software under `_meta` when `server_info` is given and the result
 /// has none.
+#[doc(hidden)]
 pub fn project_modern_result(
     method: &str,
     result: &mut Map<String, Value>,

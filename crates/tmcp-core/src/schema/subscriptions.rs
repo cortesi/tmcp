@@ -91,12 +91,14 @@ impl SubscriptionFilter {
 
 /// Return the `_meta` that ties a notification or the closing result to the
 /// subscription opened by the request `id`.
+#[doc(hidden)]
 pub fn subscription_meta(id: &RequestId) -> Map<String, Value> {
     let id = serde_json::to_value(id).expect("a request ID serializes");
     Map::from_iter([(META_SUBSCRIPTION_ID.to_owned(), id)])
 }
 
 /// Return the subscription ID in a notification `_meta`, if present.
+#[doc(hidden)]
 pub fn subscription_id(meta: Option<&Map<String, Value>>) -> Option<RequestId> {
     let id = meta?.get(META_SUBSCRIPTION_ID)?;
     serde_json::from_value(id.clone()).ok()

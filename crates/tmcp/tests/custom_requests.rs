@@ -19,8 +19,8 @@ mod tests {
     use serde::{Deserialize, de::DeserializeOwned};
     use serde_json::{Value, json};
     use tmcp::{
-        Arguments, Client, ClientCtx, ClientHandler, CustomRequest, Error, Result, Server,
-        ServerCtx, ServerHandle, ServerHandler, handle_request,
+        Arguments, Client, ClientCtx, ClientHandler, CustomRequest, Error, RequestContext, Result,
+        Server, ServerCtx, ServerHandle, ServerHandler, handle_request,
         legacy::LegacyCtx,
         schema::{
             CallToolResponse, CallToolResult, ClientCapabilities, ClientRequest, GetPromptResult,
@@ -983,6 +983,23 @@ mod tests {
         let result = handle_request::<_, Value>(&Tools, &connection, ClientRequest::ping()).await;
         assert!(
             matches!(result, Err(Error::InvalidRequest(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_request_needs_the_tasks_extension_for_a_task() {
+        let (notification_tx, _notifications) = mpsc::channel(16);
+        let context = ServerCtx::in_process(notification_tx, ())
+            .for_request(RequestId::Number(1), CancellationToken::new())
+            .with_request_context(RequestContext::modern(
+                ProtocolVersion::V2026_07_28,
+                ClientCapabilities::default(),
+            ));
+        let result =
+            handle_request::<_, Value>(&Tools, &context, ClientRequest::get_task("x")).await;
+        assert!(
+            matches!(result, Err(Error::MissingClientCapability(_))),
             "{result:?}"
         );
     }
