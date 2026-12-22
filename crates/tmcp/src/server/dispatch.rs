@@ -308,6 +308,7 @@ pub async fn dispatch<H: ServerHandler + ?Sized>(
                 .await
                 .is_ok_and(|current| !advertises(&current.capabilities, &method))
         {
+            debug!("Refused {method}: `describe` does not declare its capability");
             return Err(Error::MethodNotFound(method));
         }
         described.server_info.as_ref()
