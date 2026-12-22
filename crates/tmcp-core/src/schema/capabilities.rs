@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
+
+use super::TASKS_EXTENSION;
 
 /// Capabilities a client may support. Known capabilities are defined here,
 /// in this schema, but this is not a closed set: any client can define its own,
@@ -38,25 +40,15 @@ impl ClientCapabilities {
         self
     }
 
-    /// Enable roots capability.
-    ///
-    /// list_changed indicates whether the client supports notifications for
-    /// changes to the roots list.
-    pub fn with_roots_capability(mut self, list_changed: bool) -> Self {
-        self.roots = Some(RootsCapability {
-            list_changed: Some(list_changed),
-            _extra: Default::default(),
-        });
+    /// Declare the roots capability.
+    pub fn with_roots(mut self) -> Self {
+        self.roots.get_or_insert_default();
         self
     }
 
-    /// Enable the roots capability, without list change notifications.
-    pub fn with_roots(mut self) -> Self {
-        self.roots = Some(RootsCapability {
-            list_changed: None,
-            _extra: Default::default(),
-        });
-        self
+    /// Declare the Tasks extension.
+    pub fn with_tasks(self) -> Self {
+        self.with_extension(TASKS_EXTENSION, Value::Object(Map::new()))
     }
 
     /// Declare the extension `id` with its settings.
@@ -81,26 +73,26 @@ impl ClientCapabilities {
     /// declares.
     pub fn union(&self, other: &Self) -> Self {
         let mut caps = self.clone();
-        if caps.roots.is_none() {
-            caps.roots.clone_from(&other.roots);
+        if other.roots.is_some() {
+            caps = caps.with_roots();
         }
-        if caps.sampling.is_none() {
-            caps.sampling.clone_from(&other.sampling);
-        }
-        if let Some(other_elicitation) = &other.elicitation {
-            let elicitation = caps
-                .elicitation
-                .get_or_insert_with(ElicitationCapability::default);
-            if elicitation.form.is_none() {
-                elicitation.form.clone_from(&other_elicitation.form);
+        if let Some(sampling) = &other.sampling {
+            caps = caps.with_sampling();
+            if sampling.tools.is_some() {
+                caps = caps.with_sampling_tools();
             }
-            if elicitation.url.is_none() {
-                elicitation.url.clone_from(&other_elicitation.url);
+        }
+        if let Some(elicitation) = &other.elicitation {
+            if elicitation.supports_form() {
+                caps = caps.with_elicitation();
+            }
+            if elicitation.url.is_some() {
+                caps = caps.with_elicitation_url();
             }
         }
         for (id, settings) in other.extensions.iter().flatten() {
             caps.extensions
-                .get_or_insert_with(BTreeMap::new)
+                .get_or_insert_default()
                 .entry(id.clone())
                 .or_insert_with(|| settings.clone());
         }
@@ -110,23 +102,30 @@ impl ClientCapabilities {
     /// Return the capabilities of `required` that this set lacks, or `None`
     /// when it has them all.
     ///
-    /// Elicitation counts form mode as declared when the client declares
-    /// elicitation without naming a mode, as the spec says.
+    /// The comparison goes down to the elicitation modes and to tools in
+    /// sampling.
     pub fn missing(&self, required: &Self) -> Option<Self> {
         let mut missing = Self::default();
         if required.roots.is_some() && self.roots.is_none() {
-            missing.roots.clone_from(&required.roots);
+            missing = missing.with_roots();
         }
-        if required.sampling.is_some() && self.sampling.is_none() {
-            missing.sampling.clone_from(&required.sampling);
+        if let Some(needed) = &required.sampling {
+            let tools = |sampling: &SamplingCapability| sampling.tools.is_some();
+            if self.sampling.is_none() {
+                missing = missing.with_sampling();
+            }
+            if tools(needed) && !self.sampling.as_ref().is_some_and(tools) {
+                missing = missing.with_sampling_tools();
+            }
         }
         if let Some(needed) = &required.elicitation {
-            let has_url = self
-                .elicitation
-                .as_ref()
-                .is_some_and(|elicitation| elicitation.url.is_some());
-            if self.elicitation.is_none() || (needed.url.is_some() && !has_url) {
-                missing.elicitation = Some(needed.clone());
+            let declared = self.elicitation.as_ref();
+            if needed.supports_form() && !declared.is_some_and(ElicitationCapability::supports_form)
+            {
+                missing = missing.with_elicitation();
+            }
+            if needed.url.is_some() && declared.is_none_or(|declared| declared.url.is_none()) {
+                missing = missing.with_elicitation_url();
             }
         }
         for (id, settings) in required.extensions.iter().flatten() {
@@ -134,44 +133,49 @@ impl ClientCapabilities {
                 missing = missing.with_extension(id.clone(), settings.clone());
             }
         }
-        let none = missing.roots.is_none()
-            && missing.sampling.is_none()
-            && missing.elicitation.is_none()
-            && missing.extensions.is_none();
-        (!none).then_some(missing)
+        let any = missing.roots.is_some()
+            || missing.sampling.is_some()
+            || missing.elicitation.is_some()
+            || missing.extensions.is_some();
+        any.then_some(missing)
     }
 
-    /// Enable sampling capability
+    /// Declare the sampling capability.
     pub fn with_sampling(mut self) -> Self {
-        self.sampling = Some(SamplingCapability::default());
+        self.sampling.get_or_insert_default();
         self
     }
 
-    /// Enable elicitation capability.
+    /// Declare the sampling capability, with tools in sampling requests.
+    pub fn with_sampling_tools(mut self) -> Self {
+        self.sampling
+            .get_or_insert_default()
+            .tools
+            .get_or_insert_default();
+        self
+    }
+
+    /// Declare the elicitation capability, in form mode.
     pub fn with_elicitation(mut self) -> Self {
-        self.elicitation = Some(ElicitationCapability::default());
-        self
-    }
-
-    /// Enable form-based elicitation capability.
-    pub fn with_elicitation_form(mut self) -> Self {
         self.elicitation
-            .get_or_insert_with(ElicitationCapability::default)
-            .form = Some(HashMap::new());
+            .get_or_insert_default()
+            .form
+            .get_or_insert_default();
         self
     }
 
-    /// Enable URL-based elicitation capability.
+    /// Declare the elicitation capability, in URL mode.
     pub fn with_elicitation_url(mut self) -> Self {
         self.elicitation
-            .get_or_insert_with(ElicitationCapability::default)
-            .url = Some(HashMap::new());
+            .get_or_insert_default()
+            .url
+            .get_or_insert_default();
         self
     }
 }
 
 /// Capability describing the client's support for filesystem roots.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RootsCapability {
     /// Whether the client supports notifications for changes to the roots list.
     #[serde(rename = "listChanged", skip_serializing_if = "Option::is_none")]
@@ -232,50 +236,62 @@ impl ServerCapabilities {
         self.extension(id).is_some()
     }
 
-    /// Enable experimental capabilities
-    pub fn with_experimental(mut self, experimental: HashMap<String, Value>) -> Self {
-        self.experimental = Some(experimental);
-        self
+    /// Declare the Tasks extension.
+    pub fn with_tasks(self) -> Self {
+        self.with_extension(TASKS_EXTENSION, Value::Object(Map::new()))
     }
 
-    /// Enable logging capability
+    /// Declare that the server sends log messages.
     pub fn with_logging(mut self) -> Self {
-        self.logging = Some(Value::Object(serde_json::Map::new()));
+        self.logging = Some(Value::Object(Map::new()));
         self
     }
 
-    /// Enable completions capability
+    /// Declare argument completion.
     pub fn with_completions(mut self) -> Self {
-        self.completions = Some(Value::Object(serde_json::Map::new()));
+        self.completions = Some(Value::Object(Map::new()));
         self
     }
 
-    /// Enable prompts capability with optional list_changed support
-    pub fn with_prompts(mut self, list_changed: Option<bool>) -> Self {
-        self.prompts = Some(PromptsCapability {
-            list_changed,
-            _extra: Default::default(),
-        });
+    /// Declare prompts.
+    pub fn with_prompts(mut self) -> Self {
+        self.prompts.get_or_insert_default();
         self
     }
 
-    /// Enable resources capability with optional subscribe and list_changed
-    /// support
-    pub fn with_resources(mut self, subscribe: Option<bool>, list_changed: Option<bool>) -> Self {
-        self.resources = Some(ResourcesCapability {
-            subscribe,
-            list_changed,
-            _extra: Default::default(),
-        });
+    /// Declare prompts, with notifications when the list changes.
+    pub fn with_prompts_list_changed(mut self) -> Self {
+        self.prompts.get_or_insert_default().list_changed = Some(true);
         self
     }
 
-    /// Enable tools capability with optional list_changed support
-    pub fn with_tools(mut self, list_changed: Option<bool>) -> Self {
-        self.tools = Some(ToolsCapability {
-            list_changed,
-            _extra: Default::default(),
-        });
+    /// Declare resources.
+    pub fn with_resources(mut self) -> Self {
+        self.resources.get_or_insert_default();
+        self
+    }
+
+    /// Declare resources, with notifications when the list changes.
+    pub fn with_resources_list_changed(mut self) -> Self {
+        self.resources.get_or_insert_default().list_changed = Some(true);
+        self
+    }
+
+    /// Declare resources, with subscriptions to the updates of one resource.
+    pub fn with_resources_subscribe(mut self) -> Self {
+        self.resources.get_or_insert_default().subscribe = Some(true);
+        self
+    }
+
+    /// Declare tools.
+    pub fn with_tools(mut self) -> Self {
+        self.tools.get_or_insert_default();
+        self
+    }
+
+    /// Declare tools, with notifications when the list changes.
+    pub fn with_tools_list_changed(mut self) -> Self {
+        self.tools.get_or_insert_default().list_changed = Some(true);
         self
     }
 }
@@ -310,8 +326,16 @@ pub struct ElicitationCapability {
     pub _extra: HashMap<String, Value>,
 }
 
+impl ElicitationCapability {
+    /// Return whether the client supports form mode. A client that names no
+    /// mode supports it.
+    fn supports_form(&self) -> bool {
+        self.form.is_some() || self.url.is_none()
+    }
+}
+
 /// Capability describing the server's prompt support.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PromptsCapability {
     /// Whether this server supports notifications for changes to the prompt
     /// list.
@@ -323,7 +347,7 @@ pub struct PromptsCapability {
 }
 
 /// Capability describing the server's resource support.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ResourcesCapability {
     /// Whether this server supports subscribing to resource updates.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -338,7 +362,7 @@ pub struct ResourcesCapability {
 }
 
 /// Capability describing the server's tool support.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ToolsCapability {
     /// Whether this server supports notifications for changes to the tool list.
     #[serde(rename = "listChanged", skip_serializing_if = "Option::is_none")]
@@ -404,5 +428,42 @@ mod tests {
         let caps = ClientCapabilities::default().with_elicitation();
         let json = serde_json::to_value(&caps).unwrap();
         assert!(json["elicitation"].is_object());
+    }
+
+    #[test]
+    fn missing_capabilities_go_down_to_modes_and_sampling_tools() {
+        let none = ClientCapabilities::default;
+        let encoded = |missing: Option<ClientCapabilities>| serde_json::to_value(missing).unwrap();
+        let bare: ClientCapabilities = serde_json::from_value(json!({"elicitation": {}})).unwrap();
+        assert!(bare.missing(&none().with_elicitation()).is_none());
+        assert_eq!(
+            encoded(bare.missing(&none().with_elicitation().with_elicitation_url())),
+            json!({"elicitation": {"url": {}}})
+        );
+        assert_eq!(
+            encoded(
+                none()
+                    .with_elicitation_url()
+                    .missing(&none().with_elicitation())
+            ),
+            json!({"elicitation": {"form": {}}})
+        );
+        assert_eq!(
+            encoded(
+                none()
+                    .with_sampling()
+                    .missing(&none().with_sampling_tools())
+            ),
+            json!({"sampling": {"tools": {}}})
+        );
+        let all = none()
+            .with_roots()
+            .union(&bare)
+            .union(&none().with_sampling_tools());
+        assert!(
+            all.missing(&none().with_roots().with_elicitation())
+                .is_none()
+        );
+        assert!(all.missing(&none().with_sampling_tools()).is_none());
     }
 }

@@ -33,9 +33,7 @@ pub fn params_object(params: RequestParams) -> Result<serde_json::Map<String, Va
 }
 
 /// Split a params object into the `_meta` and the other params of a request.
-///
-/// A `_meta` value that is not valid request metadata is dropped, as the
-/// encoding of a typed request drops it.
+/// A `_meta` value that is not valid request metadata is dropped.
 pub fn request_params(mut object: serde_json::Map<String, Value>) -> Option<RequestParams> {
     let meta = object
         .remove("_meta")
@@ -170,26 +168,32 @@ pub fn jsonrpc_response_in<T>(era: Era, id: RequestId, result: Result<T>) -> JSO
 where
     T: serde::Serialize,
 {
-    match result {
-        Ok(value) => {
-            let json_value = serde_json::to_value(value).unwrap_or(serde_json::json!({}));
-            JSONRPCResponse::Result(JSONRPCResultResponse {
-                jsonrpc: JSONRPC_VERSION.to_string(),
-                id,
-                result: schema::JSONRPCResult {
-                    _meta: None,
-                    other: match json_value {
-                        Value::Object(map) => map,
-                        other => serde_json::Map::from_iter([("result".to_string(), other)]),
-                    },
-                },
-            })
-        }
+    match result.and_then(|value| result_object(serde_json::to_value(value)?)) {
+        Ok(other) => JSONRPCResponse::Result(JSONRPCResultResponse {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id,
+            result: schema::JSONRPCResult { _meta: None, other },
+        }),
         Err(error) => JSONRPCResponse::Error(JSONRPCErrorResponse {
             jsonrpc: JSONRPC_VERSION.to_string(),
             id: Some(id),
             error: error_object(era, &error),
         }),
+    }
+}
+
+/// Return the object of a result.
+///
+/// # Errors
+///
+/// Returns an internal error for any other JSON value: a handler returned
+/// something that no JSON-RPC result can carry.
+pub fn result_object(result: Value) -> Result<serde_json::Map<String, Value>> {
+    match result {
+        Value::Object(object) => Ok(object),
+        other => Err(Error::InternalError(format!(
+            "a result must be a JSON object, not {other}"
+        ))),
     }
 }
 
@@ -202,7 +206,7 @@ pub fn error_object(era: Era, error: &Error) -> ErrorObject {
     let (code, message, data) = match error {
         Error::ResourceNotFound { uri } => (
             match era {
-                Era::Legacy => RESOURCE_NOT_FOUND,
+                Era::Legacy => legacy::RESOURCE_NOT_FOUND,
                 Era::Modern => INVALID_PARAMS,
             },
             "Resource not found".to_string(),
@@ -259,16 +263,6 @@ pub fn error_object(era: Era, error: &Error) -> ErrorObject {
         Error::GroupInactive { group, parent } => (
             INVALID_PARAMS,
             format!("Group '{group}' requires active parent '{parent}'"),
-            None,
-        ),
-        Error::JsonParse { message } => (
-            PARSE_ERROR,
-            format!("JSON serialization error: {message}"),
-            None,
-        ),
-        Error::InvalidMessageFormat { message } => (
-            PARSE_ERROR,
-            format!("Invalid message format: {message}"),
             None,
         ),
         _ => (INTERNAL_ERROR, error.to_string(), None),

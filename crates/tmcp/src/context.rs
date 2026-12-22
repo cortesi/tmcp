@@ -861,7 +861,7 @@ impl ServerCtx {
             }
             ClientPeer::InProcess(client) => {
                 let response = client.dispatch(request_body(&request)?, timeout).await?;
-                RequestHandler::decode_response(request.method(), response)
+                RequestHandler::decode_response(request.method(), false, response)
             }
         }
     }
@@ -884,9 +884,9 @@ impl ServerCtx {
             _ => return Err(Error::RequiresLegacy(method.to_owned())),
         };
         let Some(held) = &self.held else {
-            return Err(Error::RequiresLegacy(format!(
-                "{method} outside tools/call, prompts/get, and resources/read"
-            )));
+            return Err(Error::InputNotAllowed {
+                method: method.to_owned(),
+            });
         };
         self.require_client_capability(&input.required_capabilities())?;
         let answer = held.ask(input);
@@ -922,7 +922,7 @@ impl ServerCtx {
     /// deadline of the request passes ([`Error::Timeout`]). The cancellation
     /// notice does not use the bounded notification queue, so a full queue
     /// does not drop it. When the connection ends, the request fails with
-    /// [`Error::TransportDisconnected`].
+    /// [`Error::ConnectionClosed`].
     ///
     /// The cancellation of the current request does not cancel the custom
     /// request. Select on [`Self::cancelled`] for that.
@@ -953,7 +953,7 @@ impl ServerCtx {
         if let schema::JSONRPCResponse::Result(result) = &response {
             check_payload(&method, &result.result, payload_limit)?;
         }
-        RequestHandler::decode_response(&method, response)
+        RequestHandler::decode_response(&method, false, response)
     }
 
     /// Handle a response from the client
@@ -1039,7 +1039,7 @@ impl ServerCtx {
 fn notification_send_error<T>(err: &TrySendError<T>) -> Error {
     match err {
         TrySendError::Full(_) => Error::Transport("Notification queue full".into()),
-        TrySendError::Closed(_) => Error::TransportDisconnected,
+        TrySendError::Closed(_) => Error::ConnectionClosed,
     }
 }
 

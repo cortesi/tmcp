@@ -135,7 +135,7 @@ impl ServerHandler for TimeoutTestConnection {
             }
             _ => Err(Error::ToolNotFound(name)),
         };
-        result.map(schema::CallToolResponse::result)
+        result.map(schema::CallToolResponse::Result)
     }
 }
 

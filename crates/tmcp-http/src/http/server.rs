@@ -295,10 +295,7 @@ impl Transport for SessionTransport {
     }
 
     fn framed(mut self: Box<Self>) -> Result<Box<dyn TransportStream>> {
-        let incoming_rx = self
-            .incoming_rx
-            .take()
-            .ok_or(Error::TransportDisconnected)?;
+        let incoming_rx = self.incoming_rx.take().ok_or(Error::ConnectionClosed)?;
         Ok(Box::new(SessionTransportStream {
             incoming_rx,
             routes: self.routes.clone(),
@@ -567,13 +564,8 @@ fn initialize_response_version(message: &JSONRPCMessage) -> Option<ProtocolVersi
     let JSONRPCMessage::Response(JSONRPCResponse::Result(response)) = message else {
         return None;
     };
-    response
-        .result
-        .other
-        .get("protocolVersion")?
-        .as_str()?
-        .parse()
-        .ok()
+    let version = response.result.other.get("protocolVersion")?.as_str()?;
+    Some(version.into())
 }
 
 // HTTP handlers
@@ -588,9 +580,6 @@ async fn handle_post(State(state): State<HttpServerState>, request: Request) -> 
         return *response;
     }
     if let Err(response) = validate_json_content_type(&headers) {
-        return *response;
-    }
-    if let Err(response) = validate_protocol_version(&headers, None) {
         return *response;
     }
 
@@ -614,7 +603,6 @@ async fn handle_post(State(state): State<HttpServerState>, request: Request) -> 
     // statelessly on the shared endpoint.
     if session_header.is_none()
         && let JSONRPCMessage::Request(request) = &message
-        && request.request.method != "initialize"
         && let Some(routed) = state.endpoint.route(request)
     {
         let principal = auth_subject(&extensions);
@@ -829,9 +817,6 @@ async fn handle_get(State(state): State<HttpServerState>, request: Request) -> R
     let extensions = parts.extensions;
 
     if let Err(response) = validate_origin(&headers, &state.cors) {
-        return *response;
-    }
-    if let Err(response) = validate_protocol_version(&headers, None) {
         return *response;
     }
 

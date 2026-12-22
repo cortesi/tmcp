@@ -208,7 +208,7 @@ async fn update_negotiated_protocol_version(
         .other
         .get("protocolVersion")
         .and_then(|value| value.as_str())
-        .and_then(|value| value.parse::<ProtocolVersion>().ok())
+        .map(ProtocolVersion::from)
     else {
         return;
     };
@@ -239,9 +239,8 @@ fn requested_protocol_version(message: &JSONRPCMessage) -> Option<ProtocolVersio
         .as_ref()?
         .other
         .get("protocolVersion")?
-        .as_str()?
-        .parse()
-        .ok()
+        .as_str()
+        .map(ProtocolVersion::from)
 }
 
 /// Parse a JSON-RPC response and forward it over the channel.
@@ -838,8 +837,8 @@ impl Transport for HttpClientTransport {
     }
 
     fn framed(mut self: Box<Self>) -> Result<Box<dyn TransportStream>> {
-        let sender = self.sender.take().ok_or(Error::TransportDisconnected)?;
-        let receiver = self.receiver.take().ok_or(Error::TransportDisconnected)?;
+        let sender = self.sender.take().ok_or(Error::ConnectionClosed)?;
+        let receiver = self.receiver.take().ok_or(Error::ConnectionClosed)?;
 
         let ctx = OutboundContext {
             client: self.client.clone(),
@@ -957,7 +956,7 @@ async fn outbound_post_request(
         if let Some(name) = mirrored_name(request) {
             headers.insert("Mcp-Name", header_value(&encode_header_value(&name))?);
         }
-        for (name, value) in ctx.catalog.headers(request) {
+        for (name, value) in ctx.catalog.headers(request)? {
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| Error::Protocol(format!("invalid header name `{name}`")))?;
             headers.insert(name, header_value(&value)?);

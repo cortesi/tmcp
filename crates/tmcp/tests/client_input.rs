@@ -3,7 +3,7 @@
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, time::Duration};
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use serde_json::{Value, json};
@@ -12,9 +12,8 @@ mod tests {
         ServerHandle, ServerHandler,
         schema::{
             CallToolResponse, CallToolResult, ClientCapabilities, CreateMessageParams,
-            CreateMessageResult, ElicitRequestFormParams, ElicitRequestParams, ElicitResult,
-            ElicitSchema, ElicitValue, InputRequiredResult, ListRootsResult, ProtocolVersion,
-            ServerDescription, SupportedProtocolVersions,
+            CreateMessageResult, ElicitRequestParams, ElicitResult, ElicitSchema, ElicitValue,
+            InputRequiredResult, ListRootsResult, ServerDescription, SupportedProtocolVersions,
         },
         testutils::{WireConnection, make_duplex_pair},
     };
@@ -22,17 +21,7 @@ mod tests {
 
     /// A form that asks for a name.
     fn name_form() -> ElicitRequestParams {
-        ElicitRequestParams::Form(ElicitRequestFormParams {
-            mode: None,
-            message: "What is your name?".to_owned(),
-            requested_schema: ElicitSchema {
-                schema: None,
-                schema_type: "object".to_owned(),
-                properties: HashMap::new(),
-                required: None,
-            },
-            _meta: None,
-        })
+        ElicitRequestParams::form("What is your name?", ElicitSchema::new())
     }
 
     /// Return the name in an elicitation result.
@@ -56,7 +45,7 @@ mod tests {
     #[async_trait]
     impl ServerHandler for AskingServer {
         async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
-            Ok(ServerDescription::new("asking-server").with_tools(None))
+            Ok(ServerDescription::new("asking-server").with_tools())
         }
 
         async fn call_tool(
@@ -89,9 +78,9 @@ mod tests {
                         format!("Hi, {} ({state})", name_of(&answer))
                     }
                     None => {
-                        return Err(InputRequiredResult::new(None, None)
-                            .with_elicit("name", name_form())
-                            .with_state("step-1")
+                        return Err(InputRequiredResult::new()
+                            .elicit("name", name_form())
+                            .with_state(&"step-1")?
                             .into());
                     }
                 },
@@ -110,7 +99,7 @@ mod tests {
                 }
                 other => return Err(Error::ToolNotFound(other.to_owned())),
             };
-            Ok(CallToolResponse::result(
+            Ok(CallToolResponse::Result(
                 CallToolResult::new().with_text_content(text),
             ))
         }
@@ -152,12 +141,6 @@ mod tests {
         }
     }
 
-    /// The dual-era version set.
-    fn dual() -> SupportedProtocolVersions {
-        SupportedProtocolVersions::new([ProtocolVersion::V2026_07_28, ProtocolVersion::V2025_11_25])
-            .unwrap()
-    }
-
     /// The capabilities of a client that answers every input request.
     fn all_input() -> ClientCapabilities {
         ClientCapabilities::default()
@@ -171,7 +154,7 @@ mod tests {
     async fn connect(versions: SupportedProtocolVersions) -> (Client<Answering>, ServerHandle) {
         let (server_reader, server_writer, client_reader, client_writer) = make_duplex_pair();
         let server = ServerHandle::from_stream(
-            Server::new(|| AskingServer { dropped: None }).with_protocol_versions(dual()),
+            Server::new(|| AskingServer { dropped: None }),
             server_reader,
             server_writer,
         )
@@ -190,7 +173,10 @@ mod tests {
 
     #[tokio::test]
     async fn held_handlers_work_in_both_eras() {
-        for versions in [dual(), SupportedProtocolVersions::legacy_only()] {
+        for versions in [
+            SupportedProtocolVersions::default(),
+            SupportedProtocolVersions::legacy_only(),
+        ] {
             let (client, _server) = connect(versions).await;
             let greeting = client.call_tool("greet", json!({})).await.expect("greet");
             assert_eq!(greeting.text(), Some("Hello, octocat"));
@@ -204,24 +190,24 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_input_works_in_both_eras() {
-        for versions in [dual(), SupportedProtocolVersions::legacy_only()] {
+        for versions in [
+            SupportedProtocolVersions::default(),
+            SupportedProtocolVersions::legacy_only(),
+        ] {
             let (client, _server) = connect(versions).await;
             let result = client
                 .call_tool("explicit", json!({}))
                 .await
                 .expect("explicit");
-            assert_eq!(result.text(), Some("Hi, octocat (step-1)"));
+            assert_eq!(result.text(), Some("Hi, octocat (\"step-1\")"));
         }
     }
 
     /// Start a modern wire connection to an asking server.
     async fn wire(dropped: Option<mpsc::UnboundedSender<String>>) -> WireConnection {
-        WireConnection::start_server(
-            Server::new(move || AskingServer {
-                dropped: dropped.clone(),
-            })
-            .with_protocol_versions(dual()),
-        )
+        WireConnection::start_server(Server::new(move || AskingServer {
+            dropped: dropped.clone(),
+        }))
         .await
         .expect("start server")
     }

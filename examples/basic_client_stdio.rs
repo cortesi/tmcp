@@ -39,11 +39,11 @@ async fn main() -> Result<()> {
     info!("Spawning basic_server in stdio mode...");
     let tmcp::SpawnedServer {
         mut process,
-        server_info: init_result,
+        server,
     } = client.connect_process(cmd).await?;
 
     // Get server info from initialization result
-    if let Some(server_info) = &init_result.server_info {
+    if let Some(server_info) = &server.server_info {
         info!(
             "Connected to server: {} v{}",
             server_info.name, server_info.version

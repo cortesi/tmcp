@@ -139,7 +139,7 @@ mod tests {
                         .ok_or_else(|| tmcp::Error::RequiresLegacy("ping".to_owned()))?
                         .ping()
                         .await?;
-                    Ok(CallToolResponse::result(
+                    Ok(CallToolResponse::Result(
                         CallToolResult::new().with_text_content("Client pinged"),
                     ))
                 }
@@ -147,7 +147,7 @@ mod tests {
                 "query_client_roots" => {
                     let ctx = context.clone();
                     let roots = ctx.list_roots().await?;
-                    Ok(CallToolResponse::result(
+                    Ok(CallToolResponse::Result(
                         CallToolResult::new()
                             .with_text_content(format!("Found {} client roots", roots.roots.len())),
                     ))
@@ -168,7 +168,7 @@ mod tests {
                             _ => None,
                         })
                         .unwrap_or_else(|| "Non-text response".to_string());
-                    Ok(CallToolResponse::result(
+                    Ok(CallToolResponse::Result(
                         CallToolResult::new().with_text_content(text),
                     ))
                 }

@@ -44,15 +44,17 @@ impl StateBinding {
 }
 
 /// Return the digest of the params of a request, without the fields that a
-/// retry adds or changes.
-pub fn params_digest(params: Option<&Map<String, Value>>) -> String {
+/// retry adds or changes. The order of the keys makes no difference.
+fn params_digest(params: Option<&Map<String, Value>>) -> String {
     let mut params = params.cloned().unwrap_or_default();
     params.remove("_meta");
     params.remove("inputResponses");
     params.remove("requestState");
-    // A `Map` without `preserve_order` keeps its keys sorted, so the encoding
-    // is canonical.
-    let encoded = serde_json::to_vec(&Value::Object(params)).expect("JSON values encode");
+    let mut params = Value::Object(params);
+    // A `Map` keeps the wire order when some crate of the build enables
+    // `serde_json/preserve_order`.
+    params.sort_all_objects();
+    let encoded = serde_json::to_vec(&params).expect("JSON values encode");
     Sha256::digest(encoded)
         .iter()
         .map(|byte| format!("{byte:02x}"))

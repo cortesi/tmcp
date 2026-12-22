@@ -37,6 +37,11 @@ impl InputRequest {
                 ElicitRequestParams::Url(_) => ClientCapabilities::default().with_elicitation_url(),
                 ElicitRequestParams::Form(_) => ClientCapabilities::default().with_elicitation(),
             },
+            Self::CreateMessage(params)
+                if params.tools.is_some() || params.tool_choice.is_some() =>
+            {
+                ClientCapabilities::default().with_sampling_tools()
+            }
             Self::CreateMessage(_) => ClientCapabilities::default().with_sampling(),
             Self::ListRoots(_) => ClientCapabilities::default().with_roots(),
         }
@@ -174,79 +179,77 @@ impl InputResponses {
     }
 }
 
+/// The `resultType` of an input-required result.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum InputRequiredType {
+    /// The only value.
+    #[default]
+    InputRequired,
+}
+
 /// An interim result: the server needs client input before it can finish the
 /// request. The client fulfils the requests and retries the original request
 /// with the answers and the exact request state.
 #[with_open_meta]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InputRequiredResult {
-    /// Always `input_required`.
-    #[serde(rename = "resultType", default = "input_required")]
-    pub result_type: ResultType,
+    /// The discriminator of the result.
+    #[serde(rename = "resultType", default)]
+    result_type: InputRequiredType,
     /// The requests that the client must fulfil before the retry.
-    #[serde(rename = "inputRequests", skip_serializing_if = "Option::is_none")]
-    pub input_requests: Option<InputRequests>,
+    #[serde(
+        rename = "inputRequests",
+        default,
+        skip_serializing_if = "InputRequests::is_empty"
+    )]
+    pub input_requests: InputRequests,
     /// Opaque state that the client echoes on the retry.
     #[serde(rename = "requestState", skip_serializing_if = "Option::is_none")]
     pub request_state: Option<String>,
 }
 
-/// The result type of an input-required result.
-fn input_required() -> ResultType {
-    ResultType::InputRequired
-}
-
 impl InputRequiredResult {
-    /// Create an input-required result with requests and request state.
-    pub fn new(input_requests: Option<InputRequests>, request_state: Option<String>) -> Self {
-        Self {
-            result_type: ResultType::InputRequired,
-            input_requests,
-            request_state,
-            _meta: None,
-            _extra: Default::default(),
-        }
+    /// Create an input-required result that asks for nothing yet.
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Ask the user for input under `key`.
-    pub fn with_elicit(mut self, key: impl Into<String>, params: ElicitRequestParams) -> Self {
+    pub fn elicit(mut self, key: impl Into<String>, params: ElicitRequestParams) -> Self {
         self.input_requests
-            .get_or_insert_with(InputRequests::default)
             .insert(key, InputRequest::Elicit(Box::new(params)));
         self
     }
 
     /// Ask the client to sample a model under `key`.
-    pub fn with_create_message(
-        mut self,
-        key: impl Into<String>,
-        params: CreateMessageParams,
-    ) -> Self {
+    pub fn create_message(mut self, key: impl Into<String>, params: CreateMessageParams) -> Self {
         self.input_requests
-            .get_or_insert_with(InputRequests::default)
             .insert(key, InputRequest::CreateMessage(Box::new(params)));
         self
     }
 
     /// Ask for the client's roots under `key`.
-    pub fn with_list_roots(mut self, key: impl Into<String>) -> Self {
+    pub fn list_roots(mut self, key: impl Into<String>) -> Self {
         self.input_requests
-            .get_or_insert_with(InputRequests::default)
             .insert(key, InputRequest::ListRoots(None));
         self
     }
 
-    /// Set the opaque state that the client echoes on the retry.
-    pub fn with_state(mut self, state: impl Into<String>) -> Self {
-        self.request_state = Some(state.into());
-        self
+    /// Set the state that the client echoes on the retry, as JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `state` cannot be serialized.
+    pub fn with_state(mut self, state: &impl Serialize) -> crate::Result<Self> {
+        self.request_state = Some(serde_json::to_string(state)?);
+        Ok(self)
     }
 
     /// Return the client capabilities that the requests need together.
     pub fn required_capabilities(&self) -> ClientCapabilities {
         self.input_requests
             .iter()
-            .flat_map(InputRequests::iter)
             .fold(ClientCapabilities::default(), |caps, (_, request)| {
                 caps.union(&request.required_capabilities())
             })
@@ -278,11 +281,35 @@ mod tests {
     }
 
     #[test]
-    fn input_required_result_carries_its_type() {
-        let result = InputRequiredResult::new(None, Some("state".to_owned()));
+    fn an_input_required_result_asks_for_every_kind_of_input() {
+        let schema = ElicitSchema::new().with_required("ok", BooleanSchema::new());
+        let result = InputRequiredResult::new()
+            .elicit("ask", ElicitRequestParams::form("ok?", schema))
+            .create_message("sample", CreateMessageParams::user_message("hi"))
+            .list_roots("roots")
+            .with_state(&json!({"step": 2}))
+            .unwrap();
+        let wire = serde_json::to_value(&result).unwrap();
+        assert_eq!(wire["resultType"], "input_required");
+        assert_eq!(wire["requestState"], r#"{"step":2}"#);
+        for (key, method) in [
+            ("ask", "elicitation/create"),
+            ("sample", "sampling/createMessage"),
+            ("roots", "roots/list"),
+        ] {
+            assert_eq!(wire["inputRequests"][key]["method"], method);
+        }
         assert_eq!(
-            serde_json::to_value(&result).unwrap(),
-            json!({"resultType": "input_required", "requestState": "state"})
+            serde_json::to_value(result.required_capabilities()).unwrap(),
+            json!({"elicitation": {"form": {}}, "sampling": {}, "roots": {}})
+        );
+    }
+
+    #[test]
+    fn another_result_type_is_not_an_input_required_result() {
+        assert!(
+            serde_json::from_value::<InputRequiredResult>(json!({"resultType": "complete"}))
+                .is_err()
         );
     }
 

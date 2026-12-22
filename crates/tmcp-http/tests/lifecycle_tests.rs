@@ -169,7 +169,8 @@ mod tests {
         let addr = http_server.bound_addr.clone().unwrap();
 
         // Connect first client
-        let mut client1 = Client::new("http-client-1", "1.0.0");
+        let mut client1 = Client::new("http-client-1", "1.0.0")
+            .with_protocol_versions(SupportedProtocolVersions::legacy_only());
         client1
             .connect_http(&format!("http://{addr}"))
             .await
@@ -188,7 +189,8 @@ mod tests {
         drop(addrs);
 
         // The second client establishes its own session and handler.
-        let mut client2 = Client::new("http-client-2", "1.0.0");
+        let mut client2 = Client::new("http-client-2", "1.0.0")
+            .with_protocol_versions(SupportedProtocolVersions::legacy_only());
         client2
             .connect_http(&format!("http://{addr}"))
             .await
@@ -314,7 +316,8 @@ mod tests {
             let http_server = server.serve_http("127.0.0.1:0").await.unwrap();
             let addr = http_server.bound_addr.clone().unwrap();
 
-            let mut client = Client::new("http-client", "1.0.0");
+            let mut client = Client::new("http-client", "1.0.0")
+                .with_protocol_versions(SupportedProtocolVersions::legacy_only());
             client
                 .connect_http(&format!("http://{addr}"))
                 .await

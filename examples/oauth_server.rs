@@ -62,7 +62,7 @@ impl ServerHandler for AppMcpServer {
     async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
         Ok(ServerDescription::new("app-mcp")
             .with_version("0.1.0")
-            .with_capabilities(ServerCapabilities::default().with_tools(Some(false)))
+            .with_capabilities(ServerCapabilities::default().with_tools())
             .with_instructions("Example MCP server with bearer-token auth."))
     }
 
@@ -95,7 +95,7 @@ impl ServerHandler for AppMcpServer {
             .get::<AuthInfo>()
             .expect("auth info present after bearer middleware");
 
-        Ok(CallToolResponse::result(
+        Ok(CallToolResponse::Result(
             CallToolResult::new()
                 .with_text_content(format!("ok — authenticated as {}", auth.subject)),
         ))

@@ -12,7 +12,7 @@ use std::{
 
 use futures::{SinkExt, StreamExt, future::try_join_all};
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Map, Value};
 #[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::{
@@ -34,10 +34,13 @@ use crate::{
     input::{Current, Event, HeldTable},
     jsonrpc::{
         create_jsonrpc_notification, jsonrpc_response_in, params_object, parse_typed_notification,
-        parse_typed_request,
+        parse_typed_request, result_object,
     },
     request_handler::RequestHandler,
-    schema::*,
+    schema::{
+        legacy::{InitializeResult, project_legacy_result},
+        *,
+    },
     subscriptions::{self, SubscriptionHub, SubscriptionSink},
     tasks::missing_tasks_extension,
     transport::{GenericDuplex, StdioTransport, StreamTransport, Transport},
@@ -95,8 +98,8 @@ impl Server {
     ///     async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
     ///         Ok(ServerDescription::new("my-server")
     ///             .with_version("1.0.0")
-    ///             .with_tools(None)
-    ///             .with_prompts(Some(true))
+    ///             .with_tools()
+    ///             .with_prompts_list_changed()
     ///             .with_instructions("A helpful MCP server"))
     ///     }
     /// }
@@ -500,13 +503,17 @@ impl ServerHandle {
                                     }
                                 }
                             }
-                            // A malformed line was consumed by the codec; answer
-                            // with a JSON-RPC parse error and keep the connection.
-                            Some(Err(Error::JsonParse { message })) => {
-                                warn!("Malformed JSON-RPC message: {}", message);
+                            // Answer a malformed request and keep the connection.
+                            Some(Err(Error::MalformedMessage(malformed))) => {
+                                warn!("Malformed JSON-RPC message: {malformed}");
+                                let Some(response) = malformed.response else {
+                                    continue;
+                                };
+                                let response =
+                                    JSONRPCMessage::Response(JSONRPCResponse::Error(*response));
                                 let mut sink = sink_tx.lock().await;
-                                if let Err(e) = sink.send(parse_error_response()).await {
-                                    error!("Error sending parse error response: {}", e);
+                                if let Err(e) = sink.send(response).await {
+                                    error!("Error answering a malformed message: {}", e);
                                     server_ctx.shutdown_requests();
                                     break;
                                 }
@@ -811,19 +818,6 @@ fn reinitialize_error_response(id: RequestId) -> JSONRPCMessage {
     }))
 }
 
-/// Build the JSON-RPC parse error response for a malformed message.
-fn parse_error_response() -> JSONRPCMessage {
-    JSONRPCMessage::Response(JSONRPCResponse::Error(JSONRPCErrorResponse {
-        jsonrpc: JSONRPC_VERSION.to_string(),
-        id: None,
-        error: ErrorObject {
-            code: PARSE_ERROR,
-            message: "Parse error".to_string(),
-            data: None,
-        },
-    }))
-}
-
 /// Check whether a notification may go to the client.
 ///
 /// A legacy connection gates each notification by the capabilities that the
@@ -1038,7 +1032,9 @@ impl ModernEndpoint {
         for param in tool_params.iter() {
             let header = headers.0.get(&param.name.to_ascii_lowercase());
             if !param.matches(header.map(String::as_str), arguments) {
-                let body = param.value_in(arguments);
+                let body = param
+                    .value_in(arguments)
+                    .map_err(|error| Error::HeaderMismatch(error.to_string()))?;
                 return Err(Error::HeaderMismatch(format!(
                     "{} header value {} does not match body value {}",
                     param.header_name(),
@@ -1314,12 +1310,12 @@ async fn initialize_session<H: ServerHandler + ?Sized>(
         .with_request_context(request_context);
     let description = connection.describe(&ctx).await?;
     connection.on_legacy_initialize(&ctx).await?;
-    let result = description.to_initialize_result(negotiated.clone());
+    let result = InitializeResult::new(description, negotiated.clone());
     let session = LegacySession {
         protocol_version: negotiated,
         client_capabilities: capabilities,
         client_info,
-        server_capabilities: description.capabilities,
+        server_capabilities: result.capabilities.clone(),
         log_level: StdMutex::new(None),
     };
     Ok((result, session))
@@ -1331,21 +1327,13 @@ async fn discover<H: ServerHandler + ?Sized>(
     context: &ServerCtx,
     versions: &SupportedProtocolVersions,
 ) -> Result<Value> {
-    let description = connection.describe(context).await?;
-    let modern = versions
-        .of_era(Era::Modern)
-        .map(|versions| versions.as_slice().to_vec())
-        .unwrap_or_default();
-    let mut result = serde_json::to_value(description.to_discover_result(modern))?;
-    if let Some(server_info) = &description.server_info
-        && let Some(object) = result.as_object_mut()
-    {
-        object.insert(
-            "_meta".to_owned(),
-            serde_json::json!({ META_SERVER_INFO: server_info }),
-        );
+    let mut description = connection.describe(context).await?;
+    let server_info = description.server_info.take();
+    let mut result = DiscoverResult::new(description, versions);
+    if let Some(server_info) = server_info {
+        result = result.with_meta_entry(META_SERVER_INFO, serde_json::to_value(server_info)?);
     }
-    Ok(result)
+    Ok(serde_json::to_value(result)?)
 }
 
 /// Turn the outcome of a handler into the wire result of `method` in `era`.
@@ -1358,24 +1346,24 @@ fn finish_result(
     result: Result<Value>,
     server_info: Option<&Implementation>,
     cache: CacheHints,
-) -> Result<Value> {
-    let mut value = match result {
+) -> Result<Map<String, Value>> {
+    let value = match result {
         Err(Error::InputRequired(input)) => {
-            if era == Era::Modern && era::accepts_input_required(method) {
-                serde_json::to_value(*input)?
-            } else {
-                return Err(Error::InternalError(format!(
-                    "{method} cannot ask for client input in a {era:?} request"
-                )));
+            if era == Era::Legacy || !era::accepts_input_required(method) {
+                return Err(Error::InputNotAllowed {
+                    method: method.to_owned(),
+                });
             }
+            serde_json::to_value(*input)?
         }
         other => other?,
     };
+    let mut object = result_object(value)?;
     match era {
-        Era::Modern => project_modern_result(method, &mut value, server_info, cache),
-        Era::Legacy => project_legacy_result(method, &mut value),
+        Era::Modern => project_modern_result(method, &mut object, server_info, cache),
+        Era::Legacy => project_legacy_result(method, &mut object),
     }
-    Ok(value)
+    Ok(object)
 }
 
 /// Parse one request, dispatch it to the handler with the request context
@@ -1459,7 +1447,7 @@ fn require_tasks_extension(context: &ServerCtx) -> Result<()> {
 /// request, or a modern one whose client did not declare the Tasks
 /// extension. A server must never send a task to such a client.
 fn refuse_unwanted_task(context: &ServerCtx, result: Value) -> Result<Value> {
-    if ResultType::of(&result) == ResultType::Task && !context.accepts_tasks() {
+    if matches!(ResultType::of(&result), Ok(ResultType::Task)) && !context.accepts_tasks() {
         return Err(missing_tasks_extension());
     }
     Ok(result)
@@ -1529,7 +1517,7 @@ async fn custom_request<H: ServerHandler + ?Sized>(
     connection: &H,
     context: &ServerCtx,
     method: &str,
-    params: Option<serde_json::Map<String, serde_json::Value>>,
+    params: Option<Map<String, Value>>,
 ) -> Result<Value> {
     if let Some(params) = &params {
         custom::check_payload(method, params, connection.custom_request_limit())?;
@@ -1556,7 +1544,7 @@ pub async fn handle_custom_request<H>(
     handler: &H,
     context: &ServerCtx,
     method: &str,
-    params: Option<serde_json::Map<String, serde_json::Value>>,
+    params: Option<Map<String, Value>>,
 ) -> Result<Value>
 where
     H: ServerHandler + ?Sized,
@@ -1634,10 +1622,10 @@ async fn held_round(
         }
         Event::Asks(requests) => {
             let state = table.park(&held, binding)?;
-            Ok(serde_json::to_value(InputRequiredResult::new(
-                Some(requests),
-                Some(state),
-            ))?)
+            let mut result = InputRequiredResult::new();
+            result.input_requests = requests;
+            result.request_state = Some(state);
+            Ok(serde_json::to_value(result)?)
         }
     }
 }
@@ -1660,24 +1648,20 @@ async fn legacy_rounds(
             .await
         {
             Err(Error::InputRequired(input)) => {
-                let asks = input
-                    .input_requests
-                    .iter()
-                    .flat_map(InputRequests::iter)
-                    .map(|(key, ask)| async move {
-                        let answer = match ask {
-                            InputRequest::Elicit(params) => {
-                                serde_json::to_value(context.elicit((**params).clone()).await?)
-                            }
-                            InputRequest::CreateMessage(params) => serde_json::to_value(
-                                context.create_message((**params).clone()).await?,
-                            ),
-                            InputRequest::ListRoots(_) => {
-                                serde_json::to_value(context.list_roots().await?)
-                            }
-                        }?;
-                        Ok::<_, Error>((key.clone(), answer))
-                    });
+                let asks = input.input_requests.iter().map(|(key, ask)| async move {
+                    let answer = match ask {
+                        InputRequest::Elicit(params) => {
+                            serde_json::to_value(context.elicit((**params).clone()).await?)
+                        }
+                        InputRequest::CreateMessage(params) => {
+                            serde_json::to_value(context.create_message((**params).clone()).await?)
+                        }
+                        InputRequest::ListRoots(_) => {
+                            serde_json::to_value(context.list_roots().await?)
+                        }
+                    }?;
+                    Ok::<_, Error>((key.clone(), answer))
+                });
                 let answers = try_join_all(asks).await?;
                 let responses = InputResponses(answers.into_iter().collect());
                 round_context = context.with_input(Some(responses), input.request_state.clone());
@@ -1754,7 +1738,7 @@ where
         .await
         .and_then(|(result, _)| serde_json::to_value(result).map_err(Into::into)),
         ClientRequest::Discover { .. } => {
-            discover(handler, &context, &SupportedProtocolVersions::modern_only()).await
+            discover(handler, &context, &SupportedProtocolVersions::default()).await
         }
         request => handler.handle_request(&context, request).await,
     };
@@ -1764,7 +1748,11 @@ where
             request_id: request_id.to_string(),
         });
     }
-    RequestHandler::decode_response(method, jsonrpc_response_in(era, request_id, result))
+    RequestHandler::decode_response(
+        method,
+        context.accepts_tasks(),
+        jsonrpc_response_in(era, request_id, result),
+    )
 }
 
 /// Handle a notification using the Connection trait

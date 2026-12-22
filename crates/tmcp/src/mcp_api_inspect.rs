@@ -40,18 +40,13 @@ pub async fn inspect_server_with(
     // The receiver must stay alive for the whole inspection so handlers that
     // notify during initialize or listing do not fail on a closed channel.
     let (ctx, _notification_rx) = inspection_context();
-    let protocol_version = options.protocol_version;
     let ctx = ctx.with_request_context(RequestContext {
-        protocol_version: protocol_version.clone(),
+        protocol_version: options.protocol_version,
         client_capabilities: options.client_capabilities,
         client_info: Some(options.client_info),
         log_level: None,
     });
-    // The snapshot names the inspection's version, not one the framework
-    // would negotiate.
-    let mut server = handler.describe(&ctx).await?;
-    server.supported_versions = vec![protocol_version.clone()];
-    server.protocol_version = protocol_version;
+    let server = handler.describe(&ctx).await?;
     let tools = if server.capabilities.tools.is_some() {
         collect_tools(handler, &ctx).await?
     } else {

@@ -72,7 +72,7 @@ mod tests {
             // tool list-changed capability must be advertised.
             Ok(schema::ServerDescription::new("notifying-server")
                 .with_version("0.1.0")
-                .with_tools(Some(true)))
+                .with_tools_list_changed())
         }
     }
 
@@ -86,7 +86,7 @@ mod tests {
         let sent_notification = Arc::new(Mutex::new(false));
 
         // Create connected client and server.
-        let (mut client, server_handle) = connected_client_and_server_with_conn(
+        let (client, server_handle) = connected_client_and_server_with_conn(
             {
                 let sent_notification = sent_notification.clone();
                 move || NotifyingServer {
@@ -101,6 +101,8 @@ mod tests {
         .expect("Failed to connect client and server");
 
         // Initialize the connection to trigger on_connect.
+        let mut client =
+            client.with_protocol_versions(schema::SupportedProtocolVersions::legacy_only());
         client.init().await.expect("Failed to initialize");
 
         // Wait for the notification.

@@ -64,7 +64,7 @@ mod tests {
     #[async_trait]
     impl ServerHandler for CancellationServer {
         async fn describe(&self, _ctx: &ServerCtx) -> Result<schema::ServerDescription> {
-            Ok(schema::ServerDescription::new("cancellation-server").with_tools(Some(false)))
+            Ok(schema::ServerDescription::new("cancellation-server").with_tools())
         }
 
         async fn call_tool(
@@ -76,7 +76,7 @@ mod tests {
             ctx.cancelled().await;
             self.observed.notify_one();
             self.release.notified().await;
-            Ok(schema::CallToolResponse::result(
+            Ok(schema::CallToolResponse::Result(
                 schema::CallToolResult::new().with_text_content("cancelled"),
             ))
         }

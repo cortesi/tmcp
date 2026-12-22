@@ -106,10 +106,7 @@ pub fn expand_free_tool(attr: &TokenStream, input: &TokenStream) -> Result<Token
                         #defaults,
                     ) {
                         Ok(params) => params,
-                        Err(err) => {
-                            let result: ::tmcp::schema::CallToolResult = err.into();
-                            return Ok(::tmcp::schema::CallToolResponse::Result(result));
-                        }
+                        Err(err) => return err.into_result().map(::tmcp::schema::CallToolResponse::Result),
                     };
                 },
                 quote! { params, },
@@ -125,10 +122,7 @@ pub fn expand_free_tool(attr: &TokenStream, input: &TokenStream) -> Result<Token
                         #defaults,
                     ) {
                         Ok(params) => params,
-                        Err(err) => {
-                            let result: ::tmcp::schema::CallToolResult = err.into();
-                            return Ok(::tmcp::schema::CallToolResponse::Result(result));
-                        }
+                        Err(err) => return err.into_result().map(::tmcp::schema::CallToolResponse::Result),
                     };
                     let #struct_ident { #(#param_idents),* } = params;
                 },
@@ -158,17 +152,10 @@ pub fn expand_free_tool(attr: &TokenStream, input: &TokenStream) -> Result<Token
         },
         ToolReturnKind::ToolResult { .. } => quote! {
             #args_prelude
-            let result = #call_expr;
-            Ok(match result {
-                Ok(value) => {
-                    let result: ::tmcp::schema::CallToolResult = value.into();
-                    ::tmcp::schema::CallToolResponse::Result(result)
-                }
-                Err(err) => {
-                    let result: ::tmcp::schema::CallToolResult = err.into();
-                    ::tmcp::schema::CallToolResponse::Result(result)
-                }
-            })
+            #call_expr
+                .map(::std::convert::Into::<::tmcp::schema::CallToolResult>::into)
+                .or_else(::tmcp::ToolError::into_result)
+                .map(::tmcp::schema::CallToolResponse::Result)
         },
     };
 
@@ -245,10 +232,7 @@ fn generate_tool_call_arm(
                         #defaults,
                     ) {
                         Ok(params) => params,
-                        Err(err) => {
-                            let result: ::tmcp::schema::CallToolResult = err.into();
-                            return Ok(::tmcp::schema::CallToolResponse::Result(result));
-                        }
+                        Err(err) => return err.into_result().map(::tmcp::schema::CallToolResponse::Result),
                     };
                 },
                 quote! { #receiver.#method(#ctx_arg params).await },
@@ -265,10 +249,7 @@ fn generate_tool_call_arm(
                         #defaults,
                     ) {
                         Ok(params) => params,
-                        Err(err) => {
-                            let result: ::tmcp::schema::CallToolResult = err.into();
-                            return Ok(::tmcp::schema::CallToolResponse::Result(result));
-                        }
+                        Err(err) => return err.into_result().map(::tmcp::schema::CallToolResponse::Result),
                     };
                     let #struct_ident { #(#param_idents),* } = params;
                 },
@@ -292,17 +273,10 @@ fn generate_tool_call_arm(
         },
         ToolReturnKind::ToolResult { .. } => quote! {
             #args_prelude
-            let result = #call_expr;
-            Ok(match result {
-                Ok(value) => {
-                    let result: ::tmcp::schema::CallToolResult = value.into();
-                    ::tmcp::schema::CallToolResponse::Result(result)
-                }
-                Err(err) => {
-                    let result: ::tmcp::schema::CallToolResult = err.into();
-                    ::tmcp::schema::CallToolResponse::Result(result)
-                }
-            })
+            #call_expr
+                .map(::std::convert::Into::<::tmcp::schema::CallToolResult>::into)
+                .or_else(::tmcp::ToolError::into_result)
+                .map(::tmcp::schema::CallToolResponse::Result)
         },
     };
 

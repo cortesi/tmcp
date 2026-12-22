@@ -7,8 +7,8 @@ mod tests {
     use tmcp::{
         Arguments, Client, Result, Server, ServerCtx, ServerHandle, ServerHandler,
         schema::{
-            self, CallToolResponse, CallToolResult, ProtocolVersion, ServerDescription,
-            ServerNotification, SubscriptionFilter, SupportedProtocolVersions, subscription_id,
+            self, CallToolResponse, CallToolResult, ServerDescription, ServerNotification,
+            SubscriptionFilter, SupportedProtocolVersions, subscription_id,
         },
         testutils::{WireConnection, make_duplex_pair},
     };
@@ -24,8 +24,9 @@ mod tests {
     impl ServerHandler for ChangingServer {
         async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
             Ok(ServerDescription::new("changing-server")
-                .with_tools(Some(true))
-                .with_resources(Some(true), Some(true)))
+                .with_tools_list_changed()
+                .with_resources_subscribe()
+                .with_resources_list_changed())
         }
 
         async fn call_tool(
@@ -38,7 +39,7 @@ mod tests {
             ctx.notify(ServerNotification::resource_updated("file:///b"))?;
             ctx.notify(ServerNotification::resource_updated("file:///a"))?;
             ctx.notify(ServerNotification::tool_list_changed())?;
-            Ok(CallToolResponse::result(
+            Ok(CallToolResponse::Result(
                 CallToolResult::new().with_text_content("changed"),
             ))
         }
@@ -58,12 +59,6 @@ mod tests {
         }
     }
 
-    /// The dual-era version set.
-    fn dual() -> SupportedProtocolVersions {
-        SupportedProtocolVersions::new([ProtocolVersion::V2026_07_28, ProtocolVersion::V2025_11_25])
-            .unwrap()
-    }
-
     /// Connect a client of `versions` to a dual-era changing server.
     async fn connect(
         versions: SupportedProtocolVersions,
@@ -73,8 +68,7 @@ mod tests {
         let server = ServerHandle::from_stream(
             Server::new(move || ChangingServer {
                 followed: followed_tx.clone(),
-            })
-            .with_protocol_versions(dual()),
+            }),
             server_reader,
             server_writer,
         )
@@ -106,7 +100,10 @@ mod tests {
 
     #[tokio::test]
     async fn subscriptions_deliver_the_selected_changes_in_both_eras() {
-        for versions in [dual(), SupportedProtocolVersions::legacy_only()] {
+        for versions in [
+            SupportedProtocolVersions::default(),
+            SupportedProtocolVersions::legacy_only(),
+        ] {
             let (client, _server, mut followed) = connect(versions).await;
             let mut subscription = client.listen(filter()).await.expect("listen");
             assert_eq!(subscription.accepted().tools_list_changed, Some(true));
@@ -123,7 +120,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_a_modern_subscription_stops_following_its_resources() {
-        let (client, _server, mut followed) = connect(dual()).await;
+        let (client, _server, mut followed) = connect(SupportedProtocolVersions::default()).await;
         let subscription = client.listen(filter()).await.expect("listen");
         assert_eq!(followed.recv().await.unwrap(), ["file:///a"]);
         drop(subscription);
@@ -132,12 +129,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_acknowledgment_opens_the_wire_and_notifications_are_tagged() {
-        let mut conn = WireConnection::start_server(
-            Server::new(|| ChangingServer {
-                followed: mpsc::unbounded_channel().0,
-            })
-            .with_protocol_versions(dual()),
-        )
+        let mut conn = WireConnection::start_server(Server::new(|| ChangingServer {
+            followed: mpsc::unbounded_channel().0,
+        }))
         .await
         .expect("start server");
         let meta = json!({

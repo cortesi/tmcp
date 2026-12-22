@@ -31,7 +31,7 @@ mod tests {
         async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
             Ok(ServerDescription::new("oauth-server")
                 .with_version("0.1.0")
-                .with_capabilities(ServerCapabilities::default().with_tools(None)))
+                .with_capabilities(ServerCapabilities::default().with_tools()))
         }
 
         async fn list_tools(
@@ -58,7 +58,7 @@ mod tests {
             let mut scopes = auth.scopes.iter().cloned().collect::<Vec<_>>();
             scopes.sort();
 
-            Ok(CallToolResponse::result(
+            Ok(CallToolResponse::Result(
                 CallToolResult::new().with_text_content(format!(
                     "subject={};audiences={};scopes={}",
                     auth.subject,

@@ -3,6 +3,7 @@ use std::path::Path;
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
+    mem,
     process::Stdio,
     sync::Arc,
     time::Duration,
@@ -36,7 +37,7 @@ use crate::{
     request_handler::{
         ModernMeta, Pending, RequestHandler, TransportSink, error_from_response, timeout_millis,
     },
-    schema::*,
+    schema::{legacy::InitializeResult, *},
     subscriptions::{self, Subscription, SubscriptionRegistry},
     transport::{
         GenericDuplex, StdioTransport, StreamTransport, TcpClientTransport, Transport,
@@ -92,8 +93,8 @@ where
     /// Background task driving the inbound message loop for the active
     /// connection.
     message_handler: Option<AbortOnDrop>,
-    /// The description of the server, after `init`.
-    server: Option<ServerDescription>,
+    /// What the client learned from the server, after `init`.
+    established: Option<Established>,
     /// How long the `server/discover` probe of `init` waits for an answer.
     discovery_timeout: Duration,
     /// The subscriptions of the client.
@@ -129,17 +130,29 @@ pub struct SpawnedServer {
     ///
     /// Use this to manage the process lifecycle (wait, kill, check status).
     pub process: Child,
-    /// The description of the server: its era, protocol version, name,
-    /// version, and capabilities.
-    pub server_info: ServerDescription,
+    /// The description of the server: its software, capabilities, and
+    /// instructions.
+    pub server: ServerDescription,
+}
+
+/// What a client learns from the server when it establishes the protocol of a
+/// connection.
+struct Established {
+    /// The description of the server.
+    server: ServerDescription,
+    /// The protocol version of the connection.
+    version: ProtocolVersion,
+    /// The versions that the server supports, as far as the client knows.
+    supported: Vec<ProtocolVersion>,
 }
 
 /// The outcome of a `server/discover` probe.
 enum Probe {
-    /// A modern server that shares the probed version.
-    Modern(Box<ServerDescription>),
-    /// A modern server that shares another version: probe again with it.
-    Retry(ProtocolVersion),
+    /// A modern server that supports the probed version.
+    Modern(Box<DiscoverResult>),
+    /// A modern server that refuses the probed version, with the versions
+    /// that it supports.
+    Refused(Vec<ProtocolVersion>),
     /// No modern answer: the server is legacy.
     Legacy(Error),
     /// A failure that no fallback repairs.
@@ -187,7 +200,7 @@ impl Client<()> {
             protocol_versions: SupportedProtocolVersions::default(),
             on_connect_called: false,
             message_handler: None,
-            server: None,
+            established: None,
             discovery_timeout: DEFAULT_DISCOVERY_TIMEOUT,
             subscriptions: Arc::default(),
         }
@@ -223,7 +236,7 @@ impl Client<()> {
             protocol_versions: self.protocol_versions,
             on_connect_called: self.on_connect_called,
             message_handler: self.message_handler,
-            server: self.server,
+            established: self.established,
             discovery_timeout: self.discovery_timeout,
             subscriptions: self.subscriptions,
         }
@@ -270,12 +283,30 @@ where
 
     /// Return the description of the server, after [`Self::init`].
     pub fn server(&self) -> Option<&ServerDescription> {
-        self.server.as_ref()
+        self.established
+            .as_ref()
+            .map(|established| &established.server)
+    }
+
+    /// Return the protocol version of the connection, after [`Self::init`].
+    pub fn protocol_version(&self) -> Option<&ProtocolVersion> {
+        self.established
+            .as_ref()
+            .map(|established| &established.version)
+    }
+
+    /// Return the protocol versions that the server supports, after
+    /// [`Self::init`]. A legacy server names only the version of the
+    /// connection. Before `init` there are none.
+    pub fn supported_versions(&self) -> &[ProtocolVersion] {
+        self.established
+            .as_ref()
+            .map_or(&[], |established| &established.supported)
     }
 
     /// Return the era of the connection, after [`Self::init`].
     pub fn era(&self) -> Option<Era> {
-        self.server.as_ref().map(ServerDescription::era)
+        self.protocol_version().map(ProtocolVersion::era)
     }
 
     /// Connect using the provided transport, without the initialization
@@ -283,7 +314,7 @@ where
     pub async fn connect(&mut self, mut transport: Box<dyn Transport>) -> Result<()> {
         self.context = None;
         self.on_connect_called = false;
-        self.server = None;
+        self.established = None;
         self.request_handler.set_modern(None);
         transport.connect().await?;
         let stream = transport.framed()?;
@@ -297,7 +328,7 @@ where
 
     /// Disconnect the active transport and wait for its message loop to stop.
     ///
-    /// Pending requests terminate with [`Error::TransportDisconnected`]. It is
+    /// Pending requests terminate with [`Error::ConnectionClosed`]. It is
     /// safe to call this method repeatedly, and the client can connect again
     /// after it returns.
     pub async fn disconnect(&mut self) {
@@ -307,7 +338,7 @@ where
         }
         self.context = None;
         self.on_connect_called = false;
-        self.server = None;
+        self.established = None;
         self.request_handler.set_modern(None);
     }
 
@@ -322,12 +353,16 @@ where
     /// Establish the protocol era of the connection, and describe the server.
     ///
     /// When the client offers a modern version, it probes the server with
-    /// `server/discover`. A discover result, or a recognized modern error that
-    /// names a shared modern version, makes the connection modern: each later
-    /// request carries the version, the capabilities, and the client info in
-    /// its `_meta`. Any other answer, or none within the discovery timeout
-    /// (see [`Self::with_discovery_timeout`]), falls back to the legacy
-    /// `initialize` handshake when the client offers a legacy version.
+    /// `server/discover`. A discover result with a shared modern version makes
+    /// the connection modern: each later request carries the version, the
+    /// capabilities, and the client info in its `_meta`. When the server
+    /// refuses the version, the client probes once more with a modern version
+    /// that the server names, or uses the legacy `initialize` handshake when
+    /// the two share only a legacy version.
+    ///
+    /// An answer that no modern server gives, or none within the discovery
+    /// timeout (see [`Self::with_discovery_timeout`]), also leads to
+    /// `initialize` when the client offers a legacy version.
     ///
     /// Calling `init` triggers the `ClientHandler::on_connect` callback once
     /// the era is established.
@@ -347,25 +382,41 @@ where
     where
         C: Sync,
     {
-        let legacy = self.protocol_versions.of_era(Era::Legacy);
         if let Some(modern) = self.protocol_versions.of_era(Era::Modern) {
             let mut version = modern.preferred().clone();
-            for _ in 0..2 {
+            let mut retried = false;
+            loop {
                 match self.discover_as(&version).await {
-                    Probe::Modern(description) => {
-                        self.server = Some((*description).clone());
+                    Probe::Modern(mut result) => {
+                        let supported = mem::take(&mut result.supported_versions);
+                        let server = ServerDescription::from(*result);
+                        self.established = Some(Established {
+                            server: server.clone(),
+                            version,
+                            supported,
+                        });
                         self.call_on_connect().await?;
-                        return Ok(*description);
+                        return Ok(server);
                     }
-                    Probe::Retry(next) if next != version => version = next,
-                    Probe::Retry(_) | Probe::Legacy(_) if legacy.is_some() => break,
-                    Probe::Retry(_) => {
-                        return Err(Error::Protocol(format!(
-                            "the server shares no protocol version with this client, which \
-                             offers {:?}",
-                            self.protocol_versions.as_slice()
-                        )));
+                    Probe::Refused(supported) => {
+                        match self.shared_version(Era::Modern, &supported) {
+                            Some(shared) if !retried => {
+                                version = shared;
+                                retried = true;
+                            }
+                            Some(shared) => {
+                                return Err(Error::Protocol(format!(
+                                    "the server refuses the protocol version {shared}, which \
+                                     it lists as supported"
+                                )));
+                            }
+                            None if self.shared_version(Era::Legacy, &supported).is_some() => {
+                                break;
+                            }
+                            None => return Err(self.no_shared_version(&supported)),
+                        }
                     }
+                    Probe::Legacy(_) if self.protocol_versions.supports_era(Era::Legacy) => break,
                     Probe::Legacy(error) => {
                         return Err(Error::Protocol(format!(
                             "the server does not speak a modern MCP version, and this client \
@@ -380,7 +431,7 @@ where
         let result = self
             .initialize(self.client_capabilities.clone(), client_info)
             .await?;
-        Ok(ServerDescription::from_initialize(result))
+        Ok(result.into())
     }
 
     /// Send a `server/discover` probe as a modern client of `version`.
@@ -410,31 +461,20 @@ where
                 .await
         };
         let probe = match result {
-            Ok(result) => match self.shared_modern_version(&result.supported_versions) {
-                Some(shared) if &shared == version => {
-                    Probe::Modern(Box::new(ServerDescription::from_discover(&result, shared)))
-                }
-                Some(shared) => Probe::Retry(shared),
-                None => Probe::Retry(version.clone()),
-            },
-            Err(Error::UnsupportedProtocolVersion { supported, .. }) => {
-                let supported: Vec<ProtocolVersion> = supported
-                    .iter()
-                    .filter_map(|version| version.parse().ok())
-                    .collect();
-                match self.shared_modern_version(&supported) {
-                    Some(shared) => Probe::Retry(shared),
-                    None => Probe::Legacy(Error::Protocol(
-                        "the server supports no modern version of this client".to_owned(),
-                    )),
-                }
+            Ok(result) if result.supported_versions.contains(version) => {
+                Probe::Modern(Box::new(result))
             }
+            Ok(result) => Probe::Refused(result.supported_versions),
+            Err(Error::UnsupportedProtocolVersion { supported, .. }) => Probe::Refused(
+                supported
+                    .iter()
+                    .map(|version| ProtocolVersion::from(version.as_str()))
+                    .collect(),
+            ),
             Err(error @ (Error::HeaderMismatch(_) | Error::MissingClientCapability(_))) => {
                 Probe::Failed(error)
             }
-            Err(error @ (Error::TransportDisconnected | Error::ConnectionClosed)) => {
-                Probe::Failed(error)
-            }
+            Err(error @ Error::ConnectionClosed) => Probe::Failed(error),
             // Without a fallback, a slow server is not a legacy one.
             Err(error @ Error::Timeout { .. }) if !fallback => Probe::Failed(error),
             Err(error) => Probe::Legacy(error),
@@ -445,15 +485,29 @@ where
         probe
     }
 
-    /// Return the first modern version of this client that `supported`
+    /// Return the first version of `era` of this client that `supported`
     /// names.
-    fn shared_modern_version(&self, supported: &[ProtocolVersion]) -> Option<ProtocolVersion> {
+    fn shared_version(&self, era: Era, supported: &[ProtocolVersion]) -> Option<ProtocolVersion> {
         self.protocol_versions
-            .of_era(Era::Modern)?
+            .of_era(era)?
             .as_slice()
             .iter()
             .find(|version| supported.contains(version))
             .cloned()
+    }
+
+    /// Return the error for a server whose versions, `supported`, this client
+    /// does not have.
+    fn no_shared_version(&self, supported: &[ProtocolVersion]) -> Error {
+        let list = |versions: &[ProtocolVersion]| {
+            let versions: Vec<_> = versions.iter().map(ProtocolVersion::as_str).collect();
+            versions.join(", ")
+        };
+        Error::Protocol(format!(
+            "no shared protocol version: the server supports [{}], and this client offers [{}]",
+            list(supported),
+            list(self.protocol_versions.as_slice())
+        ))
     }
 
     /// Connect to a TCP server and initialize the connection
@@ -550,10 +604,7 @@ where
     pub async fn connect_child(&mut self, process: Child) -> Result<SpawnedServer> {
         let mut process = self.attach_child(process).await?;
         match self.init().await {
-            Ok(server_info) => Ok(SpawnedServer {
-                process,
-                server_info,
-            }),
+            Ok(server) => Ok(SpawnedServer { process, server }),
             Err(err) => {
                 if let Err(kill_err) = process.kill().await {
                     warn!("Failed to kill process after init error: {}", kill_err);
@@ -733,7 +784,7 @@ where
         if let JSONRPCResponse::Result(result) = &response {
             check_payload(&method, &result.result, payload_limit)?;
         }
-        RequestHandler::decode_response(&method, response)
+        RequestHandler::decode_response(&method, false, response)
     }
 
     /// Send a request and wait for response.
@@ -758,8 +809,11 @@ where
         for _ in 0..MAX_INPUT_ROUNDS {
             match self.request_and_wait::<T>(request.clone()).await {
                 Err(Error::InputRequired(input)) => {
-                    let responses = self.answer_input(&input).await?;
-                    request.set_input(responses, input.request_state.clone());
+                    let responses = match input.input_requests.is_empty() {
+                        true => None,
+                        false => Some(self.answer_requests(&input.input_requests).await?),
+                    };
+                    request.set_input(responses, input.request_state);
                 }
                 outcome => return outcome,
             }
@@ -767,15 +821,6 @@ where
         Err(Error::Protocol(format!(
             "the server asked for client input more than {MAX_INPUT_ROUNDS} times"
         )))
-    }
-
-    /// Answer the input requests of an input-required result with the client
-    /// handler.
-    async fn answer_input(&self, input: &InputRequiredResult) -> Result<Option<InputResponses>> {
-        match &input.input_requests {
-            Some(requests) => self.answer_requests(requests).await.map(Some),
-            None => Ok(None),
-        }
     }
 
     /// Answer input requests with the client handler, all at the same time.
@@ -911,10 +956,15 @@ where
                                     }
                                 }
                             }
-                            // A malformed line was consumed by the codec;
-                            // skip it and keep the connection alive.
-                            Some(Err(Error::JsonParse { message })) => {
-                                warn!("Ignoring malformed JSON-RPC message: {}", message);
+                            // Answer a malformed request of the server that has
+                            // an ID, and keep the connection.
+                            Some(Err(Error::MalformedMessage(malformed))) => {
+                                warn!("Malformed JSON-RPC message: {malformed}");
+                                if let Some(response) = malformed.response.filter(|response| response.id.is_some())
+                                    && let Err(e) = tx.lock().await.send(JSONRPCMessage::Response(JSONRPCResponse::Error(*response))).await
+                                {
+                                    error!("Failed to answer a malformed request: {}", e);
+                                }
                             }
                             Some(Err(e)) => {
                                 error!("Error receiving message: {}", e);
@@ -999,15 +1049,15 @@ where
         client_info: Implementation,
     ) -> Result<InitializeResult> {
         let result = async {
-            let preferred = self
+            let offered = self
                 .protocol_versions
                 .of_era(Era::Legacy)
-                .map(|legacy| legacy.preferred().clone())
                 .ok_or_else(|| Error::RequiresLegacy("the initialize handshake".to_owned()))?;
             self.request_handler.set_modern(None);
-            let request = ClientRequest::initialize(preferred, capabilities, client_info);
+            let request =
+                ClientRequest::initialize(offered.preferred().clone(), capabilities, client_info);
             let result: InitializeResult = self.request_and_wait(request).await?;
-            if !self.protocol_versions.contains(&result.protocol_version) {
+            if !offered.contains(&result.protocol_version) {
                 return Err(Error::Protocol(format!(
                     "server selected unsupported protocol version `{}`",
                     result.protocol_version
@@ -1017,7 +1067,11 @@ where
             // Send the initialized notification to complete the handshake.
             self.send_notification("notifications/initialized", None)
                 .await?;
-            self.server = Some(ServerDescription::from_initialize(result.clone()));
+            self.established = Some(Established {
+                server: result.clone().into(),
+                version: result.protocol_version.clone(),
+                supported: vec![result.protocol_version.clone()],
+            });
             self.call_on_connect().await?;
             Ok(result)
         }
@@ -1130,7 +1184,7 @@ where
     async fn finish_call(&self, response: CallToolResponse) -> Result<CallToolResult> {
         match response {
             CallToolResponse::Result(result) => Ok(result),
-            CallToolResponse::Task(created) => self.await_task(&created.task.task_id).await,
+            CallToolResponse::Task(task) => self.await_task(&task.task_id).await,
         }
     }
 
@@ -1145,48 +1199,32 @@ where
         let mut answered = HashSet::new();
         loop {
             let task = self.get_task(task_id).await?;
-            match task.task.status {
-                TaskStatus::Completed => {
-                    let result = task.result.ok_or_else(|| {
-                        Error::Protocol(format!("completed task {task_id} has no result"))
-                    })?;
+            match task.state {
+                TaskState::Completed { result } => {
                     return Ok(serde_json::from_value(Value::Object(result))?);
                 }
-                TaskStatus::Failed => {
-                    let error = task.error.ok_or_else(|| {
-                        Error::Protocol(format!("failed task {task_id} has no error"))
-                    })?;
+                TaskState::Failed { error } => {
                     return Err(error_from_response("tools/call", error));
                 }
-                TaskStatus::Cancelled => {
+                TaskState::Cancelled => {
                     return Err(Error::Cancelled {
                         request_id: task_id.to_owned(),
                     });
                 }
-                TaskStatus::InputRequired => {
+                TaskState::InputRequired { mut input_requests } => {
                     // Each key names one request over the task's life, so a
                     // key seen before is already answered.
-                    let fresh: InputRequests = InputRequests(
-                        task.input_requests
-                            .unwrap_or_default()
-                            .0
-                            .into_iter()
-                            .filter(|(key, _)| !answered.contains(key))
-                            .collect(),
-                    );
-                    if !fresh.0.is_empty() {
-                        answered.extend(fresh.0.keys().cloned());
-                        let responses = self.answer_requests(&fresh).await?;
+                    input_requests.0.retain(|key, _| !answered.contains(key));
+                    if !input_requests.is_empty() {
+                        answered.extend(input_requests.0.keys().cloned());
+                        let responses = self.answer_requests(&input_requests).await?;
                         self.update_task(task_id, responses).await?;
                         continue;
                     }
                 }
-                TaskStatus::Working => {}
+                TaskState::Working => {}
             }
-            let interval = task
-                .task
-                .poll_interval_ms
-                .unwrap_or(DEFAULT_POLL_INTERVAL_MS);
+            let interval = task.poll_interval_ms.unwrap_or(DEFAULT_POLL_INTERVAL_MS);
             sleep(Duration::from_millis(interval.max(MIN_POLL_INTERVAL_MS))).await;
         }
     }
@@ -1391,8 +1429,7 @@ where
     /// server refuses the subscription.
     pub async fn listen(&self, filter: SubscriptionFilter) -> Result<Subscription> {
         let server = self
-            .server
-            .as_ref()
+            .server()
             .ok_or_else(|| Error::InvalidRequest("listen needs an initialized client".into()))?;
         if self.request_handler.modern().is_some() {
             return Subscription::open_modern(
@@ -1424,7 +1461,7 @@ where
     }
 
     /// Return the state of a task. Tasks extension only.
-    pub async fn get_task(&self, task_id: impl Into<String> + Send) -> Result<DetailedTask> {
+    pub async fn get_task(&self, task_id: impl Into<String> + Send) -> Result<Task> {
         self.request_and_wait(ClientRequest::get_task(task_id))
             .await
     }
@@ -1690,7 +1727,8 @@ mod tests {
             .await
             .expect("Failed to start server");
 
-        let mut client = Client::new("test-client", "1.0.0");
+        let mut client = Client::new("test-client", "1.0.0")
+            .with_protocol_versions(SupportedProtocolVersions::legacy_only());
         client
             .connect(client_transport)
             .await
@@ -1740,7 +1778,7 @@ mod tests {
                 // Return capabilities that include tools with list_changed
                 Ok(ServerDescription::new("test-server")
                     .with_version("1.0.0")
-                    .with_tools(Some(true)))
+                    .with_tools_list_changed())
             }
         }
 
@@ -1757,9 +1795,11 @@ mod tests {
             .expect("Failed to start server");
 
         // Create client with notif handler
-        let mut client = Client::new("test-client", "1.0.0").with_handler(NotifClientHandler {
-            tx: Arc::new(Mutex::new(Some(tx_notif))),
-        });
+        let mut client = Client::new("test-client", "1.0.0")
+            .with_protocol_versions(SupportedProtocolVersions::legacy_only())
+            .with_handler(NotifClientHandler {
+                tx: Arc::new(Mutex::new(Some(tx_notif))),
+            });
 
         // Connect and initialize
         client
@@ -1822,9 +1862,11 @@ mod tests {
             .await
             .expect("Failed to start server");
 
-        let mut client = Client::new("test-client", "1.0.0").with_handler(NotifClientHandler {
-            tx: Arc::new(Mutex::new(Some(tx_notif))),
-        });
+        let mut client = Client::new("test-client", "1.0.0")
+            .with_protocol_versions(SupportedProtocolVersions::legacy_only())
+            .with_handler(NotifClientHandler {
+                tx: Arc::new(Mutex::new(Some(tx_notif))),
+            });
 
         client
             .connect(client_transport)
@@ -1903,7 +1945,9 @@ mod tests {
             .expect("Failed to start server");
 
         // Create client with notifier connection
-        let mut client = Client::new("test-client", "1.0.0").with_handler(NotifyClientHandler);
+        let mut client = Client::new("test-client", "1.0.0")
+            .with_protocol_versions(SupportedProtocolVersions::legacy_only())
+            .with_handler(NotifyClientHandler);
 
         // Connect and initialize
         client
@@ -2012,7 +2056,7 @@ mod tests {
             async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
                 Ok(ServerDescription::new("test-server")
                     .with_version("1.0.0")
-                    .with_tools(Some(true)))
+                    .with_tools_list_changed())
             }
         }
 
@@ -2079,7 +2123,8 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let child = command.spawn().expect("spawn child fixture");
-        let mut client = Client::new("test-client", "1.0.0");
+        let mut client = Client::new("test-client", "1.0.0")
+            .with_protocol_versions(SupportedProtocolVersions::legacy_only());
 
         let mut server = client
             .connect_child(child)
@@ -2087,7 +2132,7 @@ mod tests {
             .expect("connect pre-spawned child");
 
         assert_eq!(
-            server.server_info.server_info.as_ref().unwrap().name,
+            server.server.server_info.as_ref().unwrap().name,
             "child-server"
         );
         server.process.kill().await.expect("kill child fixture");
@@ -2319,24 +2364,24 @@ mod tests {
                 if name == "fail" {
                     // Return a tool error (isError: true) with structured
                     // content
-                    Ok(CallToolResponse::result(CallToolResult::error(
+                    Ok(CallToolResponse::Result(CallToolResult::error(
                         "ERR",
                         "Tool failed details",
                     )))
                 } else if name == "sidecar" {
-                    Ok(CallToolResponse::result(
+                    Ok(CallToolResponse::Result(
                         CallToolResult::new()
                             .with_content(ContentBlock::image("AA==", "image/png"))
                             .with_text_content(r#"{"answer":42}"#)
                             .with_content(ContentBlock::audio("AA==", "audio/wav")),
                     ))
                 } else if name == "structured" {
-                    Ok(CallToolResponse::result(
+                    Ok(CallToolResponse::Result(
                         CallToolResult::new()
                             .with_structured_content(serde_json::json!({"answer": 42})),
                     ))
                 } else {
-                    Ok(CallToolResponse::result(
+                    Ok(CallToolResponse::Result(
                         CallToolResult::new().with_text_content("{}"),
                     ))
                 }

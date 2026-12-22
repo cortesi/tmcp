@@ -142,7 +142,7 @@ mod tests {
     }
 
     fn versions(values: &[&str]) -> SupportedProtocolVersions {
-        SupportedProtocolVersions::new(values.iter().map(|value| value.parse().unwrap())).unwrap()
+        SupportedProtocolVersions::new(values.iter().copied().map(ProtocolVersion::from)).unwrap()
     }
 
     #[tokio::test]
@@ -177,7 +177,7 @@ mod tests {
 
         let calls = Arc::new(Mutex::new(Vec::new()));
 
-        let (mut client, handle) = connected_client_and_server_with_conn(
+        let (client, handle) = connected_client_and_server_with_conn(
             || TestServerHandler,
             TestClientHandler {
                 calls: calls.clone(),
@@ -186,6 +186,7 @@ mod tests {
         .await
         .expect("setup");
 
+        let mut client = client.with_protocol_versions(SupportedProtocolVersions::legacy_only());
         client.init().await.expect("client init");
         client.ping().await.expect("client ping");
 
@@ -214,10 +215,7 @@ mod tests {
 
         client.disconnect().await;
 
-        assert!(matches!(
-            pending.await,
-            Err(tmcp::Error::TransportDisconnected)
-        ));
+        assert!(matches!(pending.await, Err(tmcp::Error::ConnectionClosed)));
         assert!(
             timeout(Duration::from_secs(1), lines.next_line())
                 .await
@@ -284,7 +282,7 @@ mod tests {
         ));
         assert!(matches!(
             client.ping().await,
-            Err(tmcp::Error::TransportDisconnected)
+            Err(tmcp::Error::ConnectionClosed)
         ));
         handle.stop().await.expect("stop server");
     }
@@ -308,8 +306,11 @@ mod tests {
             .await
             .unwrap();
 
-        let result = client.init().await.unwrap();
-        assert_eq!(result.protocol_version.as_str(), "2025-06-18");
+        client.init().await.unwrap();
+        assert_eq!(
+            client.protocol_version(),
+            Some(&ProtocolVersion::V2025_06_18)
+        );
         assert_eq!(received.lock().unwrap()[0].as_str(), "2025-06-18");
         shutdown_client_and_server(client, handle).await;
     }
@@ -342,7 +343,7 @@ mod tests {
         assert!(!calls.lock().unwrap().contains(&"on_connect".to_string()));
         assert!(matches!(
             client.ping().await,
-            Err(tmcp::Error::TransportDisconnected)
+            Err(tmcp::Error::ConnectionClosed)
         ));
         handle.stop().await.unwrap();
         assert_eq!(initialized_notifications.load(Ordering::SeqCst), 0);
@@ -370,8 +371,9 @@ mod tests {
                 .unwrap();
         });
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut client =
-            tmcp::Client::new("test-client", "1.0.0").with_handler(TestClientHandler {
+        let mut client = tmcp::Client::new("test-client", "1.0.0")
+            .with_protocol_versions(SupportedProtocolVersions::legacy_only())
+            .with_handler(TestClientHandler {
                 calls: calls.clone(),
             });
         client
@@ -384,7 +386,7 @@ mod tests {
         assert!(!calls.lock().unwrap().contains(&"on_connect".to_string()));
         assert!(matches!(
             client.ping().await,
-            Err(tmcp::Error::TransportDisconnected)
+            Err(tmcp::Error::ConnectionClosed)
         ));
         peer.await.unwrap();
     }

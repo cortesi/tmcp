@@ -88,8 +88,8 @@
 //!
 //! #[async_trait]
 //! impl ServerHandler for MyServer {
-//!     async fn initialize(&self, ctx: &ServerCtx, ...) -> Result<InitializeResult> {
-//!         // Custom capability negotiation
+//!     async fn describe(&self, ctx: &ServerCtx) -> Result<ServerDescription> {
+//!         // Capabilities, server information, and instructions
 //!     }
 //!
 //!     async fn list_tools(&self, ctx: &ServerCtx, ...) -> Result<ListToolsResult> {

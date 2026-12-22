@@ -38,7 +38,7 @@
 //!
 //! ```ignore
 //! async fn tool_name(&self, context: &ServerCtx, params: ToolParams) -> Result<schema::CallToolResult>
-//! async fn task_tool(&self, context: &ServerCtx, params: ToolParams) -> Result<schema::CreateTaskResult>
+//! async fn task_tool(&self, context: &ServerCtx, params: ToolParams) -> Result<schema::Task>
 //! async fn maybe_task_tool(&self, context: &ServerCtx, params: ToolParams) -> Result<schema::CallToolResponse>
 //! async fn tool_name(&self, context: &ServerCtx, params: ToolParams) -> ToolResult<T>
 //! async fn tool_name(&self, context: &ServerCtx) -> ToolResult<T>
@@ -54,7 +54,7 @@
 //! Single-argument tools still default to struct-style parameters; use
 //! `#[tool(flat)]` to force flat argument handling for one-argument tools.
 //!
-//! A tool answers with a task by returning `CreateTaskResult`, or
+//! A tool answers with a task by returning `Task`, or
 //! `CallToolResponse::Task`, and only when `ServerCtx::accepts_tasks` holds;
 //! `tmcp::TaskStore::spawn` makes the task.
 //!
@@ -146,7 +146,7 @@
 //!     async fn my_describe(&self, context: &ServerCtx) -> Result<schema::ServerDescription> {
 //!         Ok(schema::ServerDescription::new("my_custom_server")
 //!             .with_version("2.0.0")
-//!             .with_tools(Some(true))
+//!             .with_tools()
 //!             .with_instructions("Custom server with advanced features"))
 //!     }
 //! }

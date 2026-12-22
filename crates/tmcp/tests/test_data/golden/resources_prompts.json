@@ -17,8 +17,8 @@
                 "protocolVersion": "2025-11-25",
                 "capabilities": {
                     "logging": {},
-                    "prompts": { "listChanged": false },
-                    "resources": { "listChanged": false },
+                    "prompts": {},
+                    "resources": {},
                     "tools": { "listChanged": true }
                 },
                 "serverInfo": { "name": "golden-server", "version": "1.0.0" },

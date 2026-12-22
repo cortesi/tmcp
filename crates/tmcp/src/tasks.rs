@@ -25,8 +25,8 @@ use crate::{
     Error, RequestPrincipal, Result, ServerCtx,
     jsonrpc::error_object,
     schema::{
-        ClientCapabilities, CreateTaskResult, DetailedTask, Era, InputRequests, InputResponses,
-        ServerNotification, TASKS_EXTENSION, Task, TaskStatus,
+        ClientCapabilities, Era, InputRequests, InputResponses, ServerNotification,
+        TASKS_EXTENSION, Task, TaskState,
     },
 };
 
@@ -55,8 +55,8 @@ struct Inner {
 
 /// One stored task.
 struct Entry {
-    /// The state that `tasks/get` returns.
-    state: DetailedTask,
+    /// The task as `tasks/get` returns it.
+    task: Task,
     /// The principal that created the task, which alone may reach it.
     principal: Option<String>,
     /// When the task was created, for its expiry.
@@ -136,7 +136,7 @@ impl TaskStore {
     ///
     /// Returns [`Error::MissingClientCapability`] for a request that cannot
     /// receive a task: see [`ServerCtx::accepts_tasks`].
-    pub fn spawn<T, F, Fut>(&self, ctx: &ServerCtx, work: F) -> Result<CreateTaskResult>
+    pub fn spawn<T, F, Fut>(&self, ctx: &ServerCtx, work: F) -> Result<Task>
     where
         T: Serialize,
         F: FnOnce(TaskHandle) -> Fut,
@@ -149,18 +149,20 @@ impl TaskStore {
         let now = timestamp();
         let task = Task {
             task_id: id.clone(),
-            status: TaskStatus::Working,
+            state: TaskState::Working,
             status_message: None,
             created_at: now.clone(),
             last_updated_at: now,
             ttl_ms: self.inner.ttl.map(millis),
             poll_interval_ms: Some(millis(self.inner.poll_interval)),
+            _meta: None,
+            _extra: Map::new(),
         };
         let cancel = CancellationToken::new();
         self.inner.lock().insert(
             id.clone(),
             Entry {
-                state: DetailedTask::new(task.clone()),
+                task: task.clone(),
                 principal: principal(ctx),
                 created: Instant::now(),
                 cancel: cancel.clone(),
@@ -188,7 +190,7 @@ impl TaskStore {
             };
             inner.finish(&id, outcome);
         });
-        Ok(CreateTaskResult::new(task))
+        Ok(task)
     }
 
     /// Return the state of a task, for `tasks/get`.
@@ -197,9 +199,9 @@ impl TaskStore {
     ///
     /// Returns [`Error::InvalidParams`] for an unknown task, or one that
     /// another principal created.
-    pub fn get(&self, ctx: &ServerCtx, task_id: &str) -> Result<DetailedTask> {
+    pub fn get(&self, ctx: &ServerCtx, task_id: &str) -> Result<Task> {
         let mut tasks = self.inner.lock();
-        Ok(self.inner.entry(&mut tasks, ctx, task_id)?.state.clone())
+        Ok(self.inner.entry(&mut tasks, ctx, task_id)?.task.clone())
     }
 
     /// Answer the outstanding input requests of a task, for `tasks/update`.
@@ -216,13 +218,11 @@ impl TaskStore {
         let Some(waiting) = &mut entry.waiting else {
             return Ok(());
         };
-        let outstanding = entry
-            .state
-            .input_requests
-            .get_or_insert_with(Default::default);
         for (wire_key, answer) in responses.0 {
             if let Some(key) = waiting.keys.remove(&wire_key) {
-                outstanding.0.remove(&wire_key);
+                if let TaskState::InputRequired { input_requests } = &mut entry.task.state {
+                    input_requests.0.remove(&wire_key);
+                }
                 waiting.answers.0.insert(key, answer);
             }
         }
@@ -232,8 +232,7 @@ impl TaskStore {
             if waiting.sender.send(waiting.answers).is_err() {
                 debug!("task {task_id} stopped before its answers arrived");
             }
-            entry.state.input_requests = None;
-            entry.set_status(TaskStatus::Working);
+            entry.set_state(TaskState::Working);
         }
         Ok(())
     }
@@ -284,46 +283,41 @@ impl Inner {
             return;
         };
         entry.waiting = None;
-        entry.state.input_requests = None;
-        let status = match outcome {
-            Some(Ok(Value::Object(result))) => {
-                entry.state.result = Some(result);
-                TaskStatus::Completed
-            }
+        let state = match outcome {
+            Some(Ok(Value::Object(result))) => TaskState::Completed { result },
             Some(Ok(other)) => {
                 let error =
                     Error::InternalError(format!("a task result is not an object: {other}"));
-                entry.state.error = Some(error_object(Era::Modern, &error));
-                TaskStatus::Failed
+                TaskState::Failed {
+                    error: error_object(Era::Modern, &error),
+                }
             }
             Some(Err(error)) => {
-                entry.state.task.status_message = Some(error.to_string());
-                entry.state.error = Some(error_object(Era::Modern, &error));
-                TaskStatus::Failed
+                entry.task.status_message = Some(error.to_string());
+                TaskState::Failed {
+                    error: error_object(Era::Modern, &error),
+                }
             }
-            None => TaskStatus::Cancelled,
+            None => TaskState::Cancelled,
         };
-        entry.set_status(status);
+        entry.set_state(state);
     }
 }
 
 impl Entry {
-    /// Move the task to `status`, and announce its new state to the
-    /// subscriptions that follow it.
-    fn set_status(&mut self, status: TaskStatus) {
-        self.state.task.status = status;
+    /// Move the task to `state`, and announce it to the subscriptions that
+    /// follow the task.
+    fn set_state(&mut self, state: TaskState) {
+        self.task.state = state;
         self.announce();
     }
 
     /// Stamp the task as changed now, and announce its state.
     fn announce(&mut self) {
-        self.state.task.last_updated_at = timestamp();
-        let notification = ServerNotification::task_status(self.state.clone());
+        self.task.last_updated_at = timestamp();
+        let notification = ServerNotification::task_status(self.task.clone());
         if let Err(error) = self.notifier.notify(notification) {
-            debug!(
-                "could not announce task {}: {error}",
-                self.state.task.task_id
-            );
+            debug!("could not announce task {}: {error}", self.task.task_id);
         }
     }
 }
@@ -348,7 +342,7 @@ impl TaskHandle {
     pub fn set_status_message(&self, message: impl Into<String>) {
         let mut tasks = self.inner.lock();
         if let Some(entry) = tasks.get_mut(&self.id) {
-            entry.state.task.status_message = Some(message.into());
+            entry.task.status_message = Some(message.into());
             entry.announce();
         }
     }
@@ -383,8 +377,9 @@ impl TaskHandle {
                 answers: InputResponses::default(),
                 sender,
             });
-            entry.state.input_requests = Some(wire);
-            entry.set_status(TaskStatus::InputRequired);
+            entry.set_state(TaskState::InputRequired {
+                input_requests: wire,
+            });
         }
         tokio::select! {
             answers = receiver => answers.map_err(|_| self.cancelled_error()),
@@ -440,7 +435,6 @@ fn millis(duration: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use http::Extensions;
-    use serde_json::json;
     use tokio::time::advance;
 
     use super::*;
@@ -459,7 +453,7 @@ mod tests {
             .with_extensions(extensions)
             .with_request_context(RequestContext::modern(
                 ProtocolVersion::V2026_07_28,
-                ClientCapabilities::default().with_extension(TASKS_EXTENSION, json!({})),
+                ClientCapabilities::default().with_tasks(),
             ))
     }
 
@@ -471,7 +465,7 @@ mod tests {
         let created = store
             .spawn(&alice, |_task| async { Ok(CallToolResult::new()) })
             .expect("spawn");
-        let id = created.task.task_id;
+        let id = created.task_id;
         assert!(store.get(&alice, &id).is_ok());
         let mallory = request(&base, "mallory");
         assert!(matches!(
@@ -494,9 +488,9 @@ mod tests {
         let created = store
             .spawn(&ctx, |_task| async { Ok(CallToolResult::new()) })
             .expect("spawn");
-        assert_eq!(created.task.ttl_ms, Some(5000));
+        assert_eq!(created.ttl_ms, Some(5000));
         assert_ne!(task_id(), task_id());
-        let id = created.task.task_id;
+        let id = created.task_id;
         assert!(store.get(&ctx, &id).is_ok());
         advance(Duration::from_secs(6)).await;
         assert!(store.get(&ctx, &id).is_err());

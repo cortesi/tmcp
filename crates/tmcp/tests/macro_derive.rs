@@ -528,7 +528,7 @@ mod tests {
         async fn custom_init(&self, _context: &ServerCtx) -> Result<ServerDescription> {
             Ok(ServerDescription::new("custom_init_server")
                 .with_version("2.0.0")
-                .with_tools(Some(true))
+                .with_tools_list_changed()
                 .with_instructions("Custom initialized server"))
         }
 
@@ -658,7 +658,7 @@ mod tests {
 
         assert!(init.capabilities.tools.is_none());
         let resources_cap = init.capabilities.resources.unwrap();
-        assert_eq!(resources_cap.subscribe, Some(false));
+        assert_eq!(resources_cap.subscribe, None);
         assert_eq!(resources_cap.list_changed, Some(true));
 
         let resources = server.list_resources(ctx.ctx(), None).await.unwrap();
@@ -726,6 +726,44 @@ mod tests {
             properties["count"]["description"],
             serde_json::json!("Number of repetitions")
         );
+    }
+
+    #[derive(Debug, Default)]
+    struct OutcomeServer;
+
+    #[mcp_server]
+    /// Server whose tool ends in different ways
+    impl OutcomeServer {
+        #[tool]
+        /// End as the message tells
+        async fn end(&self, params: EchoParams) -> ToolResult<PingResponse> {
+            match params.message.as_str() {
+                "ask" => Err(InputRequiredResult::new().elicit(
+                    "name",
+                    ElicitRequestParams::form("Name?", ElicitSchema::new()),
+                ))?,
+                "cancel" => Err(Error::Cancelled {
+                    request_id: "1".to_owned(),
+                })?,
+                _ => Err(tmcp::ToolError::invalid_input("unknown end")),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_result_keeps_the_protocol_outcomes() {
+        let ctx = TestServerContext::new();
+        let end = async |how: &str| {
+            let arguments =
+                tmcp::Arguments::from_struct(serde_json::json!({"message": how})).unwrap();
+            OutcomeServer
+                .call_tool(ctx.ctx(), "end".to_string(), Some(arguments))
+                .await
+        };
+        assert!(matches!(end("ask").await, Err(Error::InputRequired(_))));
+        assert!(matches!(end("cancel").await, Err(Error::Cancelled { .. })));
+        let result = end("x").await.unwrap().into_result().unwrap();
+        assert_eq!(result.is_error, Some(true));
     }
 
     /// Parameters with a field mirrored into a header.

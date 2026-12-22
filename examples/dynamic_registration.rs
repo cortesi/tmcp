@@ -226,7 +226,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .as_ref()
             .map_or("unknown", |info| info.version.as_str())
     );
-    info!("Protocol version: {}", init_result.protocol_version);
+    if let Some(version) = client.protocol_version() {
+        info!("Protocol version: {version}");
+    }
 
     // List available tools
     info!("\nListing available tools...");

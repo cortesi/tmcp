@@ -30,7 +30,7 @@ mod tests {
         async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
             Ok(ServerDescription::new("test-server")
                 .with_version("0.1.0")
-                .with_tools(Some(true)))
+                .with_tools_list_changed())
         }
 
         async fn list_tools(
@@ -64,17 +64,17 @@ mod tests {
             }
 
             let Some(args) = arguments else {
-                let result: CallToolResult =
-                    ToolError::invalid_input("echo: Missing arguments").into();
-                return Ok(CallToolResponse::result(result));
+                return ToolError::invalid_input("echo: Missing arguments")
+                    .into_result()
+                    .map(CallToolResponse::Result);
             };
             let Some(message) = args.get::<String>("message") else {
-                let result: CallToolResult =
-                    ToolError::invalid_input("echo: Missing message parameter").into();
-                return Ok(CallToolResponse::result(result));
+                return ToolError::invalid_input("echo: Missing message parameter")
+                    .into_result()
+                    .map(CallToolResponse::Result);
             };
 
-            Ok(CallToolResponse::result(CallToolResult {
+            Ok(CallToolResponse::Result(CallToolResult {
                 content: vec![ContentBlock::Text(TextContent {
                     text: message,
                     annotations: None,
@@ -130,12 +130,6 @@ mod tests {
         client.peer_info().map(|info| info.protocol_version.clone())
     }
 
-    /// The dual-era version set.
-    fn dual() -> SupportedProtocolVersions {
-        SupportedProtocolVersions::new([ProtocolVersion::V2026_07_28, ProtocolVersion::V2025_11_25])
-            .unwrap()
-    }
-
     #[tokio::test]
     async fn an_rmcp_client_speaks_legacy_to_a_tmcp_server() {
         let (_server, transport) = tmcp_server(SupportedProtocolVersions::default()).await;
@@ -149,7 +143,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_rmcp_client_speaks_modern_to_a_tmcp_server() {
-        let (_server, transport) = tmcp_server(dual()).await;
+        let (_server, transport) = tmcp_server(SupportedProtocolVersions::default()).await;
         let client = ()
             .serve_with_lifecycle(
                 transport,
@@ -283,7 +277,7 @@ mod tests {
     #[tokio::test]
     async fn a_tmcp_client_reaches_an_rmcp_server_in_each_era() {
         for (versions, era) in [
-            (dual(), Era::Modern),
+            (SupportedProtocolVersions::default(), Era::Modern),
             (SupportedProtocolVersions::legacy_only(), Era::Legacy),
         ] {
             let (client, server) = connect_to_rmcp(versions).await;

@@ -39,7 +39,7 @@ impl<'a> LegacyCtx<'a> {
     /// ([`Error::Timeout`](crate::Error::Timeout)). The cancellation notice
     /// does not use the bounded notification queue, so a full queue does not
     /// drop it. When the connection ends, the request fails with
-    /// [`Error::TransportDisconnected`](crate::Error::TransportDisconnected).
+    /// [`Error::ConnectionClosed`](crate::Error::ConnectionClosed).
     ///
     /// The cancellation of the current request does not cancel the custom
     /// request. Select on [`ServerCtx::cancelled`] for that.

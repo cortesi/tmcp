@@ -2,7 +2,10 @@ use bytes::{BufMut, BytesMut};
 use tokio_util::codec::{Decoder, Encoder};
 use tracing::{debug, error};
 
-use crate::{Error, Result, schema::JSONRPCMessage};
+use crate::{
+    Error, Result,
+    schema::{JSONRPCMessage, MalformedMessage},
+};
 
 /// Maximum frame length in bytes, in either direction.
 ///
@@ -22,15 +25,16 @@ pub const MAX_FRAME_LENGTH: usize = 64 * 1024 * 1024;
 pub enum Frame {
     /// A successfully parsed JSON-RPC message.
     Message(JSONRPCMessage),
-    /// A line that was not valid JSON, already consumed from the buffer.
-    Malformed(String),
+    /// A line that was not a JSON-RPC message, already consumed from the
+    /// buffer.
+    Malformed(MalformedMessage),
 }
 
 /// JSON-RPC codec for encoding/decoding messages over a stream.
 ///
 /// Uses newline-delimited JSON format. A line that fails to parse is consumed
-/// and yielded as [`Frame::Malformed`], so callers can answer with a JSON-RPC
-/// parse error and keep the connection alive; framing stays consistent because
+/// and yielded as [`Frame::Malformed`], so callers can answer it and keep the
+/// connection alive; framing stays consistent because
 /// resynchronization happens at the next newline. A frame exceeding
 /// [`MAX_FRAME_LENGTH`] is reported as the fatal
 /// [`Error::InvalidMessageFormat`] in either direction. The encoder refuses an
@@ -78,7 +82,7 @@ impl Decoder for JsonRpcCodec {
             // Parse JSON, excluding the trailing newline
             let json_bytes = &line[..line.len() - 1];
 
-            return match serde_json::from_slice::<JSONRPCMessage>(json_bytes) {
+            return match JSONRPCMessage::from_slice(json_bytes) {
                 Ok(message) => {
                     debug!(
                         "Decoded JSON-RPC {} ({} bytes)",
@@ -87,13 +91,12 @@ impl Decoder for JsonRpcCodec {
                     );
                     Ok(Some(Frame::Message(message)))
                 }
-                Err(e) => {
+                Err(malformed) => {
                     error!(
-                        "Failed to parse JSON-RPC message ({} bytes): {}",
+                        "Failed to decode a JSON-RPC message ({} bytes): {malformed}",
                         json_bytes.len(),
-                        e
                     );
-                    Ok(Some(Frame::Malformed(format!("Invalid JSON: {e}"))))
+                    Ok(Some(Frame::Malformed(malformed)))
                 }
             };
         }

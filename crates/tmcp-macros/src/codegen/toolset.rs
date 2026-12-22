@@ -148,10 +148,7 @@ pub fn generate_toolset_call_tool(
             #name => {
                 let state = match handler.#resolver(arguments.as_ref()).await {
                     Ok(state) => state,
-                    Err(error) => {
-                        let result: ::tmcp::schema::CallToolResult = error.into();
-                        return Ok(::tmcp::schema::CallToolResponse::Result(result));
-                    }
+                    Err(error) => return error.into_result().map(::tmcp::schema::CallToolResponse::Result),
                 };
                 #descriptor::call(state, context, arguments).await
             }
@@ -162,10 +159,7 @@ pub fn generate_toolset_call_tool(
             if <#group as ::tmcp::ToolGroup>::NAMES.contains(&name) {
                 let state = match handler.#resolver(arguments.as_ref()).await {
                     Ok(state) => state,
-                    Err(error) => {
-                        let result: ::tmcp::schema::CallToolResult = error.into();
-                        return Ok(::tmcp::schema::CallToolResponse::Result(result));
-                    }
+                    Err(error) => return error.into_result().map(::tmcp::schema::CallToolResponse::Result),
                 };
                 return <#group as ::tmcp::ToolGroup>::call(
                     state,

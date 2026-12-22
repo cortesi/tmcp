@@ -277,7 +277,7 @@ mod tests {
         let mut value = serde_json::to_value(value).unwrap();
         project_modern_result(
             method,
-            &mut value,
+            value.as_object_mut().expect("results are objects"),
             Some(&Implementation::new("srv", "1.0")),
             CacheHints::default(),
         );
@@ -288,13 +288,19 @@ mod tests {
     fn modern_output_matches_the_official_schema() {
         let tool = Tool::new("echo", ToolSchema::default()).with_description("Echo");
         let description = ServerDescription::new("srv")
-            .with_tools(Some(true))
-            .with_extension("io.modelcontextprotocol/tasks", Value::Object(Map::new()));
-        let mut request = ClientRequest::call_tool("echo", None);
-        let meta = request.meta_mut();
-        meta.protocol_version = Some(ProtocolVersion::V2026_07_28);
-        meta.client_capabilities = Some(Box::new(ClientCapabilities::default().with_elicitation()));
-        meta.client_info = Some(Box::new(Implementation::new("client", "1.0")));
+            .with_tools_list_changed()
+            .with_tasks();
+        let request = ClientRequest::ListTools {
+            cursor: None,
+            _meta: Some(RequestMeta {
+                protocol_version: Some(ProtocolVersion::V2026_07_28),
+                client_capabilities: Some(Box::new(
+                    ClientCapabilities::default().with_elicitation(),
+                )),
+                client_info: Some(Box::new(Implementation::new("client", "1.0"))),
+                ..RequestMeta::default()
+            }),
+        };
         let (method, params) = untagged(serde_json::to_value(&request).unwrap());
         let request = serde_json::json!({
             "jsonrpc": "2.0",
@@ -303,23 +309,7 @@ mod tests {
             "params": params,
         });
 
-        let mut requests = InputRequests::default();
-        requests.insert(
-            "ask",
-            InputRequest::Elicit(Box::new(ElicitRequestParams::Form(
-                ElicitRequestFormParams {
-                    mode: None,
-                    message: "name?".to_owned(),
-                    requested_schema: ElicitSchema {
-                        schema: None,
-                        schema_type: "object".to_owned(),
-                        properties: Default::default(),
-                        required: None,
-                    },
-                    _meta: None,
-                },
-            ))),
-        );
+        let schema = ElicitSchema::new().with_required("name", StringSchema::new());
         let cases = [
             (
                 "ListToolsResult",
@@ -333,14 +323,17 @@ mod tests {
                 "DiscoverResult",
                 modern(
                     "server/discover",
-                    description.to_discover_result(vec![ProtocolVersion::V2026_07_28]),
+                    DiscoverResult::new(description, &SupportedProtocolVersions::default()),
                 ),
             ),
             (
                 "InputRequiredResult",
                 modern(
                     "tools/call",
-                    InputRequiredResult::new(Some(requests), Some("s".to_owned())),
+                    InputRequiredResult::new()
+                        .elicit("ask", ElicitRequestParams::form("name?", schema))
+                        .with_state(&"s")
+                        .unwrap(),
                 ),
             ),
             (
@@ -351,7 +344,7 @@ mod tests {
                 "ListPromptsResult",
                 modern("prompts/list", ListPromptsResult::new()),
             ),
-            ("CallToolRequest", request),
+            ("ListToolsRequest", request),
         ];
         // The validator rejects a legacy-shaped result, so the checks below
         // are live: a modern result must carry `resultType` and, when

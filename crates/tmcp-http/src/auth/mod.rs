@@ -126,7 +126,7 @@
 //!         ProtectedResourceMetadata,
 //!         server::{AuthConfig, JwtValidator},
 //!     },
-//!     schema::{ClientCapabilities, Cursor, Implementation, InitializeResult, ListToolsResult, ServerCapabilities},
+//!     schema::{Cursor, ListToolsResult, ServerDescription},
 //! };
 //!
 //! #[tokio::main]
@@ -135,16 +135,8 @@
 //!
 //! #[async_trait]
 //! impl ServerHandler for MyServer {
-//!     async fn initialize(
-//!         &self,
-//!         _ctx: &ServerCtx,
-//!         _protocol_version: schema::ProtocolVersion,
-//!         _capabilities: ClientCapabilities,
-//!         _client_info: Implementation,
-//!     ) -> Result<InitializeResult> {
-//!         Ok(InitializeResult::new("protected-server")
-//!             .with_version("1.0.0")
-//!             .with_capabilities(ServerCapabilities::default().with_tools(None)))
+//!     async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
+//!         Ok(ServerDescription::new("protected-server").with_tools())
 //!     }
 //!
 //!     async fn list_tools(&self, _ctx: &ServerCtx, _cursor: Option<Cursor>) -> Result<ListToolsResult> {

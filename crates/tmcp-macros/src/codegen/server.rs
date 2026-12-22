@@ -35,10 +35,7 @@ pub fn generate_call_tool(info: &ServerInfo, args: &ServerMacroArgs) -> TokenStr
             #name => {
                 let state = match self.#resolver(arguments.as_ref()).await {
                     Ok(state) => state,
-                    Err(error) => {
-                        let result: ::tmcp::schema::CallToolResult = error.into();
-                        return Ok(::tmcp::schema::CallToolResponse::Result(result));
-                    }
+                    Err(error) => return error.into_result().map(::tmcp::schema::CallToolResponse::Result),
                 };
                 #descriptor::call(state, context, arguments).await
             }
@@ -49,10 +46,7 @@ pub fn generate_call_tool(info: &ServerInfo, args: &ServerMacroArgs) -> TokenStr
             if <#group as ::tmcp::ToolGroup>::NAMES.contains(&name.as_str()) {
                 let state = match self.#resolver(arguments.as_ref()).await {
                     Ok(state) => state,
-                    Err(error) => {
-                        let result: ::tmcp::schema::CallToolResult = error.into();
-                        return Ok(::tmcp::schema::CallToolResponse::Result(result));
-                    }
+                    Err(error) => return error.into_result().map(::tmcp::schema::CallToolResponse::Result),
                 };
                 return <#group as ::tmcp::ToolGroup>::call(
                     state,
@@ -244,24 +238,22 @@ fn generate_default_describe(
 
     let tools_capability_setter = match tools_capability {
         ToolCapability::Omit => quote! {},
-        ToolCapability::Static => quote! { init = init.with_tools(None); },
-        ToolCapability::Dynamic => quote! { init = init.with_tools(Some(true)); },
+        ToolCapability::Static => quote! { init = init.with_tools(); },
+        ToolCapability::Dynamic => quote! { init = init.with_tools_list_changed(); },
     };
 
     let resources_capability_setter = if args.has_resource_callbacks() {
-        let list_changed = args.resources_list_changed();
-        quote! { init = init.with_resources(Some(false), Some(#list_changed)); }
+        if args.resources_list_changed() {
+            quote! { init = init.with_resources_list_changed(); }
+        } else {
+            quote! { init = init.with_resources(); }
+        }
     } else {
         quote! {}
     };
 
     let tasks_setter = if args.tasks() {
-        quote! {
-            init = init.with_extension(
-                ::tmcp::schema::TASKS_EXTENSION,
-                ::tmcp::__private::serde_json::json!({}),
-            );
-        }
+        quote! { init = init.with_tasks(); }
     } else {
         quote! {}
     };

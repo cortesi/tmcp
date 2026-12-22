@@ -4,7 +4,6 @@
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::HashMap,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -19,10 +18,10 @@ mod tests {
         Arguments, Client, ClientCtx, ClientHandler, CustomRequest, Result, Server, ServerCtx,
         ServerHandle, ServerHandler,
         schema::{
-            self, CallToolResponse, CallToolResult, ClientCapabilities, ElicitRequestFormParams,
-            ElicitRequestParams, ElicitResult, ElicitSchema, ElicitValue, Era, ListToolsResult,
-            LoggingLevel, ProtocolVersion, ServerDescription, ServerNotification,
-            SubscriptionFilter, SupportedProtocolVersions, Tool, ToolSchema,
+            self, CallToolResponse, CallToolResult, ClientCapabilities, ElicitRequestParams,
+            ElicitResult, ElicitSchema, ElicitValue, Era, ListToolsResult, LoggingLevel,
+            ServerDescription, ServerNotification, SubscriptionFilter, SupportedProtocolVersions,
+            Tool, ToolSchema,
         },
     };
     use tmcp_http::{ClientHttpExt, ServerHttpExt};
@@ -40,7 +39,7 @@ mod tests {
         async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
             Ok(ServerDescription::new("modern-http")
                 .with_version("1.0.0")
-                .with_tools(Some(true))
+                .with_tools_list_changed()
                 .with_logging())
         }
 
@@ -79,17 +78,7 @@ mod tests {
                     "logged".to_owned()
                 }
                 "greet" => {
-                    let form = ElicitRequestParams::Form(ElicitRequestFormParams {
-                        mode: None,
-                        message: "name?".to_owned(),
-                        requested_schema: ElicitSchema {
-                            schema: None,
-                            schema_type: "object".to_owned(),
-                            properties: HashMap::new(),
-                            required: None,
-                        },
-                        _meta: None,
-                    });
+                    let form = ElicitRequestParams::form("name?", ElicitSchema::new());
                     let answer = ctx.elicit(form).await?;
                     match answer
                         .content
@@ -105,7 +94,7 @@ mod tests {
                 }
                 _ => format!("{:?}", ctx.era()),
             };
-            Ok(CallToolResponse::result(
+            Ok(CallToolResponse::Result(
                 CallToolResult::new().with_text_content(text),
             ))
         }
@@ -126,12 +115,6 @@ mod tests {
                     .unwrap(),
             )
         }
-    }
-
-    /// The dual-era version set.
-    fn dual() -> SupportedProtocolVersions {
-        SupportedProtocolVersions::new([ProtocolVersion::V2026_07_28, ProtocolVersion::V2025_11_25])
-            .unwrap()
     }
 
     /// Serve the HTTP test server with `versions`, and return its URL.
@@ -170,9 +153,9 @@ mod tests {
 
     #[tokio::test]
     async fn clients_of_each_era_reach_a_dual_server() {
-        let (_server, url) = serve(dual()).await;
+        let (_server, url) = serve(SupportedProtocolVersions::default()).await;
         for (versions, era) in [
-            (dual(), Era::Modern),
+            (SupportedProtocolVersions::default(), Era::Modern),
             (SupportedProtocolVersions::legacy_only(), Era::Legacy),
         ] {
             let client = connect(&url, versions).await;
@@ -189,14 +172,14 @@ mod tests {
     #[tokio::test]
     async fn a_dual_client_falls_back_to_a_legacy_http_server() {
         let (_server, url) = serve(SupportedProtocolVersions::legacy_only()).await;
-        let client = connect(&url, dual()).await;
+        let client = connect(&url, SupportedProtocolVersions::default()).await;
         assert_eq!(client.era(), Some(Era::Legacy));
     }
 
     #[tokio::test]
     async fn subscriptions_stream_over_http() {
-        let (_server, url) = serve(dual()).await;
-        let client = connect(&url, dual()).await;
+        let (_server, url) = serve(SupportedProtocolVersions::default()).await;
+        let client = connect(&url, SupportedProtocolVersions::default()).await;
         let mut subscription = client
             .listen(SubscriptionFilter::default().with_tools_list_changed())
             .await
@@ -262,7 +245,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_server_checks_the_mirrored_headers() {
-        let (_server, url) = serve(dual()).await;
+        let (_server, url) = serve(SupportedProtocolVersions::default()).await;
         let call = request("tools/call", json!({"name": "echo"}), "2026-07-28");
         let good = [
             ("MCP-Protocol-Version", "2026-07-28"),
@@ -300,6 +283,30 @@ mod tests {
         assert_eq!(status, 400);
         assert_eq!(messages[0]["error"]["code"], -32022);
 
+        // The header must agree with a body that states a version, supported
+        // or not.
+        for version in ["2099-01-01", "v999"] {
+            let other = request("tools/list", json!({}), version);
+            let (status, _, messages) =
+                post(&url, &other, &[good[0], ("Mcp-Method", "tools/list")]).await;
+            assert_eq!(status, 400);
+            assert_eq!(messages[0]["error"]["code"], -32020, "{version}");
+        }
+
+        let initialize = request("initialize", json!({}), "2026-07-28");
+        let (status, _, messages) =
+            post(&url, &initialize, &[good[0], ("Mcp-Method", "initialize")]).await;
+        assert_eq!(status, 404);
+        assert_eq!(messages[0]["error"]["code"], -32601);
+
+        let mut malformed = request("tools/list", json!({}), "2026-07-28");
+        malformed["params"]["_meta"]["progressToken"] = json!(1.5);
+        let (status, _, messages) =
+            post(&url, &malformed, &[good[0], ("Mcp-Method", "tools/list")]).await;
+        assert_eq!(status, 400);
+        assert_eq!(messages[0]["error"]["code"], -32602);
+        assert_eq!(messages[0]["id"], 1);
+
         let unknown = request("vendor/nothing", json!({}), "2026-07-28");
         let (status, _, messages) = post(
             &url,
@@ -316,7 +323,7 @@ mod tests {
 
     #[tokio::test]
     async fn notifications_before_the_response_make_an_sse_response() {
-        let (_server, url) = serve(dual()).await;
+        let (_server, url) = serve(SupportedProtocolVersions::default()).await;
         let call = request(
             "tools/call",
             json!({"name": "log", "_meta": {"io.modelcontextprotocol/logLevel": "info"}}),
@@ -362,15 +369,16 @@ mod tests {
             json!(["2026-07-28"])
         );
 
-        let client = connect(&url, dual()).await;
+        let client = connect(&url, SupportedProtocolVersions::default()).await;
         assert_eq!(client.era(), Some(Era::Modern));
     }
 
     #[tokio::test]
     async fn closing_the_stream_cancels_the_request() {
         let (events_tx, mut events) = mpsc::unbounded_channel();
-        let (_server, url) = serve_with(dual(), Some(events_tx)).await;
-        let client = connect(&url, dual()).await;
+        let (_server, url) =
+            serve_with(SupportedProtocolVersions::default(), Some(events_tx)).await;
+        let client = connect(&url, SupportedProtocolVersions::default()).await;
         let request = CustomRequest::new("test/wait", ())
             .unwrap()
             .without_timeout();
@@ -393,7 +401,7 @@ mod tests {
     #[async_trait]
     impl ServerHandler for HeaderServer {
         async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
-            Ok(ServerDescription::new("header-http").with_tools(None))
+            Ok(ServerDescription::new("header-http").with_tools())
         }
 
         async fn list_tools(
@@ -426,7 +434,7 @@ mod tests {
             let region = arguments
                 .and_then(|arguments| arguments.get::<String>("region"))
                 .unwrap_or_default();
-            Ok(CallToolResponse::result(
+            Ok(CallToolResponse::Result(
                 CallToolResult::new().with_text_content(region),
             ))
         }
@@ -439,7 +447,6 @@ mod tests {
         let handle = Server::new(move || HeaderServer {
             lists: Arc::clone(&counter),
         })
-        .with_protocol_versions(dual())
         .serve_http("127.0.0.1:0")
         .await
         .expect("serve");
@@ -450,7 +457,7 @@ mod tests {
     #[tokio::test]
     async fn the_client_mirrors_annotated_arguments_into_headers() {
         let (_server, url, lists) = serve_headers().await;
-        let client = connect(&url, dual()).await;
+        let client = connect(&url, SupportedProtocolVersions::default()).await;
         let call = || client.call_tool("sql", json!({"region": "Hello, 世界", "query": "x"}));
 
         // The first call knows no schema: the server refuses it, and the
@@ -535,8 +542,8 @@ mod tests {
     impl ServerHandler for TaskHttpServer {
         async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
             Ok(ServerDescription::new("task-http")
-                .with_tools(None)
-                .with_extension(schema::TASKS_EXTENSION, json!({})))
+                .with_tools()
+                .with_tasks())
         }
 
         async fn call_tool(
@@ -549,10 +556,10 @@ mod tests {
                 task.cancelled().await;
                 Ok(CallToolResult::new())
             })?;
-            Ok(CallToolResponse::task(task))
+            Ok(CallToolResponse::Task(task))
         }
 
-        async fn get_task(&self, ctx: &ServerCtx, task_id: String) -> Result<schema::DetailedTask> {
+        async fn get_task(&self, ctx: &ServerCtx, task_id: String) -> Result<schema::Task> {
             self.tasks.get(ctx, &task_id)
         }
 
@@ -567,16 +574,12 @@ mod tests {
         let handle = Server::new(move || TaskHttpServer {
             tasks: tasks.clone(),
         })
-        .with_protocol_versions(dual())
         .serve_http("127.0.0.1:0")
         .await
         .expect("serve");
         let url = format!("http://{}", handle.bound_addr.as_ref().unwrap());
         let mut client = Client::new("task-client", "1.0.0")
-            .with_capabilities(
-                ClientCapabilities::default().with_extension(schema::TASKS_EXTENSION, json!({})),
-            )
-            .with_protocol_versions(dual());
+            .with_capabilities(ClientCapabilities::default().with_tasks());
         client.connect_http(&url).await.expect("connect");
 
         let CallToolResponse::Task(created) = client
@@ -586,9 +589,9 @@ mod tests {
         else {
             panic!("expected a task");
         };
-        let id = created.task.task_id;
+        let id = created.task_id;
         let working = client.get_task(&id).await.expect("get");
-        assert_eq!(working.task.status, schema::TaskStatus::Working);
+        assert_eq!(working.status(), schema::TaskStatus::Working);
 
         let mut subscription = client
             .listen(SubscriptionFilter::default().with_task(id.clone()))
@@ -598,8 +601,8 @@ mod tests {
         client.cancel_task(&id).await.expect("cancel");
         match subscription.next().await {
             Some(ServerNotification::TaskStatus { params }) => {
-                assert_eq!(params.task.task_id, id);
-                assert_eq!(params.task.status, schema::TaskStatus::Cancelled);
+                assert_eq!(params.task_id, id);
+                assert_eq!(params.status(), schema::TaskStatus::Cancelled);
             }
             other => panic!("expected a task status, got {other:?}"),
         }

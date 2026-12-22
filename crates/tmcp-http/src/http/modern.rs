@@ -25,7 +25,7 @@ use tmcp::{
     schema::{
         Era, HEADER_MISMATCH, JSONRPCMessage, JSONRPCRequest, JSONRPCResponse,
         MCP_PARAM_HEADER_PREFIX, METHOD_NOT_FOUND, MISSING_REQUIRED_CLIENT_CAPABILITY,
-        ServerNotification, UNSUPPORTED_PROTOCOL_VERSION,
+        ProtocolVersion, ServerNotification, UNSUPPORTED_PROTOCOL_VERSION,
     },
 };
 use tokio::{sync::mpsc, task::yield_now};
@@ -95,11 +95,14 @@ pub fn mirrored_name(request: &JSONRPCRequest) -> Option<String> {
 }
 
 /// Check that the mirrored headers of a modern request match its body.
-fn check_headers(
-    headers: &HeaderMap,
-    request: &JSONRPCRequest,
-    version: &str,
-) -> Result<(), Error> {
+fn check_headers(headers: &HeaderMap, request: &JSONRPCRequest) -> Result<(), Error> {
+    let version = request
+        .request
+        .params
+        .as_ref()
+        .and_then(|params| params._meta.as_ref())
+        .and_then(|meta| meta.protocol_version.as_ref())
+        .map_or("", ProtocolVersion::as_str);
     let header = |name: &str| -> Result<Option<String>, Error> {
         headers
             .get(name)
@@ -251,6 +254,7 @@ pub async fn serve(
     keep_alive: Duration,
 ) -> Response {
     let id = request.id.clone();
+    let routed = check_headers(headers, &request).and(routed);
     let request_context = match routed {
         Ok(request_context) => request_context,
         Err(error) => {
@@ -261,9 +265,7 @@ pub async fn serve(
             return json(status, error_response(Era::Modern, id, error));
         }
     };
-    let checked = check_headers(headers, &request, request_context.protocol_version.as_str())
-        .and_then(|()| param_headers(headers));
-    match checked {
+    match param_headers(headers) {
         // The endpoint checks the parameter headers of a tool call against
         // the tool's annotations.
         Ok(params) if request.request.method == "tools/call" => {

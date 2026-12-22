@@ -78,7 +78,7 @@ pub enum ParamsKind {
 pub enum ToolReturnKind {
     /// Tool returns `Result<CallToolResult>` (tmcp::Result).
     CallResult,
-    /// Tool returns `Result<CreateTaskResult>` (tmcp::Result): it always
+    /// Tool returns `Result<Task>` (tmcp::Result): it always
     /// answers with a task, and needs a client that accepts tasks.
     TaskResult,
     /// Tool returns `Result<CallToolResponse>` (tmcp::Result).
@@ -236,7 +236,7 @@ pub const FORWARDERS: &[ForwarderSpec] = &[
         arg: "get_task_fn",
         trait_method: "get_task",
         params: &[ForwarderParam::Ctx, ForwarderParam::Str("task_id")],
-        payload: Some("DetailedTask"),
+        payload: Some("Task"),
         cap: ForwarderCap::Tasks,
     },
     ForwarderSpec {

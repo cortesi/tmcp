@@ -8,7 +8,7 @@ use crate::{
     Error, Result,
     schema::{
         ClientCapabilities, Era, Implementation, JSONRPCRequest, LoggingLevel, ProtocolVersion,
-        RequestMeta, ServerCapabilities, SupportedProtocolVersions,
+        RequestMeta, ServerCapabilities, SupportedProtocolVersions, legacy::is_legacy_method,
     },
 };
 
@@ -120,18 +120,6 @@ pub enum Routed {
     Request(Box<RequestContext>),
 }
 
-/// Methods that exist only in the legacy era.
-fn legacy_only_method(method: &str) -> bool {
-    matches!(
-        method,
-        "initialize"
-            | "ping"
-            | "logging/setLevel"
-            | "resources/subscribe"
-            | "resources/unsubscribe"
-    )
-}
-
 /// Methods that exist only in the modern era. The task methods belong to
 /// the Tasks extension, which is modern only.
 fn modern_only_method(method: &str) -> bool {
@@ -143,10 +131,10 @@ fn modern_only_method(method: &str) -> bool {
 
 /// Route one request of a connection.
 ///
-/// `initialize` starts the legacy handshake. A request whose `_meta` names a
-/// protocol version is modern: the version must be a modern version that the
-/// server supports, and the request must declare its client capabilities. A
-/// request without one is legacy, and needs the handshake first.
+/// A request whose `_meta` names a protocol version is modern: the version
+/// must be a modern version that the server supports, and the request must
+/// declare its client capabilities. Any other request is legacy: `initialize`
+/// starts the handshake, and the rest need it first.
 ///
 /// # Errors
 ///
@@ -157,32 +145,31 @@ pub fn route(
     versions: &SupportedProtocolVersions,
 ) -> Result<Routed> {
     let method = request.request.method.as_str();
-    if method == "initialize" {
-        return Ok(Routed::Initialize);
-    }
     // A server without modern versions is a legacy server: like a server of
     // 2025-11-25, it ignores the modern `_meta` and knows no modern method,
     // so a probing client falls back to `initialize`.
+    let modern = versions.supports_era(Era::Modern);
     let meta = request
         .request
         .params
         .as_ref()
         .and_then(|params| params._meta.as_ref())
-        .filter(|_| versions.supports_era(Era::Modern));
+        .filter(|_| modern);
+    if let Some(version) = meta.and_then(|meta| meta.protocol_version.as_ref())
+        && (version.era() != Era::Modern || !versions.contains(version))
+    {
+        return Err(unsupported_version(versions, version.as_str()));
+    }
     if let Some(context) = meta.and_then(RequestContext::from_meta) {
-        let context = context?;
-        if context.era() != Era::Modern || !versions.contains(&context.protocol_version) {
-            return Err(unsupported_version(
-                versions,
-                context.protocol_version.as_str(),
-            ));
-        }
-        if legacy_only_method(method) {
+        if is_legacy_method(method) {
             return Err(Error::MethodNotFound(method.to_owned()));
         }
-        return Ok(Routed::Request(Box::new(context)));
+        return Ok(Routed::Request(Box::new(context?)));
     }
-    if modern_only_method(method) {
+    if method == "initialize" {
+        return Ok(Routed::Initialize);
+    }
+    if modern_only_method(method) && (legacy.is_some() || !modern) {
         return Err(Error::MethodNotFound(method.to_owned()));
     }
     let Some(session) = legacy else {
@@ -260,14 +247,14 @@ mod tests {
         }))
     }
 
-    fn dual() -> SupportedProtocolVersions {
-        SupportedProtocolVersions::new([ProtocolVersion::V2026_07_28, ProtocolVersion::V2025_11_25])
-            .unwrap()
-    }
-
     #[test]
     fn modern_requests_route_with_their_context() {
-        let routed = route(&modern("tools/list", "2026-07-28"), None, &dual()).unwrap();
+        let routed = route(
+            &modern("tools/list", "2026-07-28"),
+            None,
+            &SupportedProtocolVersions::default(),
+        )
+        .unwrap();
         let Routed::Request(context) = routed else {
             panic!("not a request")
         };
@@ -277,7 +264,12 @@ mod tests {
     #[test]
     fn unsupported_and_legacy_versions_in_meta_are_refused() {
         for version in ["2027-01-01", "2025-11-25"] {
-            let error = route(&modern("tools/list", version), None, &dual()).unwrap_err();
+            let error = route(
+                &modern("tools/list", version),
+                None,
+                &SupportedProtocolVersions::default(),
+            )
+            .unwrap_err();
             let Error::UnsupportedProtocolVersion {
                 supported,
                 requested,
@@ -286,7 +278,7 @@ mod tests {
                 panic!("wrong error: {error:?}")
             };
             assert_eq!(requested, version);
-            assert_eq!(supported, ["2026-07-28", "2025-11-25"]);
+            assert_eq!(supported, ["2026-07-28", "2025-11-25", "2025-06-18"]);
         }
     }
 
@@ -297,11 +289,15 @@ mod tests {
             "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}
         }));
         assert!(matches!(
-            route(&missing, None, &dual()),
+            route(&missing, None, &SupportedProtocolVersions::default()),
             Err(Error::InvalidParams(_))
         ));
         assert!(matches!(
-            route(&modern("ping", "2026-07-28"), None, &dual()),
+            route(
+                &modern("ping", "2026-07-28"),
+                None,
+                &SupportedProtocolVersions::default()
+            ),
             Err(Error::MethodNotFound(_))
         ));
     }
@@ -310,7 +306,7 @@ mod tests {
     fn unmarked_requests_need_a_handshake() {
         let unmarked = request(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
         assert!(matches!(
-            route(&unmarked, None, &dual()),
+            route(&unmarked, None, &SupportedProtocolVersions::default()),
             Err(Error::InvalidParams(_))
         ));
         let session = LegacySession {
@@ -321,12 +317,20 @@ mod tests {
             log_level: Mutex::new(None),
         };
         assert!(matches!(
-            route(&unmarked, Some(&session), &dual()),
+            route(
+                &unmarked,
+                Some(&session),
+                &SupportedProtocolVersions::default()
+            ),
             Ok(Routed::Request(_))
         ));
         let discover = request(json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover"}));
         assert!(matches!(
-            route(&discover, Some(&session), &dual()),
+            route(
+                &discover,
+                Some(&session),
+                &SupportedProtocolVersions::default()
+            ),
             Err(Error::MethodNotFound(_))
         ));
     }
@@ -334,11 +338,19 @@ mod tests {
     #[test]
     fn legacy_negotiation_falls_back_to_the_newest_legacy_version() {
         assert_eq!(
-            negotiate_legacy(&ProtocolVersion::V2025_11_25, &dual()).unwrap(),
+            negotiate_legacy(
+                &ProtocolVersion::V2025_11_25,
+                &SupportedProtocolVersions::default()
+            )
+            .unwrap(),
             ProtocolVersion::V2025_11_25
         );
         assert_eq!(
-            negotiate_legacy(&ProtocolVersion::V2026_07_28, &dual()).unwrap(),
+            negotiate_legacy(
+                &ProtocolVersion::V2026_07_28,
+                &SupportedProtocolVersions::default()
+            )
+            .unwrap(),
             ProtocolVersion::V2025_11_25
         );
         assert!(

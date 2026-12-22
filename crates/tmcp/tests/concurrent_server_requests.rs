@@ -12,8 +12,8 @@ mod tests {
     use tmcp::{
         Arguments, ClientCtx, ClientHandler, Result, ServerCtx, ServerHandler,
         schema::{
-            CallToolResponse, CallToolResult, ElicitAction, ElicitRequestFormParams,
-            ElicitRequestParams, ElicitResult, ElicitSchema, ServerDescription,
+            CallToolResponse, CallToolResult, ElicitAction, ElicitRequestParams, ElicitResult,
+            ElicitSchema, ServerDescription, SupportedProtocolVersions,
         },
         testutils::connected_client_and_server_with_conn,
     };
@@ -38,19 +38,9 @@ mod tests {
             _name: String,
             _arguments: Option<Arguments>,
         ) -> Result<CallToolResponse> {
-            let params = ElicitRequestParams::Form(ElicitRequestFormParams {
-                mode: None,
-                message: "Need input".to_string(),
-                requested_schema: ElicitSchema {
-                    schema: None,
-                    schema_type: "object".to_string(),
-                    properties: HashMap::new(),
-                    required: None,
-                },
-                _meta: None,
-            });
+            let params = ElicitRequestParams::form("Need input", ElicitSchema::new());
             let result = context.elicit(params).await?;
-            Ok(CallToolResponse::result(
+            Ok(CallToolResponse::Result(
                 CallToolResult::new().with_text_content(format!("{:?}", result.action)),
             ))
         }
@@ -92,10 +82,10 @@ mod tests {
             release: release.clone(),
         };
 
-        let (mut client, server) =
-            connected_client_and_server_with_conn(|| ElicitingServer, handler)
-                .await
-                .unwrap();
+        let (client, server) = connected_client_and_server_with_conn(|| ElicitingServer, handler)
+            .await
+            .unwrap();
+        let mut client = client.with_protocol_versions(SupportedProtocolVersions::legacy_only());
         client.init().await.unwrap();
 
         let client = Arc::new(client);

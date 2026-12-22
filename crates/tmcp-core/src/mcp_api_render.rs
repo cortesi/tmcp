@@ -129,7 +129,6 @@ fn render_server(out: &mut String, server: &Map<String, Value>, theme: RenderThe
     if let Some(server_info) = server.get("serverInfo").and_then(Value::as_object) {
         render_server_info(out, server_info, theme);
     }
-    render_optional_field(out, server, "protocolVersion", "Protocol", theme, 1);
     render_optional_field(out, server, "instructions", "Instructions", theme, 1);
     if let Some(capabilities) = server.get("capabilities") {
         push_line(out, 1, &theme.label("Capabilities"));
@@ -138,13 +137,7 @@ fn render_server(out: &mut String, server: &Map<String, Value>, theme: RenderThe
     render_extra_fields(
         out,
         server,
-        &[
-            "protocolVersion",
-            "supportedVersions",
-            "serverInfo",
-            "instructions",
-            "capabilities",
-        ],
+        &["serverInfo", "instructions", "capabilities"],
         theme,
         1,
     );
@@ -1061,7 +1054,7 @@ const SCHEMA_KEYS: &[&str] = &[
 ];
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test fixtures")]
 mod tests {
     use serde_json::{Value, json};
 
@@ -1079,7 +1072,6 @@ mod tests {
     fn render_mcp_api_value_can_emit_color() {
         let api = json!({
             "server": {
-                "protocolVersion": "2025-11-25",
                 "capabilities": {},
                 "serverInfo": { "name": "server", "version": "1.0.0" }
             },
@@ -1104,8 +1096,7 @@ mod tests {
             r#"
             {
                 "server": {
-                    "protocolVersion": "2025-11-25",
-                    "capabilities": {
+                        "capabilities": {
                         "tools": { "listChanged": true }
                     },
                     "serverInfo": {

@@ -8,7 +8,7 @@ mod tests {
     use serde_json::{Value, json};
     use tmcp::{
         Client, CustomRequest, Error, Result, Server, ServerCtx, ServerHandle, ServerHandler,
-        schema::{Era, ProtocolVersion, ServerDescription, SupportedProtocolVersions},
+        schema::{Era, ServerDescription, SupportedProtocolVersions},
         testutils::make_duplex_pair,
     };
     use tokio::sync::mpsc;
@@ -55,12 +55,6 @@ mod tests {
         }
     }
 
-    /// The dual-era version set.
-    fn dual() -> SupportedProtocolVersions {
-        SupportedProtocolVersions::new([ProtocolVersion::V2026_07_28, ProtocolVersion::V2025_11_25])
-            .unwrap()
-    }
-
     /// Connect a client of `versions` to a dual-era custom server.
     async fn connect(
         versions: SupportedProtocolVersions,
@@ -70,8 +64,7 @@ mod tests {
         let server = ServerHandle::from_stream(
             Server::new(move || CustomServer {
                 events: events_tx.clone(),
-            })
-            .with_protocol_versions(dual()),
+            }),
             server_reader,
             server_writer,
         )
@@ -89,7 +82,7 @@ mod tests {
     #[tokio::test]
     async fn custom_methods_reach_the_server_in_both_eras() {
         for (versions, era) in [
-            (dual(), Era::Modern),
+            (SupportedProtocolVersions::default(), Era::Modern),
             (SupportedProtocolVersions::legacy_only(), Era::Legacy),
         ] {
             let (client, _server, _events) = connect(versions).await;
@@ -106,7 +99,7 @@ mod tests {
 
     #[tokio::test]
     async fn modern_custom_requests_carry_the_protocol_meta() {
-        let (client, _server, _events) = connect(dual()).await;
+        let (client, _server, _events) = connect(SupportedProtocolVersions::default()).await;
         let request = CustomRequest::new("test/echo", ()).unwrap();
         let answer: Value = client.send_request(request).await.expect("echo");
         assert_eq!(
@@ -117,7 +110,7 @@ mod tests {
 
     #[tokio::test]
     async fn payload_limits_apply_on_both_sides() {
-        let (client, _server, _events) = connect(dual()).await;
+        let (client, _server, _events) = connect(SupportedProtocolVersions::default()).await;
         let big = CustomRequest::new("test/echo", json!({"data": "y".repeat(2048)})).unwrap();
         let error = client.send_request::<Value>(big).await.unwrap_err();
         assert!(matches!(error, Error::InvalidParams(_)), "{error:?}");
@@ -146,7 +139,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_deadline_cancels_the_request_on_the_server() {
-        let (client, _server, mut events) = connect(dual()).await;
+        let (client, _server, mut events) = connect(SupportedProtocolVersions::default()).await;
         let request = CustomRequest::new("test/wait", ())
             .unwrap()
             .with_timeout(Duration::from_secs(2));
@@ -158,7 +151,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_the_request_cancels_it_on_the_server() {
-        let (client, _server, mut events) = connect(dual()).await;
+        let (client, _server, mut events) = connect(SupportedProtocolVersions::default()).await;
         let request = CustomRequest::new("test/wait", ())
             .unwrap()
             .without_timeout();

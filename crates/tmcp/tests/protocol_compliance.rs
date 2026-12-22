@@ -70,7 +70,7 @@ impl ServerHandler for TestConnection {
     async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
         Ok(ServerDescription::new("test-server")
             .with_version("1.0.0")
-            .with_tools(Some(true)))
+            .with_tools_list_changed())
     }
 
     async fn list_tools(
@@ -94,39 +94,39 @@ impl ServerHandler for TestConnection {
         match name.as_str() {
             "echo" => {
                 let Some(args) = arguments else {
-                    let result: CallToolResult =
-                        ToolError::invalid_input("echo: Missing arguments").into();
-                    return Ok(CallToolResponse::result(result));
+                    return ToolError::invalid_input("echo: Missing arguments")
+                        .into_result()
+                        .map(CallToolResponse::Result);
                 };
                 let Some(message) = args.get::<String>("message") else {
-                    let result: CallToolResult =
-                        ToolError::invalid_input("echo: Missing message parameter").into();
-                    return Ok(CallToolResponse::result(result));
+                    return ToolError::invalid_input("echo: Missing message parameter")
+                        .into_result()
+                        .map(CallToolResponse::Result);
                 };
 
-                Ok(CallToolResponse::result(
+                Ok(CallToolResponse::Result(
                     CallToolResult::new().with_text_content(message),
                 ))
             }
             "add" => {
                 let Some(args) = arguments else {
-                    let result: CallToolResult =
-                        ToolError::invalid_input("add: Missing arguments").into();
-                    return Ok(CallToolResponse::result(result));
+                    return ToolError::invalid_input("add: Missing arguments")
+                        .into_result()
+                        .map(CallToolResponse::Result);
                 };
 
                 let Some(a) = args.get::<f64>("a") else {
-                    let result: CallToolResult =
-                        ToolError::invalid_input("add: Missing or invalid 'a' parameter").into();
-                    return Ok(CallToolResponse::result(result));
+                    return ToolError::invalid_input("add: Missing or invalid 'a' parameter")
+                        .into_result()
+                        .map(CallToolResponse::Result);
                 };
                 let Some(b) = args.get::<f64>("b") else {
-                    let result: CallToolResult =
-                        ToolError::invalid_input("add: Missing or invalid 'b' parameter").into();
-                    return Ok(CallToolResponse::result(result));
+                    return ToolError::invalid_input("add: Missing or invalid 'b' parameter")
+                        .into_result()
+                        .map(CallToolResponse::Result);
                 };
 
-                Ok(CallToolResponse::result(
+                Ok(CallToolResponse::Result(
                     CallToolResult::new().with_text_content(format!("{}", a + b)),
                 ))
             }

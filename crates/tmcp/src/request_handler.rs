@@ -31,9 +31,9 @@ use crate::{
         INVALID_PARAMS, Implementation, InputRequiredResult, JSONRPC_VERSION, JSONRPCMessage,
         JSONRPCNotification, JSONRPCRequest, JSONRPCResponse, LoggingLevel, METHOD_NOT_FOUND,
         MISSING_REQUIRED_CLIENT_CAPABILITY, MissingClientCapabilityData, Notification,
-        NotificationParams, ProtocolVersion, RESOURCE_NOT_FOUND, Request, RequestId, RequestMeta,
-        RequestParams, ResultType, ServerRequest, UNSUPPORTED_PROTOCOL_VERSION,
-        UnsupportedProtocolVersionData,
+        NotificationParams, ProtocolVersion, Request, RequestId, RequestMeta, RequestParams,
+        ResultType, ServerRequest, TASKS_EXTENSION, UNSUPPORTED_PROTOCOL_VERSION,
+        UnsupportedProtocolVersionData, legacy,
     },
     transport::TransportStream,
 };
@@ -223,7 +223,7 @@ impl OutboundRequest {
         self.cancel = None;
         received.map_err(|_recv_error| {
             if self.handler.inner.shutting_down.load(Ordering::Acquire) {
-                Error::TransportDisconnected
+                Error::ConnectionClosed
             } else {
                 Error::Protocol("Response channel closed unexpectedly".to_string())
             }
@@ -446,6 +446,11 @@ impl RequestHandler {
         let mut request = request_body(&request)?;
         self.apply_modern(&mut request);
         let method = request.method.clone();
+        let accepts_task = self.modern().is_some_and(|modern| {
+            modern
+                .client_capabilities
+                .supports_extension(TASKS_EXTENSION)
+        });
         let cancellations = self
             .inner
             .cancellations
@@ -453,7 +458,7 @@ impl RequestHandler {
             .ok()
             .and_then(|sender| sender.clone());
         self.send_pending(request, timeout_override, cancellations, move |response| {
-            Self::decode_response(&method, response)
+            Self::decode_response(&method, accepts_task, response)
         })
         .await
     }
@@ -573,7 +578,7 @@ impl RequestHandler {
     /// Send a message through the transport.
     pub async fn send_message(&self, message: JSONRPCMessage) -> Result<()> {
         if self.inner.shutting_down.load(Ordering::Acquire) {
-            return Err(Error::TransportDisconnected);
+            return Err(Error::ConnectionClosed);
         }
 
         // Lock the transport option
@@ -628,8 +633,13 @@ impl RequestHandler {
     }
 
     /// Decode a response payload into the expected result type, as a client
-    /// receives it.
-    pub(crate) fn decode_response<Res>(method: &str, response: JSONRPCResponse) -> Result<Res>
+    /// receives it. `accepts_task` tells whether the sender of the request
+    /// declared the Tasks extension.
+    pub(crate) fn decode_response<Res>(
+        method: &str,
+        accepts_task: bool,
+        response: JSONRPCResponse,
+    ) -> Result<Res>
     where
         Res: DeserializeOwned,
     {
@@ -639,33 +649,38 @@ impl RequestHandler {
                 if let Some(meta) = response.result._meta {
                     result_value.insert("_meta".to_string(), serde_json::Value::Object(meta));
                 }
-                // A result without `resultType` is a complete legacy result.
-                let result_type = result_value
-                    .remove("resultType")
-                    .and_then(|value| value.as_str().map(ResultType::from))
-                    .unwrap_or_default();
-                match result_type {
-                    ResultType::Complete | ResultType::Task => {}
+                // `resultType` belongs to the envelope of the result, except
+                // for a task and an input-required result, which carry it.
+                let result_value = serde_json::Value::Object(result_value);
+                let result_type = ResultType::of(&result_value).map_err(|error| {
+                    Error::Protocol(format!(
+                        "invalid resultType in the result of {method}: {error}"
+                    ))
+                })?;
+                let result_value = match result_type {
+                    ResultType::Complete => {
+                        let mut result_value = result_value;
+                        if let Some(object) = result_value.as_object_mut() {
+                            object.remove("resultType");
+                        }
+                        result_value
+                    }
                     ResultType::InputRequired => {
-                        result_value.insert("resultType".to_owned(), "input_required".into());
-                        let input: InputRequiredResult =
-                            serde_json::from_value(serde_json::Value::Object(result_value))
-                                .map_err(|e| {
-                                    Error::Protocol(format!("Invalid input-required result: {e}"))
-                                })?;
+                        let input: InputRequiredResult = serde_json::from_value(result_value)
+                            .map_err(|e| {
+                                Error::Protocol(format!("Invalid input-required result: {e}"))
+                            })?;
                         return Err(Error::InputRequired(Box::new(input)));
                     }
-                    ResultType::Other(other) => {
+                    ResultType::Task if accepts_task && method == "tools/call" => result_value,
+                    ResultType::Task => {
                         return Err(Error::Protocol(format!(
-                            "unknown resultType `{other}` in the result of {method}"
+                            "the peer answered {method} with a task, which this request does \
+                             not accept"
                         )));
                     }
-                }
-                if result_type == ResultType::Task {
-                    result_value.insert("resultType".to_owned(), "task".into());
-                }
-
-                serde_json::from_value(serde_json::Value::Object(result_value))
+                };
+                serde_json::from_value(result_value)
                     .map_err(|e| Error::Protocol(format!("Failed to deserialize response: {e}")))
             }
             JSONRPCResponse::Error(error) => Err(error_from_response(method, error.error)),
@@ -720,7 +735,7 @@ pub fn error_from_response(method: &str, error: ErrorObject) -> Error {
         .map(str::to_owned);
     match error.code {
         METHOD_NOT_FOUND => Error::MethodNotFound(error.message),
-        RESOURCE_NOT_FOUND => Error::ResourceNotFound {
+        legacy::RESOURCE_NOT_FOUND => Error::ResourceNotFound {
             uri: uri.unwrap_or_default(),
         },
         INVALID_PARAMS => match uri {
@@ -728,16 +743,17 @@ pub fn error_from_response(method: &str, error: ErrorObject) -> Error {
             _ => Error::InvalidParams(format!("{}: {}", method, error.message)),
         },
         UNSUPPORTED_PROTOCOL_VERSION => {
-            match error.data.and_then(|data| {
-                serde_json::from_value::<UnsupportedProtocolVersionData>(data).ok()
-            }) {
-                Some(data) => Error::UnsupportedProtocolVersion {
-                    supported: data.supported,
-                    requested: data.requested,
-                },
-                None => {
-                    Error::Protocol(format!("JSON-RPC error {}: {}", error.code, error.message))
-                }
+            // Without its data, the error still says that the peer refuses
+            // the version, and names none that it supports.
+            let data = error
+                .data
+                .and_then(|data| {
+                    serde_json::from_value::<UnsupportedProtocolVersionData>(data).ok()
+                })
+                .unwrap_or_default();
+            Error::UnsupportedProtocolVersion {
+                supported: data.supported,
+                requested: data.requested,
             }
         }
         MISSING_REQUIRED_CLIENT_CAPABILITY => Error::MissingClientCapability(Box::new(
@@ -975,14 +991,49 @@ mod tests {
             },
         });
 
-        let error = RequestHandler::decode_response::<serde_json::Value>("tools/call", response)
-            .expect_err("authorization error");
+        let error =
+            RequestHandler::decode_response::<serde_json::Value>("tools/call", false, response)
+                .expect_err("authorization error");
 
         assert!(matches!(error, Error::AuthorizationFailed(_)));
         assert!(
             error
                 .to_string()
                 .contains("Authorization failed: HTTP 401 Unauthorized")
+        );
+    }
+
+    /// Decode a result of `method` with the members `result`.
+    fn decode(
+        method: &str,
+        accepts_task: bool,
+        result: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let response = serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "result": result
+        }))
+        .unwrap();
+        RequestHandler::decode_response(method, accepts_task, response)
+    }
+
+    #[test]
+    fn a_result_type_that_the_request_cannot_have_is_a_protocol_error() {
+        use serde_json::json;
+
+        for (method, accepts_task, result) in [
+            ("tools/call", true, json!({"resultType": 1})),
+            ("tools/call", true, json!({"resultType": "vendor"})),
+            ("tools/call", false, json!({"resultType": "task"})),
+            ("prompts/get", true, json!({"resultType": "task"})),
+        ] {
+            let error = decode(method, accepts_task, &result).unwrap_err();
+            assert!(matches!(error, Error::Protocol(_)), "{result}: {error:?}");
+        }
+        decode("tools/call", true, &json!({"resultType": "task"})).unwrap();
+        // An older peer sends no type for a complete result.
+        assert_eq!(
+            decode("tools/list", false, &json!({"tools": []})).unwrap(),
+            json!({"tools": []})
         );
     }
 }

@@ -18,7 +18,7 @@ use crate::schema::{
 #[serde(rename_all = "camelCase")]
 pub struct McpApi {
     /// The server's description for the inspection client: its software,
-    /// capabilities, and instructions, at the inspection's protocol version.
+    /// capabilities, and instructions.
     pub server: ServerDescription,
     /// Tools advertised by `tools/list`.
     pub tools: Vec<Tool>,

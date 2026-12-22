@@ -9,12 +9,15 @@ use crate::{
     context::{ClientCtx, ServerCtx},
     custom::CUSTOM_PAYLOAD_LIMIT,
     schema::{
-        self, CallToolResponse, CallToolResult, ClientRequest, Cursor, ElicitRequestParams,
-        ElicitResult, GetPromptResult, ListPromptsResult, ListResourceTemplatesResult,
-        ListResourcesResult, ListRootsResult, ListToolsResult, LoggingLevel, ReadResourceResult,
-        ServerDescription, ServerRequest,
+        self, CallToolResponse, ClientRequest, Cursor, ElicitRequestParams, ElicitResult,
+        GetPromptResult, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
+        ListRootsResult, ListToolsResult, LoggingLevel, ReadResourceResult, ServerDescription,
+        ServerRequest,
     },
 };
+
+/// The most values that one completion result carries.
+const MAX_COMPLETION_VALUES: usize = 100;
 
 /// Handler trait that client implementers must implement.
 ///
@@ -301,7 +304,11 @@ pub trait ServerHandler: Send + Sync {
         Err(Error::PromptNotFound(name))
     }
 
-    /// Handle completion request
+    /// Complete an argument of a prompt or a resource template, for
+    /// `completion/complete`.
+    ///
+    /// A result carries at most 100 values: the server cuts a longer list and
+    /// sets `has_more`.
     async fn complete(
         &self,
         _context: &ServerCtx,
@@ -309,15 +316,7 @@ pub trait ServerHandler: Send + Sync {
         _argument: schema::ArgumentInfo,
         _context_info: Option<schema::CompleteContext>,
     ) -> Result<schema::CompleteResult> {
-        Ok(schema::CompleteResult {
-            completion: schema::CompletionInfo {
-                values: vec![],
-                total: None,
-                has_more: None,
-            },
-            _meta: None,
-            _extra: Default::default(),
-        })
+        Err(Error::MethodNotFound("completion/complete".to_owned()))
     }
 
     /// Set logging level
@@ -350,11 +349,7 @@ pub trait ServerHandler: Send + Sync {
     /// An unknown task, or one that another principal owns, is
     /// `Error::InvalidParams`. [`crate::TaskStore`] implements the task
     /// methods.
-    async fn get_task(
-        &self,
-        _context: &ServerCtx,
-        task_id: String,
-    ) -> Result<schema::DetailedTask> {
+    async fn get_task(&self, _context: &ServerCtx, task_id: String) -> Result<schema::Task> {
         Err(Error::InvalidParams(format!("unknown task {task_id}")))
     }
 
@@ -496,8 +491,7 @@ pub trait ServerHandler: Send + Sync {
                 match result {
                     Ok(result) => serialize_result(Ok(result)),
                     Err(Error::InvalidParams(message)) => {
-                        let tool_result: CallToolResult = ToolError::invalid_input(message).into();
-                        serialize_result(Ok(CallToolResponse::from(tool_result)))
+                        serialize_result(ToolError::invalid_input(message).into_result())
                     }
                     Err(err) => Err(err),
                 }
@@ -528,10 +522,16 @@ pub trait ServerHandler: Send + Sync {
                 argument,
                 context: completion_context,
                 _meta: _,
-            } => serialize_result(
-                self.complete(context, reference, argument, completion_context)
-                    .await,
-            ),
+            } => {
+                let mut result = self
+                    .complete(context, reference, argument, completion_context)
+                    .await?;
+                if result.completion.values.len() > MAX_COMPLETION_VALUES {
+                    result.completion.values.truncate(MAX_COMPLETION_VALUES);
+                    result.completion.has_more = Some(true);
+                }
+                serialize_result(Ok(result))
+            }
             ClientRequest::SetLevel { level, _meta: _ } => {
                 empty_result(self.set_level(context, level).await)
             }

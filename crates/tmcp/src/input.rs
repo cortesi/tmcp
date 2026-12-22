@@ -333,7 +333,7 @@ impl HeldTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{ElicitRequestFormParams, ElicitRequestParams, ElicitSchema};
+    use crate::schema::{ElicitRequestParams, ElicitSchema};
 
     fn current(log_level: Option<LoggingLevel>) -> Current {
         Current {
@@ -345,18 +345,9 @@ mod tests {
     }
 
     fn elicit() -> InputRequest {
-        InputRequest::Elicit(Box::new(ElicitRequestParams::Form(
-            ElicitRequestFormParams {
-                mode: None,
-                message: "name?".to_owned(),
-                requested_schema: ElicitSchema {
-                    schema: None,
-                    schema_type: "object".to_owned(),
-                    properties: Default::default(),
-                    required: None,
-                },
-                _meta: None,
-            },
+        InputRequest::Elicit(Box::new(ElicitRequestParams::form(
+            "name?",
+            ElicitSchema::new(),
         )))
     }
 

@@ -15,7 +15,10 @@ use std::{
 };
 
 use serde_json::{Map, Value};
-use tmcp::schema::{HeaderParam, JSONRPCMessage, JSONRPCRequest, JSONRPCResponse, Tool};
+use tmcp::{
+    Error, Result,
+    schema::{HeaderParam, JSONRPCMessage, JSONRPCRequest, JSONRPCResponse, Tool},
+};
 use tracing::warn;
 
 use super::modern::encode_header_value;
@@ -74,26 +77,34 @@ impl ToolCatalog {
 
     /// Return the `Mcp-Param-*` headers of a modern `tools/call`, with their
     /// values encoded for the wire. A tool that the catalog lacks has none.
-    pub fn headers(&self, request: &JSONRPCRequest) -> Vec<(String, String)> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidParams`] for an integer argument that a header
+    /// cannot carry exactly.
+    pub fn headers(&self, request: &JSONRPCRequest) -> Result<Vec<(String, String)>> {
         if request.request.method != "tools/call" {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let params = request.request.params.as_ref();
         let Some(name) = params
             .and_then(|params| params.other.get("name"))
             .and_then(Value::as_str)
         else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let Some(tool_params) = self.lock().get(name).cloned() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let arguments = params.and_then(|params| params.other.get("arguments"));
         tool_params
             .iter()
             .filter_map(|param| {
-                let value = param.value_in(arguments)?;
-                Some((param.header_name(), encode_header_value(&value)))
+                let value = param
+                    .value_in(arguments)
+                    .map_err(|error| Error::InvalidParams(error.to_string()))
+                    .transpose()?;
+                Some(value.map(|value| (param.header_name(), encode_header_value(&value))))
             })
             .collect()
     }
@@ -158,7 +169,7 @@ mod tests {
             panic!("a request");
         };
         assert_eq!(
-            catalog.headers(&call),
+            catalog.headers(&call).unwrap(),
             [(
                 "Mcp-Param-Region".to_owned(),
                 "=?base64?SGVsbG8sIOS4lueVjA==?=".to_owned()
@@ -169,6 +180,6 @@ mod tests {
             "jsonrpc": "2.0", "method": "notifications/tools/list_changed"
         }));
         catalog.observe(&list, &mut changed);
-        assert!(catalog.headers(&call).is_empty());
+        assert!(catalog.headers(&call).unwrap().is_empty());
     }
 }

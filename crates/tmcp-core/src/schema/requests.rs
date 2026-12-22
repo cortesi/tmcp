@@ -476,31 +476,6 @@ impl ClientRequest {
         }
     }
 
-    /// Return the request `_meta`, creating it when absent.
-    pub fn meta_mut(&mut self) -> &mut RequestMeta {
-        let meta = match self {
-            Self::Discover { _meta, .. }
-            | Self::SubscriptionsListen { _meta, .. }
-            | Self::Ping { _meta }
-            | Self::Initialize { _meta, .. }
-            | Self::Complete { _meta, .. }
-            | Self::SetLevel { _meta, .. }
-            | Self::GetPrompt { _meta, .. }
-            | Self::ListPrompts { _meta, .. }
-            | Self::ListResources { _meta, .. }
-            | Self::ListResourceTemplates { _meta, .. }
-            | Self::ReadResource { _meta, .. }
-            | Self::Subscribe { _meta, .. }
-            | Self::Unsubscribe { _meta, .. }
-            | Self::CallTool { _meta, .. }
-            | Self::ListTools { _meta, .. }
-            | Self::GetTask { _meta, .. }
-            | Self::UpdateTask { _meta, .. }
-            | Self::CancelTask { _meta, .. } => _meta,
-        };
-        meta.get_or_insert_with(RequestMeta::default)
-    }
-
     /// Get the method name for this request
     pub fn method(&self) -> &'static str {
         match self {
@@ -828,7 +803,7 @@ pub enum ServerNotification {
     TaskStatus {
         /// The task, with the details of its status.
         #[serde(flatten)]
-        params: DetailedTask,
+        params: Task,
     },
 }
 
@@ -899,7 +874,7 @@ impl ServerNotification {
     }
 
     /// Create a new TaskStatus notification
-    pub fn task_status(task: DetailedTask) -> Self {
+    pub fn task_status(task: Task) -> Self {
         Self::TaskStatus { params: task }
     }
 }
@@ -907,6 +882,22 @@ impl ServerNotification {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_task_status_notification_round_trips() {
+        let wire = serde_json::json!({
+            "method": "notifications/tasks",
+            "taskId": "t1",
+            "status": "completed",
+            "result": {"content": []},
+            "createdAt": "2026-01-01T00:00:00Z",
+            "lastUpdatedAt": "2026-01-01T00:00:01Z",
+            "ttlMs": null,
+            "_meta": {"io.modelcontextprotocol/subscriptionId": 1}
+        });
+        let notification: ServerNotification = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&notification).unwrap(), wire);
+    }
 
     #[test]
     fn test_paginated_request_serialization() {

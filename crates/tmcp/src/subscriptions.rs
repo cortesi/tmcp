@@ -97,7 +97,7 @@ pub fn matches(filter: &SubscriptionFilter, notification: &ServerNotification) -
         ServerNotification::TaskStatus { params } => filter
             .task_ids
             .as_ref()
-            .is_some_and(|ids| ids.contains(&params.task.task_id)),
+            .is_some_and(|ids| ids.contains(&params.task_id)),
         _ => false,
     }
 }
@@ -472,8 +472,8 @@ mod tests {
 
     fn caps() -> ServerCapabilities {
         ServerCapabilities::default()
-            .with_tools(Some(true))
-            .with_resources(Some(true), None)
+            .with_tools_list_changed()
+            .with_resources_subscribe()
     }
 
     #[test]

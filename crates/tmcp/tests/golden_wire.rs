@@ -31,9 +31,9 @@ mod tests {
                 .with_capabilities(
                     schema::ServerCapabilities::default()
                         .with_logging()
-                        .with_prompts(Some(false))
-                        .with_resources(None, Some(false))
-                        .with_tools(Some(true)),
+                        .with_prompts()
+                        .with_resources()
+                        .with_tools_list_changed(),
                 ))
         }
 
@@ -71,7 +71,7 @@ mod tests {
             let message: String = arguments
                 .and_then(|args| args.get("message"))
                 .unwrap_or_default();
-            Ok(schema::CallToolResponse::result(
+            Ok(schema::CallToolResponse::Result(
                 schema::CallToolResult::new().with_text_content(format!("echo: {message}")),
             ))
         }
@@ -185,33 +185,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_protocol_version_fails_before_negotiation() {
+    async fn an_unknown_offered_version_negotiates_the_newest_legacy_version() {
         use serde_json::json;
         use tmcp::testutils::WireConnection;
 
+        let initialize = |id: u32, version: serde_json::Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": version,
+                    "capabilities": {},
+                    "clientInfo": { "name": "golden-client", "version": "1.0.0" }
+                }
+            })
+        };
         let mut conn = WireConnection::start(|| GoldenServer)
             .await
             .expect("start wire server");
-        conn.send(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-02-29",
-                "capabilities": {},
-                "clientInfo": { "name": "golden-client", "version": "1.0.0" }
-            }
-        }))
-        .await;
-
+        conn.send(&initialize(1, json!(20250618))).await;
+        assert_eq!(conn.recv().await["error"]["code"], -32602);
+        conn.send(&initialize(2, json!("2025-02-29"))).await;
         let response = conn.recv().await;
-        assert_eq!(response["error"]["code"], -32602);
-        assert!(
-            response["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("invalid MCP protocol version")
-        );
+        assert_eq!(response["result"]["protocolVersion"], "2025-11-25");
     }
 
     #[tokio::test]

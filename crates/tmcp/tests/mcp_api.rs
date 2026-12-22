@@ -44,9 +44,9 @@ mod tests {
         async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
             Ok(ServerDescription::new("api-server")
                 .with_version("1.2.3")
-                .with_tools(Some(false))
-                .with_resources(Some(false), Some(true))
-                .with_prompts(Some(false)))
+                .with_tools()
+                .with_resources_list_changed()
+                .with_prompts())
         }
 
         async fn list_tools(
@@ -117,7 +117,7 @@ mod tests {
     #[async_trait]
     impl ServerHandler for CyclicToolsServer {
         async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
-            Ok(ServerDescription::new("cyclic-tools").with_tools(Some(false)))
+            Ok(ServerDescription::new("cyclic-tools").with_tools())
         }
 
         async fn list_tools(

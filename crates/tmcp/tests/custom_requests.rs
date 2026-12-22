@@ -24,8 +24,8 @@ mod tests {
         legacy::LegacyCtx,
         schema::{
             CallToolResponse, CallToolResult, ClientCapabilities, ClientRequest, GetPromptResult,
-            Implementation, InitializeResult, ListRootsResult, LoggingLevel, RequestId, Root,
-            ServerDescription, ServerNotification,
+            Implementation, ListRootsResult, LoggingLevel, ProtocolVersion, RequestId, Root,
+            ServerDescription, ServerNotification, legacy,
         },
         testutils::{connected_client_and_server_with_conn, make_duplex_pair},
     };
@@ -77,7 +77,7 @@ mod tests {
     #[async_trait]
     impl ServerHandler for Relay {
         async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
-            Ok(ServerDescription::new("relay").with_tools(None))
+            Ok(ServerDescription::new("relay").with_tools())
         }
 
         async fn call_tool(
@@ -273,16 +273,15 @@ mod tests {
                         next_id: AtomicI64::new(1),
                         _notifications: notifications,
                     };
-                    let protocol_version = "2025-11-25".parse().expect("protocol version");
-                    let initialized: InitializeResult = host
+                    let initialized: legacy::InitializeResult = host
                         .request(ClientRequest::initialize(
-                            protocol_version,
+                            ProtocolVersion::V2025_11_25,
                             ClientCapabilities::default(),
                             Implementation::new("test-client", "1.0.0"),
                         ))
                         .await
                         .expect("initialize");
-                    assert_eq!(initialized.protocol_version.to_string(), "2025-11-25");
+                    assert_eq!(initialized.protocol_version, ProtocolVersion::V2025_11_25);
                     host
                 }
             }
@@ -669,7 +668,7 @@ mod tests {
     impl ServerHandler for Saturator {
         async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
             Ok(ServerDescription::new("saturator")
-                .with_tools(None)
+                .with_tools()
                 .with_logging())
         }
 
@@ -824,9 +823,7 @@ mod tests {
     #[async_trait]
     impl ServerHandler for Tools {
         async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
-            Ok(ServerDescription::new("tools")
-                .with_tools(None)
-                .with_prompts(None))
+            Ok(ServerDescription::new("tools").with_tools().with_prompts())
         }
 
         async fn call_tool(

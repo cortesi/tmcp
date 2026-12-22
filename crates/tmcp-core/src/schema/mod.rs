@@ -28,8 +28,8 @@ mod era;
 mod icons;
 /// Implementation metadata.
 mod implementation;
-/// Initialization types.
-mod initialization;
+/// Types, methods, and projections of the legacy era only.
+pub mod legacy;
 /// Logging types.
 mod logging;
 /// Multi round-trip request types.
@@ -63,7 +63,6 @@ pub use elicitation::*;
 pub use era::*;
 pub use icons::*;
 pub use implementation::*;
-pub use initialization::*;
 pub use jsonrpc::*;
 pub use logging::*;
 pub use mrtr::*;

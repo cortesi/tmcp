@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use serde::{
-    Deserialize, Serialize,
+    Deserialize, Deserializer, Serialize, Serializer,
     de::{DeserializeOwned, Error as DeError},
 };
 use serde_json::{Value, json};
@@ -23,9 +23,20 @@ pub struct CallToolResult {
     #[serde(rename = "isError", skip_serializing_if = "Option::is_none")]
     /// Whether the tool call resulted in an error.
     pub is_error: Option<bool>,
-    #[serde(rename = "structuredContent", skip_serializing_if = "Option::is_none")]
-    /// Structured payload returned by the tool, if any.
+    #[serde(
+        rename = "structuredContent",
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    /// Structured payload returned by the tool, if any. A JSON `null` is a
+    /// payload.
     pub structured_content: Option<Value>,
+}
+
+/// Decode a field that is present, `null` included, as `Some`.
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 /// Strategy for extracting the semantic value from a tool result.
@@ -484,44 +495,58 @@ impl Default for CallToolResult {
 }
 
 /// The response to a `tools/call` request: a result, or the handle of a
-/// task of the Tasks extension (`resultType: "task"`).
-#[derive(Debug, Clone, Serialize)]
-#[serde(untagged)]
+/// task of the Tasks extension.
+///
+/// On the wire, `resultType: "task"` marks a task handle.
+#[derive(Debug, Clone)]
 pub enum CallToolResponse {
     /// The tool completed immediately.
     Result(CallToolResult),
     /// The tool created a task for out-of-band completion.
-    Task(CreateTaskResult),
+    Task(Task),
 }
 
-impl<'de> Deserialize<'de> for CallToolResponse {
-    /// Decode by `resultType`: a task handle says `task`, and anything else
-    /// is a tool result.
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        if ResultType::of(&value) == ResultType::Task {
-            serde_json::from_value(value)
-                .map(Self::Task)
-                .map_err(DeError::custom)
-        } else {
-            serde_json::from_value(value)
-                .map(Self::Result)
-                .map_err(DeError::custom)
+impl Serialize for CallToolResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        /// A task handle with its discriminator.
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Handle<'a> {
+            /// Always `task`.
+            result_type: ResultType,
+            /// The task.
+            #[serde(flatten)]
+            task: &'a Task,
+        }
+        match self {
+            Self::Result(result) => result.serialize(serializer),
+            Self::Task(task) => Handle {
+                result_type: ResultType::Task,
+                task,
+            }
+            .serialize(serializer),
         }
     }
 }
 
+impl<'de> Deserialize<'de> for CallToolResponse {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut value = Value::deserialize(deserializer)?;
+        match ResultType::of(&value).map_err(DeError::custom)? {
+            ResultType::Complete => serde_json::from_value(value).map(Self::Result),
+            ResultType::Task => {
+                if let Some(object) = value.as_object_mut() {
+                    object.remove("resultType");
+                }
+                serde_json::from_value(value).map(Self::Task)
+            }
+            ResultType::InputRequired => Err(DeError::custom("the result is input_required")),
+        }
+        .map_err(DeError::custom)
+    }
+}
+
 impl CallToolResponse {
-    /// Create an immediate tool-call response.
-    pub fn result(result: CallToolResult) -> Self {
-        Self::Result(result)
-    }
-
-    /// Create a task-created tool-call response.
-    pub fn task(result: CreateTaskResult) -> Self {
-        Self::Task(result)
-    }
-
     /// Consume the response and return the immediate tool result, if present.
     pub fn into_result(self) -> Option<CallToolResult> {
         match self {
@@ -537,9 +562,9 @@ impl From<CallToolResult> for CallToolResponse {
     }
 }
 
-impl From<CreateTaskResult> for CallToolResponse {
-    fn from(result: CreateTaskResult) -> Self {
-        Self::Task(result)
+impl From<Task> for CallToolResponse {
+    fn from(task: Task) -> Self {
+        Self::Task(task)
     }
 }
 
@@ -937,5 +962,45 @@ mod tests {
         let result = CallToolResult::new().with_structured_content(structured.clone());
         let json = serde_json::to_value(&result).unwrap();
         assert_eq!(json["structuredContent"], structured);
+    }
+
+    #[test]
+    fn a_null_structured_content_is_a_payload() {
+        let wire = json!({"content": [], "structuredContent": null});
+        let result: CallToolResult = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(result.structured_content, Some(Value::Null));
+        assert_eq!(serde_json::to_value(&result).unwrap(), wire);
+        assert_eq!(result.structured_as::<Option<u8>>().unwrap(), None);
+
+        let result: CallToolResult = serde_json::from_value(json!({"content": []})).unwrap();
+        assert_eq!(result.structured_content, None);
+    }
+
+    #[test]
+    fn a_response_decodes_by_its_result_type() {
+        let handle = json!({
+            "resultType": "task",
+            "taskId": "t1",
+            "status": "completed",
+            "result": {"content": []},
+            "createdAt": "2026-01-01T00:00:00Z",
+            "lastUpdatedAt": "2026-01-01T00:00:00Z",
+            "ttlMs": null
+        });
+        let response: CallToolResponse = serde_json::from_value(handle.clone()).unwrap();
+        assert!(matches!(response, CallToolResponse::Task(_)));
+        assert_eq!(serde_json::to_value(&response).unwrap(), handle);
+
+        for result in [
+            json!({"content": []}),
+            json!({"content": [], "resultType": "complete"}),
+        ] {
+            let response: CallToolResponse = serde_json::from_value(result).unwrap();
+            assert!(response.into_result().is_some());
+        }
+        for invalid in [json!(5), json!("other"), json!("input_required")] {
+            let result = json!({"content": [], "resultType": invalid});
+            assert!(serde_json::from_value::<CallToolResponse>(result).is_err());
+        }
     }
 }

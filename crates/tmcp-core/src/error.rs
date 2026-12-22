@@ -3,10 +3,11 @@ use std::{io, result::Result as StdResult};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::schema::{CallToolResult, ClientCapabilities, InputRequiredResult};
+use crate::schema::{CallToolResult, ClientCapabilities, InputRequiredResult, MalformedMessage};
 
 #[derive(Error, Debug, Clone)]
 /// Error type for MCP operations.
+#[non_exhaustive]
 pub enum Error {
     /// I/O error with a message.
     #[error("IO error: {message}")]
@@ -25,10 +26,6 @@ pub enum Error {
     /// Transport-layer error.
     #[error("Transport error: {0}")]
     Transport(String),
-
-    /// Transport disconnected unexpectedly.
-    #[error("Transport disconnected unexpectedly")]
-    TransportDisconnected,
 
     /// Protocol-level error.
     #[error("Protocol error: {0}")]
@@ -50,7 +47,7 @@ pub enum Error {
     #[error("Internal error: {0}")]
     InternalError(String),
 
-    /// Connection closed.
+    /// The connection to the peer is closed or was lost.
     #[error("Connection closed")]
     ConnectionClosed,
 
@@ -76,6 +73,11 @@ pub enum Error {
         /// Error message details.
         message: String,
     },
+
+    /// The peer sent something that is not a JSON-RPC message. A transport
+    /// stream reports it and goes on with the next message.
+    #[error("Malformed message: {0}")]
+    MalformedMessage(MalformedMessage),
 
     /// Tool not found error.
     #[error("Tool not found: {0}")]
@@ -156,6 +158,17 @@ pub enum Error {
     #[error("{0} needs a legacy MCP connection")]
     RequiresLegacy(String),
 
+    /// A handler asked for client input where the protocol does not allow it.
+    #[error(
+        "{method} is not possible here: only the handlers of tools/call, prompts/get, and \
+         resources/read can ask for client input"
+    )]
+    InputNotAllowed {
+        /// The method of the refused ask, such as `elicitation/create`, or
+        /// the method whose handler returned an input-required result.
+        method: String,
+    },
+
     /// The state of an input-required retry is invalid, expired, or used.
     #[error("Input state rejected: {0}")]
     InputExpired(String),
@@ -176,6 +189,10 @@ impl From<InputRequiredResult> for Error {
 
 #[derive(Debug, Clone, Error)]
 /// Error type for tool calls that should be surfaced as tool results.
+///
+/// An [`Error`] converts into it with `?` and keeps its meaning: the call is
+/// then answered with that protocol outcome, not with a tool result. This is
+/// how a tool returns an [`InputRequiredResult`].
 #[error("{code}: {message}")]
 pub struct ToolError {
     /// Error code identifier for the tool failure.
@@ -184,6 +201,8 @@ pub struct ToolError {
     pub message: String,
     /// Optional structured payload to return with the error.
     pub structured: Option<Value>,
+    /// The protocol outcome that this error stands for, if any.
+    outcome: Option<Box<Error>>,
 }
 
 /// Standard error code for invalid input parameters.
@@ -202,6 +221,7 @@ impl ToolError {
             code,
             message: message.into(),
             structured: None,
+            outcome: None,
         }
     }
 
@@ -230,15 +250,36 @@ impl ToolError {
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(TOOL_ERROR_INTERNAL, message)
     }
+
+    /// Return the answer to the tool call: an error result for the client's
+    /// model.
+    ///
+    /// # Errors
+    ///
+    /// Returns the protocol outcome when this error came from an [`Error`].
+    pub fn into_result(self) -> Result<CallToolResult> {
+        if let Some(outcome) = self.outcome {
+            return Err(*outcome);
+        }
+        let result = CallToolResult::error(self.code, self.message);
+        Ok(match self.structured {
+            Some(structured) => result.with_structured_content(structured),
+            None => result,
+        })
+    }
 }
 
-impl From<ToolError> for CallToolResult {
-    fn from(err: ToolError) -> Self {
-        let mut result = Self::error(err.code, err.message);
-        if let Some(structured) = err.structured {
-            result = result.with_structured_content(structured);
-        }
-        result
+impl From<Error> for ToolError {
+    fn from(error: Error) -> Self {
+        let mut tool_error = Self::internal(error.to_string());
+        tool_error.outcome = Some(Box::new(error));
+        tool_error
+    }
+}
+
+impl From<InputRequiredResult> for ToolError {
+    fn from(result: InputRequiredResult) -> Self {
+        Error::from(result).into()
     }
 }
 
@@ -273,3 +314,38 @@ pub type Result<T> = StdResult<T, Error>;
 
 /// Result alias for tool calls that return structured tool errors.
 pub type ToolResult<T = CallToolResult> = StdResult<T, ToolError>;
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_tool_error_becomes_an_error_result() {
+        let result = ToolError::invalid_input("no name")
+            .with_structured(json!({"field": "name"}))
+            .into_result()
+            .unwrap();
+        assert!(result.is_error());
+        assert_eq!(result.text(), Some("no name"));
+        assert_eq!(result.structured_content, Some(json!({"field": "name"})));
+    }
+
+    #[test]
+    fn a_protocol_outcome_survives_a_tool_error() {
+        fn ask() -> ToolResult {
+            Err(InputRequiredResult::new()
+                .list_roots("roots")
+                .with_state(&1)?
+                .into())
+        }
+        let Err(Error::InputRequired(result)) = ask().unwrap_err().into_result() else {
+            panic!("the input-required result was lost");
+        };
+        assert_eq!(result.request_state.as_deref(), Some("1"));
+
+        let closed = ToolError::from(Error::ConnectionClosed).into_result();
+        assert!(matches!(closed, Err(Error::ConnectionClosed)));
+    }
+}

@@ -10,7 +10,6 @@
 //!   cargo run --example task_probe_server -- --log /tmp/task-probe.jsonl
 
 use std::{
-    collections::HashMap,
     fs::{File, OpenOptions},
     io::Write,
     path::PathBuf,
@@ -23,9 +22,8 @@ use serde_json::{Value, json};
 use tmcp::{
     Error, Result, Server, ServerCtx, TaskHandle, TaskStore, mcp_server,
     schema::{
-        CallToolResponse, CallToolResult, DetailedTask, ElicitRequestFormParams,
-        ElicitRequestParams, ElicitSchema, InputRequest, InputRequests, InputResponses,
-        ProtocolVersion, SupportedProtocolVersions,
+        CallToolResponse, CallToolResult, ElicitRequestParams, ElicitSchema, InputRequest,
+        InputRequests, InputResponses, Task,
     },
     tool_params,
 };
@@ -97,16 +95,16 @@ impl TaskProbeServer {
             }),
         )?;
         if !context.accepts_tasks() {
-            return Ok(CallToolResponse::result(probe_result(&params.token)));
+            return Ok(CallToolResponse::Result(probe_result(&params.token)));
         }
         let task = self
             .tasks
             .spawn(context, move |task| run_probe(task, params))?;
-        Ok(CallToolResponse::task(task))
+        Ok(CallToolResponse::Task(task))
     }
 
     /// Return the state of a task.
-    async fn get_task(&self, context: &ServerCtx, task_id: String) -> Result<DetailedTask> {
+    async fn get_task(&self, context: &ServerCtx, task_id: String) -> Result<Task> {
         self.record("tasks/get", &json!({ "taskId": task_id }))?;
         self.tasks.get(context, &task_id)
     }
@@ -136,17 +134,10 @@ impl TaskProbeServer {
 async fn run_probe(task: TaskHandle, params: ProbeParams) -> Result<CallToolResult> {
     task.set_status_message("Probe task accepted");
     if params.confirm {
-        let confirm = ElicitRequestParams::Form(ElicitRequestFormParams {
-            mode: None,
-            message: format!("Complete probe {}?", params.token),
-            requested_schema: ElicitSchema {
-                schema: None,
-                schema_type: "object".to_owned(),
-                properties: HashMap::new(),
-                required: None,
-            },
-            _meta: None,
-        });
+        let confirm = ElicitRequestParams::form(
+            format!("Complete probe {}?", params.token),
+            ElicitSchema::new(),
+        );
         let mut requests = InputRequests::default();
         requests.insert("confirm", InputRequest::Elicit(Box::new(confirm)));
         let answers = task.ask(requests).await?;
@@ -179,13 +170,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     // Open the log once, so a bad path fails at start.
     TaskProbeServer::new(cli.log.as_ref())?;
-    let versions = SupportedProtocolVersions::new([
-        ProtocolVersion::V2026_07_28,
-        ProtocolVersion::V2025_11_25,
-    ])
-    .map_err(|error| Error::InvalidConfiguration(error.to_string()))?;
     Server::new(move || TaskProbeServer::new(cli.log.as_ref()).expect("the log opened at start"))
-        .with_protocol_versions(versions)
         .serve_stdio()
         .await
 }

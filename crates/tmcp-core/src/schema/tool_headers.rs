@@ -20,6 +20,9 @@ pub const MCP_PARAM_HEADER_PREFIX: &str = "Mcp-Param-";
 /// The schema keywords whose values are instance data, not schemas.
 const DATA_KEYWORDS: [&str; 4] = ["const", "default", "enum", "examples"];
 
+/// The largest integer that a double holds exactly with all smaller ones.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
 /// The type of a mirrored parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderParamKind {
@@ -54,6 +57,14 @@ pub struct ToolHeaderError {
     pub reason: String,
 }
 
+/// A mirrored integer that is too large for a header.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("the integer for the header {header} is outside the range ±(2^53 - 1)")]
+pub struct UnsafeInteger {
+    /// The full name of the header.
+    pub header: String,
+}
+
 impl HeaderParam {
     /// Return the full header name, `Mcp-Param-{name}`.
     pub fn header_name(&self) -> String {
@@ -63,39 +74,64 @@ impl HeaderParam {
     /// Return the argument at the parameter's path as header text, before
     /// any transport encoding. A missing or null argument, or one that is not
     /// a string, integer, or boolean, has no header.
-    pub fn value_in(&self, arguments: Option<&Value>) -> Option<String> {
-        let mut value = arguments?;
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an integer outside the range that a double holds
+    /// exactly, ±(2^53 - 1): a peer may read another value from it.
+    pub fn value_in(&self, arguments: Option<&Value>) -> Result<Option<String>, UnsafeInteger> {
+        let mut value = arguments;
         for key in &self.path {
-            value = value.as_object()?.get(key)?;
+            value = value.and_then(|value| value.get(key));
         }
         match value {
-            Value::String(text) => Some(text.clone()),
-            Value::Bool(flag) => Some(flag.to_string()),
-            Value::Number(number) if number.is_i64() || number.is_u64() => Some(number.to_string()),
-            Value::Number(number) => number
-                .as_f64()
-                .filter(|float| float.fract() == 0.0)
-                .map(|float| format!("{float:.0}")),
-            _ => None,
+            Some(Value::String(text)) => Ok(Some(text.clone())),
+            Some(Value::Bool(flag)) => Ok(Some(flag.to_string())),
+            Some(Value::Number(number)) => match number.as_f64() {
+                Some(float) if float.fract() != 0.0 => Ok(None),
+                _ => match safe_integer(&number.to_string()) {
+                    Some(integer) => Ok(Some(integer.to_string())),
+                    None => Err(UnsafeInteger {
+                        header: self.header_name(),
+                    }),
+                },
+            },
+            _ => Ok(None),
         }
     }
 
     /// Return whether the decoded header text `header` matches the argument
     /// at the parameter's path: both absent, or both present and equal.
-    /// Integers compare numerically, so `42.0` matches `42`.
+    /// Integers compare numerically, so `42.0` matches `42`, and an integer
+    /// that `value_in` refuses matches nothing.
     pub fn matches(&self, header: Option<&str>, arguments: Option<&Value>) -> bool {
-        match (header, self.value_in(arguments)) {
+        let Ok(body) = self.value_in(arguments) else {
+            return false;
+        };
+        match (header, body) {
             (None, None) => true,
-            (Some(header), Some(body)) => match self.kind {
-                HeaderParamKind::Integer => match (header.parse::<f64>(), body.parse::<f64>()) {
-                    (Ok(header), Ok(body)) => header == body,
-                    _ => header == body,
-                },
-                HeaderParamKind::String | HeaderParamKind::Boolean => header == body,
-            },
+            (Some(header), Some(body)) => {
+                header == body
+                    || (self.kind == HeaderParamKind::Integer
+                        && safe_integer(header).is_some_and(|header| header.to_string() == body))
+            }
             _ => false,
         }
     }
+}
+
+/// Parse a decimal integer, which may have a zero fraction, inside the range
+/// that a double holds exactly.
+fn safe_integer(text: &str) -> Option<i64> {
+    let integer = match text.split_once('.') {
+        Some((integer, fraction)) if fraction.bytes().all(|digit| digit == b'0') => integer,
+        Some(_) => return None,
+        None => text,
+    };
+    integer
+        .parse()
+        .ok()
+        .filter(|integer: &i64| integer.unsigned_abs() <= MAX_SAFE_INTEGER)
 }
 
 /// Return the header parameters of the tool `tool` with input schema
@@ -317,16 +353,19 @@ mod tests {
         let args = |value: Value| json!({"outer": {"p": value}});
         let string = param(HeaderParamKind::String);
         assert_eq!(
-            string.value_in(Some(&args(json!("us-west1")))).as_deref(),
+            string
+                .value_in(Some(&args(json!("us-west1"))))
+                .unwrap()
+                .as_deref(),
             Some("us-west1")
         );
-        assert_eq!(string.value_in(Some(&args(Value::Null))), None);
-        assert_eq!(string.value_in(Some(&json!({}))), None);
-        assert_eq!(string.value_in(None), None);
+        assert_eq!(string.value_in(Some(&args(Value::Null))).unwrap(), None);
+        assert_eq!(string.value_in(Some(&json!({}))).unwrap(), None);
+        assert_eq!(string.value_in(None).unwrap(), None);
 
         let integer = param(HeaderParamKind::Integer);
         assert_eq!(
-            integer.value_in(Some(&args(json!(-7)))).as_deref(),
+            integer.value_in(Some(&args(json!(-7)))).unwrap().as_deref(),
             Some("-7")
         );
         assert!(integer.matches(Some("42.0"), Some(&args(json!(42)))));
@@ -334,7 +373,10 @@ mod tests {
 
         let boolean = param(HeaderParamKind::Boolean);
         assert_eq!(
-            boolean.value_in(Some(&args(json!(true)))).as_deref(),
+            boolean
+                .value_in(Some(&args(json!(true))))
+                .unwrap()
+                .as_deref(),
             Some("true")
         );
         assert!(!boolean.matches(Some("True"), Some(&args(json!(true)))));
@@ -342,5 +384,39 @@ mod tests {
         assert!(string.matches(None, Some(&json!({}))));
         assert!(!string.matches(None, Some(&args(json!("x")))));
         assert!(!string.matches(Some("x"), Some(&json!({}))));
+    }
+
+    #[test]
+    fn integers_compare_exactly_within_the_safe_range() {
+        let param = HeaderParam {
+            name: "P".to_owned(),
+            path: vec!["p".to_owned()],
+            kind: HeaderParamKind::Integer,
+        };
+        let largest = 9_007_199_254_740_991_i64;
+        for safe in [largest, -largest] {
+            let args = json!({"p": safe});
+            assert_eq!(param.value_in(Some(&args)).unwrap(), Some(safe.to_string()));
+            assert!(param.matches(Some(&safe.to_string()), Some(&args)));
+            assert!(!param.matches(Some(&(safe + 1).to_string()), Some(&args)));
+        }
+        for unsafe_integer in [
+            json!(largest + 1),
+            json!(-largest - 1),
+            json!(u64::MAX),
+            json!(1e300),
+        ] {
+            let args = json!({"p": unsafe_integer});
+            assert!(param.value_in(Some(&args)).is_err(), "{args}");
+            assert!(!param.matches(Some("9007199254740993"), Some(&args)));
+        }
+        assert_eq!(
+            param
+                .value_in(Some(&json!({"p": 42.0})))
+                .unwrap()
+                .as_deref(),
+            Some("42")
+        );
+        assert!(!param.matches(Some("42.5"), Some(&json!({"p": 42}))));
     }
 }

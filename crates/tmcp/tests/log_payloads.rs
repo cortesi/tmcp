@@ -48,7 +48,7 @@ mod tests {
             _name: String,
             _arguments: Option<Arguments>,
         ) -> Result<schema::CallToolResponse> {
-            Ok(schema::CallToolResponse::result(
+            Ok(schema::CallToolResponse::Result(
                 schema::CallToolResult::new().with_text_content(SENTINEL),
             ))
         }

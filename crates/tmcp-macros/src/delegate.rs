@@ -264,7 +264,7 @@ fn methods(delegate: &Expr) -> Vec<(&'static str, TokenStream)> {
                     &self,
                     context: &::tmcp::ServerCtx,
                     task_id: String,
-                ) -> ::tmcp::Result<::tmcp::schema::DetailedTask> {
+                ) -> ::tmcp::Result<::tmcp::schema::Task> {
                     (#delegate).get_task(context, task_id).await
                 }
             },

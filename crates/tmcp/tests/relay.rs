@@ -22,7 +22,7 @@ mod tests {
     #[async_trait]
     impl ServerHandler for Upstream {
         async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
-            Ok(ServerDescription::new("upstream").with_tools(None))
+            Ok(ServerDescription::new("upstream").with_tools())
         }
 
         async fn list_tools(
@@ -42,7 +42,7 @@ mod tests {
             if name != "era" {
                 return Err(Error::ToolNotFound(name));
             }
-            Ok(CallToolResponse::result(
+            Ok(CallToolResponse::Result(
                 CallToolResult::new().with_text_content(format!("upstream {:?}", ctx.era())),
             ))
         }
@@ -57,7 +57,7 @@ mod tests {
     #[async_trait]
     impl ServerHandler for Relay {
         async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
-            Ok(ServerDescription::new("relay").with_tools(None))
+            Ok(ServerDescription::new("relay").with_tools())
         }
 
         async fn list_tools(
@@ -79,7 +79,7 @@ mod tests {
                 .call_tool(name, arguments.unwrap_or_default())
                 .await?;
             let upstream = result.text().unwrap_or_default().to_owned();
-            Ok(CallToolResponse::result(
+            Ok(CallToolResponse::Result(
                 CallToolResult::new()
                     .with_text_content(format!("relay {:?}, {upstream}", ctx.era())),
             ))
@@ -92,12 +92,6 @@ mod tests {
             Era::Modern => SupportedProtocolVersions::new([ProtocolVersion::V2026_07_28]).unwrap(),
             Era::Legacy => SupportedProtocolVersions::legacy_only(),
         }
-    }
-
-    /// Return a dual-era version set.
-    fn dual() -> SupportedProtocolVersions {
-        SupportedProtocolVersions::new([ProtocolVersion::V2026_07_28, ProtocolVersion::V2025_11_25])
-            .unwrap()
     }
 
     /// Connect a client of `versions` to a server, and return both.
@@ -124,15 +118,14 @@ mod tests {
                 // The relay is dual era on both sides; its peers are not.
                 let (upstream_client, _upstream) = connect(
                     Server::new(|| Upstream).with_protocol_versions(versions(upstream)),
-                    dual(),
+                    SupportedProtocolVersions::default(),
                 )
                 .await;
                 assert_eq!(upstream_client.era(), Some(upstream));
                 let upstream_client = Arc::new(upstream_client);
                 let relay = Server::new(move || Relay {
                     upstream: Arc::clone(&upstream_client),
-                })
-                .with_protocol_versions(dual());
+                });
                 let (client, _relay) = connect(relay, versions(downstream)).await;
                 assert_eq!(client.era(), Some(downstream));
 

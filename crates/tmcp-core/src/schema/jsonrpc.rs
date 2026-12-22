@@ -2,10 +2,12 @@ use std::{
     borrow::Cow,
     collections::HashSet,
     fmt::{self, Display, Formatter},
-    str::FromStr,
 };
 
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, DeserializeOwned},
+};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
@@ -15,10 +17,12 @@ use crate::macros::with_meta;
 /// JSON-RPC protocol version string.
 pub const JSONRPC_VERSION: &str = "2.0";
 
-/// A released MCP protocol version in `YYYY-MM-DD` form.
+/// An MCP protocol version, as the wire carries it.
 ///
-/// Versions order by date, so a later revision compares greater.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+/// A released version is a date in `YYYY-MM-DD` form. Any other string is a
+/// version that this implementation does not know: a peer can name it, and
+/// the negotiation then refuses it by name.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProtocolVersion(Cow<'static, str>);
 
@@ -29,21 +33,19 @@ impl ProtocolVersion {
     pub const V2025_11_25: Self = Self(Cow::Borrowed("2025-11-25"));
     /// MCP revision 2025-06-18, a legacy revision.
     pub const V2025_06_18: Self = Self(Cow::Borrowed("2025-06-18"));
-    /// MCP revision 2025-03-26, a legacy revision.
-    pub const V2025_03_26: Self = Self(Cow::Borrowed("2025-03-26"));
 
     /// Return the protocol version string.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// Return the era of this version: modern from 2026-07-28 on, and legacy
-    /// before.
+    /// Return the era of this version: legacy for a string that sorts before
+    /// 2026-07-28, as every earlier release date does, and modern otherwise.
     pub fn era(&self) -> Era {
-        if *self >= Self::V2026_07_28 {
-            Era::Modern
-        } else {
+        if self.as_str() < Self::V2026_07_28.as_str() {
             Era::Legacy
+        } else {
+            Era::Modern
         }
     }
 }
@@ -54,43 +56,9 @@ impl Display for ProtocolVersion {
     }
 }
 
-impl FromStr for ProtocolVersion {
-    type Err = ProtocolVersionError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if valid_release_date(value) {
-            Ok(Self(Cow::Owned(value.to_owned())))
-        } else {
-            Err(ProtocolVersionError {
-                value: value.to_owned(),
-            })
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for ProtocolVersion {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(de::Error::custom)
-    }
-}
-
-/// Failure to parse an MCP protocol release date.
-#[derive(Clone, Debug, Eq, Error, PartialEq)]
-#[error("invalid MCP protocol version `{value}`; expected a valid YYYY-MM-DD release date")]
-pub struct ProtocolVersionError {
-    /// Invalid input value.
-    value: String,
-}
-
-impl ProtocolVersionError {
-    /// Return the invalid input value.
-    pub fn value(&self) -> &str {
-        &self.value
+impl From<&str> for ProtocolVersion {
+    fn from(value: &str) -> Self {
+        Self(Cow::Owned(value.to_owned()))
     }
 }
 
@@ -124,13 +92,8 @@ impl SupportedProtocolVersions {
         Ok(Self { versions })
     }
 
-    /// Return the first client-preferred version.
+    /// Return the first version: the one that a client offers first.
     pub fn preferred(&self) -> &ProtocolVersion {
-        &self.versions[0]
-    }
-
-    /// Return the server's latest supported version.
-    pub fn latest(&self) -> &ProtocolVersion {
         &self.versions[0]
     }
 
@@ -162,7 +125,7 @@ impl SupportedProtocolVersions {
     }
 
     /// The modern versions only: a client or server that never speaks a
-    /// legacy revision. It rehearses the removal of the legacy era.
+    /// legacy revision.
     pub fn modern_only() -> Self {
         Self {
             versions: vec![ProtocolVersion::V2026_07_28],
@@ -179,12 +142,14 @@ impl SupportedProtocolVersions {
 }
 
 impl Default for SupportedProtocolVersions {
+    /// Every version that tmcp speaks, of both eras, with the modern version
+    /// preferred.
     fn default() -> Self {
         Self {
             versions: vec![
+                ProtocolVersion::V2026_07_28,
                 ProtocolVersion::V2025_11_25,
                 ProtocolVersion::V2025_06_18,
-                ProtocolVersion::V2025_03_26,
             ],
         }
     }
@@ -201,42 +166,12 @@ pub enum SupportedProtocolVersionsError {
     Duplicate(ProtocolVersion),
 }
 
-/// Return whether `value` is a valid Gregorian date in `YYYY-MM-DD` form.
-fn valid_release_date(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.len() != 10
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || !bytes
-            .iter()
-            .enumerate()
-            .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit())
-    {
-        return false;
-    }
-
-    let year = value[..4].parse::<u16>().ok();
-    let month = value[5..7].parse::<u8>().ok();
-    let day = value[8..].parse::<u8>().ok();
-    let (Some(year), Some(month), Some(day)) = (year, month, day) else {
-        return false;
-    };
-    if year == 0 || !(1..=12).contains(&month) {
-        return false;
-    }
-
-    let days = match month {
-        2 if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    };
-    (1..=days).contains(&day)
-}
-
 /// Refers to any valid JSON-RPC object that can be decoded off the wire, or
 /// encoded to be sent.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// An object with a `method` is a request when it has an `id` and a
+/// notification when it has none. Any other object is a response.
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum JSONRPCMessage {
     /// A request expecting a response.
@@ -247,7 +182,127 @@ pub enum JSONRPCMessage {
     Response(JSONRPCResponse),
 }
 
+/// Bytes from a peer that are not a valid JSON-RPC message.
+#[derive(Debug, Clone, Error)]
+#[error("{reason}")]
+pub struct MalformedMessage {
+    /// Why the message does not decode.
+    pub reason: String,
+    /// The error response that answers the message, with its request ID when
+    /// that was readable. A malformed notification or response has no answer.
+    pub response: Option<Box<JSONRPCErrorResponse>>,
+}
+
+impl MalformedMessage {
+    /// Refuse a message that expects an answer.
+    fn answered(id: Option<RequestId>, code: i32, reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        Self {
+            response: Some(Box::new(JSONRPCErrorResponse {
+                jsonrpc: JSONRPC_VERSION.to_owned(),
+                id,
+                error: ErrorObject {
+                    code,
+                    message: reason.clone(),
+                    data: None,
+                },
+            })),
+            reason,
+        }
+    }
+
+    /// Refuse a message that expects no answer.
+    fn unanswered(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            response: None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for JSONRPCMessage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::try_from(Value::deserialize(deserializer)?).map_err(de::Error::custom)
+    }
+}
+
+impl TryFrom<Value> for JSONRPCMessage {
+    type Error = MalformedMessage;
+
+    fn try_from(value: Value) -> Result<Self, MalformedMessage> {
+        let Value::Object(object) = value else {
+            return Err(MalformedMessage::answered(
+                None,
+                INVALID_REQUEST,
+                "a JSON-RPC message must be an object",
+            ));
+        };
+        let has_method = object.contains_key("method");
+        if !has_method && (object.contains_key("result") || object.contains_key("error")) {
+            return serde_json::from_value(Value::Object(object))
+                .map(Self::Response)
+                .map_err(|error| {
+                    MalformedMessage::unanswered(format!("invalid response: {error}"))
+                });
+        }
+        if object.contains_key("id") || !has_method {
+            return decode_request(object).map(Self::Request);
+        }
+        serde_json::from_value(Value::Object(object))
+            .map(Self::Notification)
+            .map_err(|error| MalformedMessage::unanswered(format!("invalid notification: {error}")))
+    }
+}
+
+/// Decode a request, and refuse a malformed one with its ID.
+fn decode_request(mut object: Map<String, Value>) -> Result<JSONRPCRequest, MalformedMessage> {
+    let id = object
+        .remove("id")
+        .and_then(|id| serde_json::from_value::<RequestId>(id).ok());
+    let refuse = |code, reason: String| MalformedMessage::answered(id.clone(), code, reason);
+    let string = |field: &str| match object.get(field) {
+        Some(Value::String(value)) => Ok(value.clone()),
+        _ => Err(refuse(
+            INVALID_REQUEST,
+            format!("invalid request: `{field}` must be a string"),
+        )),
+    };
+    let jsonrpc = string("jsonrpc")?;
+    let method = string("method")?;
+    let params = object
+        .get("params")
+        .map(Option::<RequestParams>::deserialize)
+        .transpose()
+        .map_err(|error| refuse(INVALID_PARAMS, format!("invalid params: {error}")))?
+        .flatten();
+    let Some(id) = id.clone() else {
+        return Err(refuse(
+            INVALID_REQUEST,
+            "invalid request: `id` must be a string or an integer".to_owned(),
+        ));
+    };
+    Ok(JSONRPCRequest {
+        jsonrpc,
+        id,
+        request: Request { method, params },
+    })
+}
+
 impl JSONRPCMessage {
+    /// Decode one message from its JSON text.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason, and the error response to send, when `bytes` is
+    /// not JSON or not a JSON-RPC message.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, MalformedMessage> {
+        serde_json::from_slice::<Value>(bytes)
+            .map_err(|error| {
+                MalformedMessage::answered(None, PARSE_ERROR, format!("parse error: {error}"))
+            })?
+            .try_into()
+    }
+
     /// Returns the metadata of the message for a transport log: its kind,
     /// ID, method, and error code. It never shows a payload.
     pub fn summary(&self) -> MessageSummary<'_> {
@@ -318,7 +373,7 @@ impl Display for BoundedId<'_> {
 /// A progress token, used to associate progress notifications with the original
 /// request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, expecting = "expected a string or an integer")]
 pub enum ProgressToken {
     /// String progress token.
     String(String),
@@ -366,8 +421,19 @@ pub struct RequestParams {
     pub other: Map<String, Value>,
 }
 
+/// The `_meta` key of the protocol version of a modern request.
+const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+/// The `_meta` key of the client capabilities of a modern request.
+const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+/// The `_meta` key of the client software of a modern request.
+const META_CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
+/// The `_meta` key of the log level of a modern request.
+const META_LOG_LEVEL: &str = "io.modelcontextprotocol/logLevel";
+
 /// Metadata attached to a request via the reserved `_meta` parameter.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+///
+/// A field of the wrong type does not decode, and the error names it.
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct RequestMeta {
     /// If specified, the caller is requesting out-of-band progress
     /// notifications for this request (as represented by
@@ -380,8 +446,6 @@ pub struct RequestMeta {
     /// request as modern.
     #[serde(
         rename = "io.modelcontextprotocol/protocolVersion",
-        default,
-        deserialize_with = "lenient",
         skip_serializing_if = "Option::is_none"
     )]
     pub protocol_version: Option<ProtocolVersion>,
@@ -389,16 +453,12 @@ pub struct RequestMeta {
     /// request.
     #[serde(
         rename = "io.modelcontextprotocol/clientCapabilities",
-        default,
-        deserialize_with = "lenient",
         skip_serializing_if = "Option::is_none"
     )]
     pub client_capabilities: Option<Box<ClientCapabilities>>,
     /// The client software of a modern request, self-reported.
     #[serde(
         rename = "io.modelcontextprotocol/clientInfo",
-        default,
-        deserialize_with = "lenient",
         skip_serializing_if = "Option::is_none"
     )]
     pub client_info: Option<Box<Implementation>>,
@@ -406,8 +466,6 @@ pub struct RequestMeta {
     /// Without it, the server sends no log messages for the request.
     #[serde(
         rename = "io.modelcontextprotocol/logLevel",
-        default,
-        deserialize_with = "lenient",
         skip_serializing_if = "Option::is_none"
     )]
     pub log_level: Option<LoggingLevel>,
@@ -416,35 +474,30 @@ pub struct RequestMeta {
     pub other: Map<String, Value>,
 }
 
-/// Decode an optional `_meta` field, and treat a malformed value as absent.
-///
-/// A malformed protocol field must not fail the decoding of the whole
-/// message: the server then answers the request with invalid params, as for a
-/// missing field.
-fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: de::DeserializeOwned,
-{
-    let value = Option::<Value>::deserialize(deserializer)?;
-    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+impl<'de> Deserialize<'de> for RequestMeta {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut other = Map::deserialize(deserializer)?;
+        Ok(Self {
+            progress_token: take(&mut other, "progressToken")?,
+            protocol_version: take(&mut other, META_PROTOCOL_VERSION)?,
+            client_capabilities: take(&mut other, META_CLIENT_CAPABILITIES)?,
+            client_info: take(&mut other, META_CLIENT_INFO)?,
+            log_level: take(&mut other, META_LOG_LEVEL)?,
+            other,
+        })
+    }
 }
 
-impl RequestMeta {
-    /// Return the W3C `traceparent` of the request, if present.
-    pub fn traceparent(&self) -> Option<&str> {
-        self.other.get("traceparent").and_then(Value::as_str)
-    }
-
-    /// Return the W3C `tracestate` of the request, if present.
-    pub fn tracestate(&self) -> Option<&str> {
-        self.other.get("tracestate").and_then(Value::as_str)
-    }
-
-    /// Return the W3C `baggage` of the request, if present.
-    pub fn baggage(&self) -> Option<&str> {
-        self.other.get("baggage").and_then(Value::as_str)
-    }
+/// Take the field `key` out of a request `_meta`, or return `None` when it is
+/// absent. The error of a malformed field names it.
+fn take<T: DeserializeOwned, E: de::Error>(
+    meta: &mut Map<String, Value>,
+    key: &str,
+) -> Result<Option<T>, E> {
+    meta.remove(key)
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| E::custom(format!("`_meta` field `{key}`: {error}")))
 }
 
 /// The method and params of a JSON-RPC request, without the envelope.
@@ -491,7 +544,7 @@ pub struct JSONRPCResult {
 
 /// A uniquely identifying ID for a request in JSON-RPC.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(untagged)]
+#[serde(untagged, expecting = "expected a string or an integer")]
 pub enum RequestId {
     /// String request ID.
     String(String),
@@ -575,13 +628,6 @@ pub const INVALID_PARAMS: i32 = -32602;
 /// JSON-RPC internal error code.
 pub const INTERNAL_ERROR: i32 = -32603;
 
-/// Legacy MCP error code for a resource that does not exist. Modern servers
-/// use [`INVALID_PARAMS`] with the URI in `data`; clients accept both.
-pub const RESOURCE_NOT_FOUND: i32 = -32002;
-
-/// Legacy MCP error code (2025-11-25 only) for a request that needs a URL
-/// elicitation. Modern servers ask through an input-required result.
-pub const URL_ELICITATION_REQUIRED: i32 = -32042;
 /// Implementation-defined JSON-RPC error code indicating authorization failed.
 /// A client makes it for an HTTP 401; it lies in the range that the
 /// specification leaves to implementations (`-32000` to `-32019`).
@@ -598,7 +644,7 @@ pub const MISSING_REQUIRED_CLIENT_CAPABILITY: i32 = -32021;
 pub const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
 
 /// The `data` of an unsupported-protocol-version error.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UnsupportedProtocolVersionData {
     /// The versions that the server supports.
     pub supported: Vec<String>,
@@ -634,37 +680,25 @@ pub type EmptyResult = JSONRPCResult;
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
-    fn protocol_version_validates_parse_and_deserialize() {
-        let version: ProtocolVersion = "2025-06-18".parse().expect("valid version");
-        assert_eq!(version.as_str(), "2025-06-18");
-        assert_eq!(serde_json::to_value(&version).unwrap(), "2025-06-18");
-        assert_eq!(
-            serde_json::from_str::<ProtocolVersion>(r#""2024-02-29""#)
-                .unwrap()
-                .as_str(),
-            "2024-02-29"
-        );
-
-        for invalid in ["2025-6-18", "2025-02-29", "0000-01-01", "not-a-date"] {
-            let error = invalid.parse::<ProtocolVersion>().unwrap_err();
-            assert_eq!(error.value(), invalid);
-            assert!(
-                serde_json::from_value::<ProtocolVersion>(Value::String(invalid.to_owned()))
-                    .is_err()
-            );
+    fn a_protocol_version_holds_any_string() {
+        for version in ["2025-06-18", "v999.0.0", "DRAFT-2027-v1"] {
+            let decoded: ProtocolVersion = serde_json::from_value(json!(version)).unwrap();
+            assert_eq!(decoded, ProtocolVersion::from(version));
+            assert_eq!(serde_json::to_value(&decoded).unwrap(), version);
         }
+        assert!(serde_json::from_value::<ProtocolVersion>(json!(20260728)).is_err());
     }
 
     #[test]
     fn versions_belong_to_eras_by_date() {
         assert_eq!(ProtocolVersion::V2026_07_28.era(), Era::Modern);
         assert_eq!(ProtocolVersion::V2025_11_25.era(), Era::Legacy);
-        let later: ProtocolVersion = "2027-01-01".parse().unwrap();
-        assert_eq!(later.era(), Era::Modern);
-        assert!(later > ProtocolVersion::V2026_07_28);
+        assert_eq!(ProtocolVersion::from("2027-01-01").era(), Era::Modern);
 
         let dual = SupportedProtocolVersions::new([
             ProtocolVersion::V2026_07_28,
@@ -686,7 +720,7 @@ mod tests {
 
     #[test]
     fn request_meta_reads_modern_fields() {
-        let meta: RequestMeta = serde_json::from_value(serde_json::json!({
+        let meta: RequestMeta = serde_json::from_value(json!({
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}},
             "io.modelcontextprotocol/clientInfo": {"name": "c", "version": "1"},
@@ -699,7 +733,7 @@ mod tests {
         assert!(meta.client_capabilities.unwrap().elicitation.is_some());
         assert_eq!(meta.client_info.unwrap().name, "c");
         assert_eq!(meta.log_level, Some(LoggingLevel::Info));
-        assert_eq!(meta.other.get("vendor/key"), Some(&serde_json::json!(1)));
+        assert_eq!(meta.other.get("vendor/key"), Some(&json!(1)));
         assert_eq!(
             meta.other.get("traceparent").and_then(Value::as_str),
             Some("00-abc-def-01")
@@ -707,33 +741,103 @@ mod tests {
     }
 
     #[test]
-    fn malformed_protocol_fields_read_as_absent() {
-        let meta: RequestMeta = serde_json::from_value(serde_json::json!({
-            "io.modelcontextprotocol/protocolVersion": "not-a-date",
-            "io.modelcontextprotocol/clientCapabilities": 7,
-            "io.modelcontextprotocol/logLevel": "loud"
-        }))
-        .unwrap();
-        assert!(meta.protocol_version.is_none());
-        assert!(meta.client_capabilities.is_none());
-        assert!(meta.log_level.is_none());
+    fn a_malformed_protocol_field_fails_by_name() {
+        for (key, value) in [
+            ("progressToken", json!(1.5)),
+            (META_PROTOCOL_VERSION, json!(7)),
+            (META_PROTOCOL_VERSION, Value::Null),
+            (META_CLIENT_CAPABILITIES, json!(7)),
+            (META_CLIENT_INFO, json!("client")),
+            (META_LOG_LEVEL, json!("loud")),
+        ] {
+            let error = serde_json::from_value::<RequestMeta>(json!({key: value})).unwrap_err();
+            assert!(error.to_string().contains(key), "{error}");
+        }
+        let meta: RequestMeta =
+            serde_json::from_value(json!({META_PROTOCOL_VERSION: "v999.0.0"})).unwrap();
+        assert_eq!(meta.protocol_version.unwrap().as_str(), "v999.0.0");
     }
 
     #[test]
     fn supported_versions_are_ordered_non_empty_and_unique() {
-        let defaults = SupportedProtocolVersions::default();
-        assert_eq!(defaults.preferred().as_str(), "2025-11-25");
-        assert_eq!(defaults.latest().as_str(), "2025-11-25");
-        assert!(defaults.contains(&"2025-03-26".parse().unwrap()));
+        assert_eq!(
+            SupportedProtocolVersions::default().as_slice(),
+            &[
+                ProtocolVersion::V2026_07_28,
+                ProtocolVersion::V2025_11_25,
+                ProtocolVersion::V2025_06_18,
+            ]
+        );
+        assert_eq!(
+            SupportedProtocolVersions::default().preferred(),
+            &ProtocolVersion::V2026_07_28
+        );
 
         assert_eq!(
             SupportedProtocolVersions::new([]).unwrap_err(),
             SupportedProtocolVersionsError::Empty
         );
-        let duplicate: ProtocolVersion = "2025-06-18".parse().unwrap();
+        let duplicate = ProtocolVersion::V2025_06_18;
         assert_eq!(
             SupportedProtocolVersions::new([duplicate.clone(), duplicate.clone()]).unwrap_err(),
             SupportedProtocolVersionsError::Duplicate(duplicate)
         );
+    }
+
+    #[test]
+    fn a_malformed_request_is_refused_with_its_id() {
+        for (message, id, code) in [
+            (
+                json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list",
+                    "params": {"_meta": {"progressToken": 1.5}}}),
+                Some(RequestId::Number(7)),
+                INVALID_PARAMS,
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": "a", "method": "tools/list", "params": []}),
+                Some(RequestId::String("a".to_owned())),
+                INVALID_PARAMS,
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 7, "method": 5}),
+                Some(RequestId::Number(7)),
+                INVALID_REQUEST,
+            ),
+            (
+                json!({"id": 7, "method": "ping"}),
+                Some(RequestId::Number(7)),
+                INVALID_REQUEST,
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
+                None,
+                INVALID_REQUEST,
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 1.5, "method": "ping"}),
+                None,
+                INVALID_REQUEST,
+            ),
+            (json!([]), None, INVALID_REQUEST),
+        ] {
+            let error = JSONRPCMessage::try_from(message.clone()).unwrap_err();
+            let response = error.response.expect("a request has an answer");
+            assert_eq!(response.id, id, "{message}");
+            assert_eq!(response.error.code, code, "{message}");
+        }
+        let error = JSONRPCMessage::from_slice(b"{\"jsonrpc\"").unwrap_err();
+        assert_eq!(error.response.unwrap().error.code, PARSE_ERROR);
+    }
+
+    #[test]
+    fn a_malformed_notification_or_response_has_no_answer() {
+        for message in [
+            json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": 5}),
+            json!({"jsonrpc": "2.0", "id": 1, "result": 5}),
+            json!({"jsonrpc": "2.0", "id": 1, "error": {}}),
+        ] {
+            let error = JSONRPCMessage::try_from(message.clone()).unwrap_err();
+            assert!(error.response.is_none(), "{message}");
+        }
     }
 }

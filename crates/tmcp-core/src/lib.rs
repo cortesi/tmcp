@@ -32,7 +32,7 @@ pub use error::{
 pub use mcp_api::{McpApi, McpApiOptions, McpApiRefreshSnapshot, McpApiRefreshState};
 pub use mcp_api_render::{McpApiRenderOptions, render_mcp_api};
 pub use schema::ToolResponse;
-pub use state::{RequestStateCodec, StateBinding, params_digest};
+pub use state::{RequestStateCodec, StateBinding};
 
 /// Re-exported macros module for internal use.
 mod macros {

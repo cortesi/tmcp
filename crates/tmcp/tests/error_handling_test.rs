@@ -61,7 +61,7 @@ mod tests {
             async fn describe(&self, _context: &ServerCtx) -> Result<schema::ServerDescription> {
                 Ok(schema::ServerDescription::new("test-server")
                     .with_version("1.0.0")
-                    .with_tools(Some(false)))
+                    .with_tools())
             }
 
             async fn list_tools(
@@ -97,18 +97,18 @@ mod tests {
 
                 // Validate arguments
                 let Some(args) = arguments else {
-                    let result: schema::CallToolResult =
-                        ToolError::invalid_input("Missing arguments").into();
-                    return Ok(schema::CallToolResponse::result(result));
+                    return ToolError::invalid_input("Missing arguments")
+                        .into_result()
+                        .map(schema::CallToolResponse::Result);
                 };
 
                 if args.get_value("required_param").is_none() {
-                    let result: schema::CallToolResult =
-                        ToolError::invalid_input("Missing required_param").into();
-                    return Ok(schema::CallToolResponse::result(result));
+                    return ToolError::invalid_input("Missing required_param")
+                        .into_result()
+                        .map(schema::CallToolResponse::Result);
                 }
 
-                Ok(schema::CallToolResponse::result(
+                Ok(schema::CallToolResponse::Result(
                     schema::CallToolResult::new().with_text_content("Success"),
                 ))
             }
@@ -178,8 +178,8 @@ mod tests {
             async fn describe(&self, _context: &ServerCtx) -> Result<schema::ServerDescription> {
                 Ok(schema::ServerDescription::new("test-server")
                     .with_version("1.0.0")
-                    .with_tools(Some(false))
-                    .with_resources(Some(true), Some(false)))
+                    .with_tools()
+                    .with_resources_subscribe())
             }
 
             async fn list_tools(

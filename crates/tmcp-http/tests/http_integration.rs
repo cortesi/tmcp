@@ -36,7 +36,7 @@ mod tests {
     struct EchoConnection;
 
     fn versions(values: &[&str]) -> SupportedProtocolVersions {
-        SupportedProtocolVersions::new(values.iter().map(|value| value.parse().unwrap())).unwrap()
+        SupportedProtocolVersions::new(values.iter().copied().map(ProtocolVersion::from)).unwrap()
     }
 
     #[async_trait]
@@ -44,7 +44,7 @@ mod tests {
         async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
             Ok(ServerDescription::new("http-echo-server")
                 .with_version("0.1.0")
-                .with_capabilities(ServerCapabilities::default().with_tools(None)))
+                .with_capabilities(ServerCapabilities::default().with_tools()))
         }
 
         async fn list_tools(
@@ -72,16 +72,16 @@ mod tests {
             match name.as_str() {
                 "echo" => {
                     let Some(args) = arguments else {
-                        let result: CallToolResult =
-                            ToolError::invalid_input("Missing args").into();
-                        return Ok(CallToolResponse::result(result));
+                        return ToolError::invalid_input("Missing args")
+                            .into_result()
+                            .map(CallToolResponse::Result);
                     };
                     let Some(message) = args.get::<String>("message") else {
-                        let result: CallToolResult =
-                            ToolError::invalid_input("Missing message").into();
-                        return Ok(CallToolResponse::result(result));
+                        return ToolError::invalid_input("Missing message")
+                            .into_result()
+                            .map(CallToolResponse::Result);
                     };
-                    Ok(CallToolResponse::result(
+                    Ok(CallToolResponse::Result(
                         CallToolResult::new().with_text_content(message),
                     ))
                 }
@@ -91,7 +91,7 @@ mod tests {
                         .get::<InjectedExtension>()
                         .map(|value| value.0)
                         .unwrap_or("missing");
-                    Ok(CallToolResponse::result(
+                    Ok(CallToolResponse::Result(
                         CallToolResult::new().with_text_content(extension),
                     ))
                 }
@@ -166,7 +166,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(init.server_info.as_ref().unwrap().name, "http-echo-server");
-        assert_eq!(init.protocol_version.as_str(), "2025-06-18");
+        assert_eq!(
+            client.protocol_version(),
+            Some(&ProtocolVersion::V2025_06_18)
+        );
 
         let mut args = HashMap::new();
         args.insert("message".to_string(), json!("hello"));
@@ -237,27 +240,33 @@ mod tests {
             .await
             .unwrap();
 
-        let mut client = Client::new("http-test-client", "0.1.0");
-        client
-            .connect_http(&format!(
-                "http://{}",
-                server_handle.bound_addr.as_ref().unwrap()
-            ))
-            .await
-            .unwrap();
+        for versions in [
+            SupportedProtocolVersions::default(),
+            SupportedProtocolVersions::legacy_only(),
+        ] {
+            let mut client =
+                Client::new("http-test-client", "0.1.0").with_protocol_versions(versions);
+            client
+                .connect_http(&format!(
+                    "http://{}",
+                    server_handle.bound_addr.as_ref().unwrap()
+                ))
+                .await
+                .unwrap();
 
-        let result = client
-            .call_tool(
-                "extension_echo",
-                HashMap::<String, serde_json::Value>::new(),
-            )
-            .await
-            .unwrap();
+            let result = client
+                .call_tool(
+                    "extension_echo",
+                    HashMap::<String, serde_json::Value>::new(),
+                )
+                .await
+                .unwrap();
 
-        if let Some(schema::ContentBlock::Text(text)) = result.content.first() {
-            assert_eq!(text.text, "from-middleware");
-        } else {
-            panic!("expected text response");
+            if let Some(schema::ContentBlock::Text(text)) = result.content.first() {
+                assert_eq!(text.text, "from-middleware");
+            } else {
+                panic!("expected text response");
+            }
         }
 
         server_handle.stop().await.unwrap();
@@ -346,7 +355,7 @@ mod tests {
         async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
             Ok(ServerDescription::new("notify-server")
                 .with_version("0.1.0")
-                .with_capabilities(ServerCapabilities::default().with_tools(Some(true))))
+                .with_capabilities(ServerCapabilities::default().with_tools_list_changed()))
         }
     }
 
@@ -375,8 +384,9 @@ mod tests {
         let addr = handle.bound_addr.clone().unwrap();
 
         let (tx, mut rx) = mpsc::channel(8);
-        let mut client =
-            Client::new("sse-client", "1.0.0").with_handler(NotificationCapture { tx });
+        let mut client = Client::new("sse-client", "1.0.0")
+            .with_protocol_versions(SupportedProtocolVersions::legacy_only())
+            .with_handler(NotificationCapture { tx });
         client
             .connect_http(&format!("http://{addr}"))
             .await
@@ -485,19 +495,31 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_clients_with_colliding_request_ids() {
+        for versions in [
+            SupportedProtocolVersions::default(),
+            SupportedProtocolVersions::legacy_only(),
+        ] {
+            clients_with_colliding_request_ids(&versions).await;
+        }
+    }
+
+    /// Check that two clients of `versions` each get their own responses.
+    async fn clients_with_colliding_request_ids(versions: &SupportedProtocolVersions) {
         let server = Server::new(EchoConnection::default);
         let handle = server.serve_http("127.0.0.1:0").await.unwrap();
         let addr = handle.bound_addr.clone().unwrap();
 
         // Two independent clients both number their JSON-RPC requests from
         // the same starting id, so their ids collide on the wire. Each
-        // session must still receive exactly its own responses.
-        let mut client1 = Client::new("collide-1", "1.0.0");
+        // client must still receive exactly its own responses.
+        let mut client1 =
+            Client::new("collide-1", "1.0.0").with_protocol_versions(versions.clone());
         client1
             .connect_http(&format!("http://{addr}"))
             .await
             .unwrap();
-        let mut client2 = Client::new("collide-2", "1.0.0");
+        let mut client2 =
+            Client::new("collide-2", "1.0.0").with_protocol_versions(versions.clone());
         client2
             .connect_http(&format!("http://{addr}"))
             .await

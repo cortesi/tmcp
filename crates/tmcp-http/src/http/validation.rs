@@ -3,11 +3,12 @@
 use std::{error::Error as StdError, result::Result as StdResult};
 
 use axum::{
+    Json,
     body::{self, Body},
     http::{HeaderMap, StatusCode, header, uri::Authority},
     response::{IntoResponse, Response},
 };
-use tmcp::schema::{JSONRPCMessage, ProtocolVersion};
+use tmcp::schema::{JSONRPCMessage, JSONRPCResponse, ProtocolVersion};
 use url::Url;
 
 use super::CorsPolicy;
@@ -85,28 +86,20 @@ fn validate_same_origin(headers: &HeaderMap) -> OriginResult {
     Ok(())
 }
 
-/// Validate the MCP-Protocol-Version header, if present.
+/// Check the MCP-Protocol-Version header of session traffic against the
+/// negotiated version of the session.
 ///
-/// A missing header is accepted and treated as the oldest supported version,
-/// per the streamable HTTP specification.
+/// A missing header is accepted, per the streamable HTTP specification.
 pub(super) fn validate_protocol_version(
     headers: &HeaderMap,
     expected: Option<&ProtocolVersion>,
 ) -> StdResult<(), Box<Response>> {
-    let Some(version) = headers.get("MCP-Protocol-Version") else {
+    let (Some(version), Some(expected)) = (headers.get("MCP-Protocol-Version"), expected) else {
         return Ok(());
     };
-    let Ok(version) = version.to_str() else {
-        return Err(Box::new(
-            (StatusCode::BAD_REQUEST, "Invalid protocol version").into_response(),
-        ));
-    };
-    let Ok(version) = version.parse::<ProtocolVersion>() else {
-        return Err(Box::new(
-            (StatusCode::BAD_REQUEST, "Invalid protocol version").into_response(),
-        ));
-    };
-    if expected.is_some_and(|expected| expected != &version) {
+    if version == expected.as_str() {
+        Ok(())
+    } else {
         Err(Box::new(
             (
                 StatusCode::BAD_REQUEST,
@@ -114,8 +107,6 @@ pub(super) fn validate_protocol_version(
             )
                 .into_response(),
         ))
-    } else {
-        Ok(())
     }
 }
 
@@ -177,16 +168,18 @@ pub(super) async fn read_json_body(body: Body) -> StdResult<bytes::Bytes, Box<Re
         })
 }
 
-/// Parse a JSON-RPC message body into a typed value.
+/// Parse a JSON-RPC message body into a typed value. A malformed request gets
+/// a JSON-RPC error, with its ID when that is readable.
 pub(super) fn parse_jsonrpc_body(body: &[u8]) -> StdResult<JSONRPCMessage, Box<Response>> {
-    serde_json::from_slice(body).map_err(|error| {
-        Box::new(
-            (
+    JSONRPCMessage::from_slice(body).map_err(|malformed| {
+        Box::new(match malformed.response {
+            Some(response) => (
                 StatusCode::BAD_REQUEST,
-                format!("Invalid JSON body: {error}"),
+                Json(JSONRPCResponse::Error(*response)),
             )
                 .into_response(),
-        )
+            None => (StatusCode::BAD_REQUEST, malformed.reason).into_response(),
+        })
     })
 }
 
@@ -262,16 +255,13 @@ mod tests {
         );
         assert!(validate_protocol_version(&headers, None).is_ok());
 
-        let expected = "2025-11-25".parse().unwrap();
-        let response = validate_protocol_version(&headers, Some(&expected)).unwrap_err();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(validate_protocol_version(&headers, Some(&ProtocolVersion::V2025_06_18)).is_ok());
 
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "MCP-Protocol-Version",
-            HeaderValue::from_static("not-a-version"),
-        );
-        let response = validate_protocol_version(&headers, None).unwrap_err();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let expected = ProtocolVersion::V2025_11_25;
+        for version in ["2025-06-18", "not-a-version"] {
+            headers.insert("MCP-Protocol-Version", HeaderValue::from_static(version));
+            let response = validate_protocol_version(&headers, Some(&expected)).unwrap_err();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
     }
 }

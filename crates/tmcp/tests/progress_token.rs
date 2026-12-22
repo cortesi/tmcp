@@ -108,7 +108,7 @@ impl ServerHandler for ProgressTokenRecorder {
         {
             tx.send(token).ok();
         }
-        Ok(schema::CallToolResponse::result(
+        Ok(schema::CallToolResponse::Result(
             schema::CallToolResult::new().with_text_content("ok"),
         ))
     }

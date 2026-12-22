@@ -68,9 +68,9 @@ pub fn is_call_tool_result_type(ty: &syn::Type) -> bool {
     type_path_ends_with(ty, "CallToolResult")
 }
 
-/// Check whether a type is `schema::CreateTaskResult`.
-fn is_create_task_result_type(ty: &syn::Type) -> bool {
-    type_path_ends_with(ty, "CreateTaskResult")
+/// Check whether a type is `schema::Task`.
+fn is_task_type(ty: &syn::Type) -> bool {
+    type_path_ends_with(ty, "Task")
 }
 
 /// Check whether a type is `schema::CallToolResponse`.
@@ -355,7 +355,7 @@ fn parse_tool_attrs(attrs: &[syn::Attribute]) -> Result<Option<ToolAttrs>> {
                             return Err(syn::Error::new(
                                 meta.path.span(),
                                 "task_support was removed: a tool answers with a task by \
-                                 returning CreateTaskResult or CallToolResponse::Task when \
+                                 returning Task or CallToolResponse::Task when \
                                  ServerCtx::accepts_tasks holds",
                             ));
                         }
@@ -502,7 +502,7 @@ pub fn parse_group_meta(attrs: &[syn::Attribute]) -> Result<Option<GroupMeta>> {
 /// Determine the tool return type kind.
 fn parse_tool_return(output: &syn::ReturnType) -> Result<ToolReturnKind> {
     const RETURN_ERROR: &str = "tool methods must return Result<schema::CallToolResult>, \
-        Result<schema::CreateTaskResult>, Result<schema::CallToolResponse>, or ToolResult";
+        Result<schema::Task>, Result<schema::CallToolResponse>, or ToolResult";
 
     let ty = match output {
         syn::ReturnType::Type(_, ty) => ty.as_ref(),
@@ -535,7 +535,7 @@ fn parse_tool_return(output: &syn::ReturnType) -> Result<ToolReturnKind> {
 
             if is_call_tool_result_type(inner) {
                 Ok(ToolReturnKind::CallResult)
-            } else if is_create_task_result_type(inner) {
+            } else if is_task_type(inner) {
                 Ok(ToolReturnKind::TaskResult)
             } else if is_call_tool_response_type(inner) {
                 Ok(ToolReturnKind::CallResponse)

@@ -142,10 +142,9 @@ where
                     extensions: Extensions::new(),
                 })))
             }
-            // A consumed malformed line: report it as a recoverable parse
-            // error without terminating the underlying framed stream.
-            Poll::Ready(Some(Ok(Frame::Malformed(message)))) => {
-                Poll::Ready(Some(Err(Error::JsonParse { message })))
+            // Report a consumed malformed line without ending the stream.
+            Poll::Ready(Some(Ok(Frame::Malformed(malformed)))) => {
+                Poll::Ready(Some(Err(Error::MalformedMessage(malformed))))
             }
             Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error))),
             Poll::Ready(None) => Poll::Ready(None),
@@ -260,7 +259,7 @@ impl Transport for TcpClientTransport {
     }
 
     fn framed(self: Box<Self>) -> Result<Box<dyn TransportStream>> {
-        let stream = self.stream.ok_or(Error::TransportDisconnected)?;
+        let stream = self.stream.ok_or(Error::ConnectionClosed)?;
         Ok(Box::new(FramedTransport::new(stream)))
     }
 
@@ -280,7 +279,7 @@ where
     }
 
     fn framed(self: Box<Self>) -> Result<Box<dyn TransportStream>> {
-        let stream = self.stream.ok_or(Error::TransportDisconnected)?;
+        let stream = self.stream.ok_or(Error::ConnectionClosed)?;
         Ok(Box::new(FramedTransport::new(stream)))
     }
 }

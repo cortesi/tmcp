@@ -15,7 +15,12 @@ pub struct ListPromptsResult {
     /// Cursor for the next page of results.
     pub next_cursor: Option<Cursor>,
     /// How long the client may treat the result as fresh, in milliseconds.
-    #[serde(rename = "ttlMs", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "ttlMs",
+        default,
+        deserialize_with = "ttl_ms",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ttl_ms: Option<u64>,
     /// Who may cache the result.
     #[serde(rename = "cacheScope", skip_serializing_if = "Option::is_none")]

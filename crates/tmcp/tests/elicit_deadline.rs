@@ -9,8 +9,8 @@ mod tests {
     use tmcp::{
         Arguments, ClientCtx, ClientHandler, Error, Result, ServerCtx, ServerHandler,
         schema::{
-            CallToolResponse, CallToolResult, ElicitAction, ElicitRequestFormParams,
-            ElicitRequestParams, ElicitResult, ElicitSchema, ServerDescription,
+            CallToolResponse, CallToolResult, ElicitAction, ElicitRequestParams, ElicitResult,
+            ElicitSchema, ServerDescription, SupportedProtocolVersions,
         },
         testutils::connected_client_and_server_with_conn,
     };
@@ -21,17 +21,7 @@ mod tests {
 
     /// Returns one elicitation with an empty form.
     fn params() -> ElicitRequestParams {
-        ElicitRequestParams::Form(ElicitRequestFormParams {
-            mode: None,
-            message: "Need input".to_owned(),
-            requested_schema: ElicitSchema {
-                schema: None,
-                schema_type: "object".to_owned(),
-                properties: HashMap::new(),
-                required: None,
-            },
-            _meta: None,
-        })
+        ElicitRequestParams::form("Need input", ElicitSchema::new())
     }
 
     /// Returns the deadline of one tool name: the default, or seconds.
@@ -63,7 +53,7 @@ mod tests {
                 Ok(result) => format!("{:?}", result.action),
                 Err(error) => error.to_string(),
             };
-            Ok(CallToolResponse::result(
+            Ok(CallToolResponse::Result(
                 CallToolResult::new().with_text_content(text),
             ))
         }
@@ -96,7 +86,9 @@ mod tests {
             connected_client_and_server_with_conn(|| ElicitingServer, SlowPerson)
                 .await
                 .expect("connected");
-        let mut client = client.without_request_timeout();
+        let mut client = client
+            .without_request_timeout()
+            .with_protocol_versions(SupportedProtocolVersions::legacy_only());
         client.init().await.expect("initialized");
         for (tool, text) in [
             // The default deadline of the connection ends before the answer.

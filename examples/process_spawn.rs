@@ -43,21 +43,21 @@ async fn main() -> Result<()> {
 
     let tmcp::SpawnedServer {
         mut process,
-        server_info,
+        server,
     } = connection;
     info!(
         "Connected to server: {} v{}",
-        server_info
+        server
             .server_info
             .as_ref()
             .map_or("unknown", |info| info.name.as_str()),
-        server_info
+        server
             .server_info
             .as_ref()
             .map_or("unknown", |info| info.version.as_str())
     );
 
-    if let Some(instructions) = server_info.instructions {
+    if let Some(instructions) = server.instructions {
         info!("Server instructions: {}", instructions);
     }
 

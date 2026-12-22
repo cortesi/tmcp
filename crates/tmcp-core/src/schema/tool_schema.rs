@@ -1,7 +1,8 @@
 //! Tool schemas: their generation from Rust types, and their validation.
 
-use std::{fmt::Display, mem, sync::Arc};
+use std::{collections::HashMap, fmt::Display, mem, ptr, sync::Arc};
 
+use jsonschema::{ReferencingError, Registry, RegistryBuilder, Uri, uri};
 use schemars::generate::SchemaSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -70,34 +71,129 @@ impl Default for ToolSchema {
 const MAX_SCHEMA_DEPTH: usize = 64;
 /// The most JSON objects in a schema that `ToolSchema::compile` accepts.
 const MAX_SCHEMA_OBJECTS: usize = 10_000;
+/// The URI under which the bounds check registers a schema.
+const SCHEMA_URI: &str = "json-schema:///";
 
-/// Check that `value` nests at most `MAX_SCHEMA_DEPTH` deep and holds at
-/// most `MAX_SCHEMA_OBJECTS` objects, so that a hostile schema cannot exhaust
-/// the stack or the memory of the compiler.
-fn check_schema_bounds(value: &Value) -> Result<(), ToolSchemaCompileError> {
-    let mut objects = 0usize;
-    let mut stack = vec![(value, 1usize)];
-    while let Some((value, depth)) = stack.pop() {
-        if depth > MAX_SCHEMA_DEPTH {
-            return Err(ToolSchemaCompileError {
-                message: format!("the schema nests deeper than {MAX_SCHEMA_DEPTH} levels"),
-            });
-        }
+/// The size of a schema with every reference expanded.
+#[derive(Clone, Copy, Default)]
+struct Extent {
+    /// The number of JSON objects.
+    objects: usize,
+    /// The nesting depth.
+    depth: usize,
+}
+
+impl Extent {
+    /// Add a part that sits beside the others.
+    fn add(&mut self, part: Self) {
+        self.objects = self.objects.saturating_add(part.objects);
+        self.depth = self.depth.max(part.depth);
+    }
+}
+
+/// Measures a schema with every reference expanded, as a validator walks it.
+struct SchemaMeter<'r> {
+    /// Resolves references.
+    registry: &'r Registry<'r>,
+    /// The extent of each reference target, by address. A target that is
+    /// still being measured counts as nothing, so a cycle counts once.
+    targets: HashMap<*const Value, Extent>,
+}
+
+impl<'r> SchemaMeter<'r> {
+    /// Measure `value`, which sits `depth` levels deep under the base URI
+    /// `base`, and fail when the schema is over a bound.
+    fn measure(
+        &mut self,
+        value: &'r Value,
+        base: &Uri<String>,
+        depth: usize,
+    ) -> Result<Extent, ToolSchemaCompileError> {
+        check_depth(depth)?;
+        let mut extent = Extent::default();
         match value {
             Value::Object(map) => {
-                objects += 1;
-                if objects > MAX_SCHEMA_OBJECTS {
-                    return Err(ToolSchemaCompileError {
-                        message: format!("the schema has more than {MAX_SCHEMA_OBJECTS} objects"),
-                    });
+                extent.objects = 1;
+                let id = map.get("$id").and_then(Value::as_str);
+                let own = id.and_then(|id| self.registry.resolve_uri(&base.borrow(), id).ok());
+                let base = own.as_deref().unwrap_or(base);
+                for child in map.values() {
+                    extent.add(self.measure(child, base, depth + 1)?);
                 }
-                stack.extend(map.values().map(|child| (child, depth + 1)));
+                for keyword in ["$ref", "$dynamicRef", "$recursiveRef"] {
+                    if let Some(reference) = map.get(keyword).and_then(Value::as_str) {
+                        extent.add(self.measure_target(reference, base, depth + 1)?);
+                    }
+                }
             }
-            Value::Array(items) => stack.extend(items.iter().map(|child| (child, depth + 1))),
+            Value::Array(items) => {
+                for item in items {
+                    extent.add(self.measure(item, base, depth + 1)?);
+                }
+            }
             _ => {}
         }
+        if extent.objects > MAX_SCHEMA_OBJECTS {
+            return Err(ToolSchemaCompileError {
+                message: format!("the schema has more than {MAX_SCHEMA_OBJECTS} objects"),
+            });
+        }
+        extent.depth += 1;
+        Ok(extent)
+    }
+
+    /// Measure the target of `reference` once. The compiler reports one that
+    /// does not resolve.
+    fn measure_target(
+        &mut self,
+        reference: &str,
+        base: &Uri<String>,
+        depth: usize,
+    ) -> Result<Extent, ToolSchemaCompileError> {
+        let resolver = self.registry.resolver(base.clone());
+        let Ok(target) = resolver.lookup(reference) else {
+            return Ok(Extent::default());
+        };
+        let key = ptr::from_ref(target.contents());
+        if let Some(extent) = self.targets.get(&key) {
+            check_depth(depth.saturating_add(extent.depth).saturating_sub(1))?;
+            return Ok(*extent);
+        }
+        self.targets.insert(key, Extent::default());
+        let extent = self.measure(target.contents(), &target.resolver().base_uri(), depth)?;
+        self.targets.insert(key, extent);
+        Ok(extent)
+    }
+}
+
+/// Check one nesting depth against its bound.
+fn check_depth(depth: usize) -> Result<(), ToolSchemaCompileError> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err(ToolSchemaCompileError {
+            message: format!("the schema nests deeper than {MAX_SCHEMA_DEPTH} levels"),
+        });
     }
     Ok(())
+}
+
+/// Check that `schema`, with its references expanded, nests at most
+/// `MAX_SCHEMA_DEPTH` deep and holds at most `MAX_SCHEMA_OBJECTS` objects, so
+/// that a hostile schema cannot exhaust the stack, the memory, or the time of
+/// the compiler and the validator.
+fn check_schema_bounds(schema: &Value) -> Result<(), ToolSchemaCompileError> {
+    let failed = |error: ReferencingError| ToolSchemaCompileError {
+        message: error.to_string(),
+    };
+    let registry = Registry::new()
+        .add(SCHEMA_URI, schema)
+        .and_then(RegistryBuilder::prepare)
+        .map_err(failed)?;
+    let base = uri::from_str(SCHEMA_URI).map_err(failed)?;
+    let mut meter = SchemaMeter {
+        registry: &registry,
+        targets: HashMap::new(),
+    };
+    meter.measure(schema, &base, 1).map(|_| ())
 }
 
 impl ToolSchema {
@@ -106,8 +202,9 @@ impl ToolSchema {
     /// A schema without `$schema` is JSON Schema 2020-12; one with `$schema`
     /// uses that dialect, and an unknown dialect fails. A `$ref` resolves only
     /// within the schema: the compiler fetches nothing from the network or
-    /// the file system, and an unresolved reference fails. The schema may nest
-    /// at most 64 levels deep and hold at most 10,000 objects.
+    /// the file system, and an unresolved reference fails. With its references
+    /// expanded, the schema may nest at most 64 levels deep and hold at most
+    /// 10,000 objects; a recursive reference counts once.
     pub fn compile(&self) -> Result<ToolSchemaValidator, ToolSchemaCompileError> {
         check_schema_bounds(&self.0)?;
         jsonschema::Validator::options()
@@ -287,33 +384,35 @@ fn simplify_schema_value(value: &mut Value) {
 }
 
 /// Collapse `anyOf` nullability into a nullable type when possible.
+///
+/// Only a schema that its `type` and simple bounds describe can widen its
+/// type. One with fixed values or subschemas, such as a documented enum,
+/// keeps the `anyOf`: `null` would satisfy the type and still fail them.
 fn simplify_nullable_anyof(map: &serde_json::Map<String, Value>) -> Option<Value> {
-    let any_of = map.get("anyOf")?.as_array()?;
-    if any_of.len() != 2 {
+    let other = match map.get("anyOf")?.as_array()?.as_slice() {
+        [null, other] if is_null_schema(null) => other,
+        [other, null] if is_null_schema(null) => other,
+        _ => return None,
+    };
+    let mut replacement = other.as_object()?.clone();
+    let fixed = [
+        "enum", "const", "$ref", "oneOf", "anyOf", "allOf", "not", "if",
+    ];
+    if fixed
+        .iter()
+        .any(|keyword| replacement.contains_key(*keyword))
+    {
         return None;
     }
-
-    let (_null_idx, other_idx) = if is_null_schema(&any_of[0]) {
-        (0, 1)
-    } else if is_null_schema(&any_of[1]) {
-        (1, 0)
-    } else {
-        return None;
-    };
-
-    let mut replacement = any_of[other_idx].clone();
-    if let Value::Object(obj) = &mut replacement {
-        for key in ["description", "title", "default", "examples"] {
-            if let Some(value) = map.get(key) {
-                obj.entry(key.to_string()).or_insert_with(|| value.clone());
-            }
+    add_null_type(replacement.get_mut("type")?);
+    for key in ["description", "title", "default", "examples"] {
+        if let Some(value) = map.get(key) {
+            replacement
+                .entry(key.to_string())
+                .or_insert_with(|| value.clone());
         }
     }
-    add_null_type(&mut replacement);
-    if let Value::Object(obj) = &mut replacement {
-        obj.remove("anyOf");
-    }
-    Some(replacement)
+    Some(Value::Object(replacement))
 }
 
 /// Collapse `oneOf` const enums into a plain `enum`.
@@ -413,53 +512,20 @@ fn is_const_variant(value: &Value) -> bool {
     })
 }
 
-/// Check whether a schema entry represents null.
+/// Check whether a schema entry allows null and nothing else.
 fn is_null_schema(value: &Value) -> bool {
-    match value {
-        Value::Object(obj) => {
-            if let Some(Value::String(ty)) = obj.get("type") {
-                ty == "null"
-            } else if let Some(Value::Array(types)) = obj.get("type") {
-                types
-                    .iter()
-                    .any(|t| matches!(t, Value::String(s) if s == "null"))
-            } else if let Some(Value::Null) = obj.get("const") {
-                true
-            } else if let Some(Value::Array(values)) = obj.get("enum") {
-                values.iter().any(|v| v.is_null())
-            } else {
-                false
-            }
-        }
-        _ => false,
-    }
+    value.get("type").is_some_and(|name| name == "null")
 }
 
-/// Add nullability to a schema by widening the `type` field.
-fn add_null_type(value: &mut Value) {
-    let Value::Object(obj) = value else {
-        return;
-    };
-    if let Some(ty) = obj.get_mut("type") {
-        match ty {
-            Value::String(s) if s != "null" => {
-                let current = mem::take(s);
-                *ty = Value::Array(vec![Value::String(current), Value::String("null".into())]);
-            }
-            Value::Array(arr)
-                if !arr
-                    .iter()
-                    .any(|v| matches!(v, Value::String(s) if s == "null")) =>
-            {
-                arr.push(Value::String("null".into()));
-            }
-            _ => {}
-        }
-    } else {
-        obj.insert(
-            "type".to_string(),
-            Value::Array(vec![Value::String("null".into())]),
-        );
+/// Add `null` to the types of a `type` keyword.
+fn add_null_type(schema_type: &mut Value) {
+    if let Value::String(name) = schema_type {
+        *schema_type = Value::Array(vec![Value::String(mem::take(name))]);
+    }
+    if let Value::Array(names) = schema_type
+        && !names.iter().any(|name| name == "null")
+    {
+        names.push(Value::String("null".to_owned()));
     }
 }
 
@@ -535,6 +601,79 @@ mod tests {
         assert!(ToolSchema(external).compile().is_err());
         let dialect = json!({"$schema": "https://example.com/dialect", "type": "object"});
         assert!(ToolSchema(dialect).compile().is_err());
+    }
+
+    #[test]
+    fn compile_bounds_the_expansion_of_references() {
+        // Each definition refers to the next one twice: a small document whose
+        // expansion has 2^40 nodes.
+        let mut defs: serde_json::Map<String, Value> = (0..40)
+            .map(|index| {
+                let next = json!({"$ref": format!("#/$defs/a{}", index + 1)});
+                (format!("a{index}"), json!({"allOf": [next, next]}))
+            })
+            .collect();
+        defs.insert("a40".to_owned(), json!({"type": "string"}));
+        let doubling = json!({"$defs": defs, "$ref": "#/$defs/a0"});
+        assert!(ToolSchema(doubling).compile().is_err());
+
+        let anchored = json!({
+            "$id": "https://example.com/root",
+            "$defs": {
+                "list": {
+                    "$id": "list",
+                    "type": "object",
+                    "properties": {"next": {"$ref": "#"}, "name": {"$ref": "root#name"}}
+                },
+                "name": {"$anchor": "name", "type": "string"}
+            },
+            "$ref": "list"
+        });
+        let validator = ToolSchema(anchored).compile().expect("a recursive schema");
+        assert!(validator.validate(&json!({"next": {"name": "a"}})).is_ok());
+        assert!(validator.validate(&json!({"next": {"name": 1}})).is_err());
+    }
+
+    #[test]
+    fn an_optional_field_accepts_its_type_and_null() {
+        #[derive(JsonSchema)]
+        #[expect(dead_code, reason = "only the schema of the type is used")]
+        enum Documented {
+            /// Run in fast mode.
+            Fast,
+            /// Run in thorough mode.
+            Thorough,
+        }
+        #[derive(JsonSchema)]
+        #[expect(dead_code, reason = "only the schema of the type is used")]
+        enum Plain {
+            Alpha,
+            Beta,
+        }
+        #[derive(JsonSchema)]
+        #[expect(dead_code, reason = "only the schema of the type is used")]
+        struct Params {
+            mode: Option<Documented>,
+            plain: Option<Plain>,
+            tree: Option<Box<Self>>,
+            count: Option<u8>,
+        }
+        let schema = ToolSchema::from_json_schema::<Params>();
+        let validator = schema.compile().expect("compile schema");
+        for valid in [
+            json!({"mode": "Fast", "plain": "Alpha", "tree": {"mode": "Thorough"}, "count": 1}),
+            json!({"mode": null, "plain": null, "tree": null, "count": null}),
+            json!({}),
+        ] {
+            assert!(validator.validate(&valid).is_ok(), "{valid}: {schema:?}");
+        }
+        for invalid in [json!({"mode": "Slow"}), json!({"count": "1"})] {
+            assert!(validator.validate(&invalid).is_err(), "{invalid}");
+        }
+        assert_eq!(
+            schema.properties().unwrap()["count"]["type"],
+            json!(["integer", "null"])
+        );
     }
 
     #[test]
@@ -643,8 +782,6 @@ mod tests {
 
     #[test]
     fn test_tool_schema_keeps_ref_definitions() {
-        use schemars::JsonSchema;
-
         #[derive(JsonSchema)]
         struct Node {
             value: i32,
@@ -763,17 +900,15 @@ mod tests {
 
     #[test]
     fn undocumented_oneof_const_variants_collapse_to_enum() {
-        use schemars::JsonSchema;
-
         #[derive(JsonSchema)]
-        #[allow(dead_code)] // Variants are read via JsonSchema derivation
+        #[allow(dead_code, reason = "variants are read via JsonSchema derivation")]
         enum Plain {
             Alpha,
             Beta,
         }
 
         #[derive(JsonSchema)]
-        #[allow(dead_code)] // Fields are read via JsonSchema derivation
+        #[allow(dead_code, reason = "fields are read via JsonSchema derivation")]
         struct Params {
             mode: Plain,
         }
@@ -787,10 +922,8 @@ mod tests {
 
     #[test]
     fn documented_oneof_variants_are_preserved() {
-        use schemars::JsonSchema;
-
         #[derive(JsonSchema)]
-        #[allow(dead_code)] // Variants are read via JsonSchema derivation
+        #[allow(dead_code, reason = "variants are read via JsonSchema derivation")]
         enum Documented {
             /// Run in fast mode.
             Fast,
@@ -799,7 +932,7 @@ mod tests {
         }
 
         #[derive(JsonSchema)]
-        #[allow(dead_code)] // Fields are read via JsonSchema derivation
+        #[allow(dead_code, reason = "fields are read via JsonSchema derivation")]
         struct Params {
             mode: Documented,
         }
@@ -820,8 +953,6 @@ mod tests {
 
     #[test]
     fn test_tool_schema_from_json_schema_no_dialect() {
-        use schemars::JsonSchema;
-
         #[derive(JsonSchema)]
         struct Params {
             name: String,

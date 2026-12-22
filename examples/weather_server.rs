@@ -64,7 +64,7 @@ impl WeatherServer {
     async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
         let init = ServerDescription::new("weather_server")
             .with_version(env!("CARGO_PKG_VERSION"))
-            .with_tools(Some(true))
+            .with_tools_list_changed()
             .with_logging()
             .with_instructions("Minimal weather server example");
         Ok(init)
