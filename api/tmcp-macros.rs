@@ -33,20 +33,18 @@
 //! - `read_resource_fn`: Forward `resources/read` to an async method
 //! - `resource_templates_fn`: Forward `resources/templates/list` to an async
 //!   method
+//! - `connect_fn`: Forward `on_connect`, without the remote address, to an
+//!   async method
 //! - `shutdown_fn`: Forward shutdown handling to an async method
-//! - `get_task_fn`: Forward `tasks/get` to an async method
-//! - `update_task_fn`: Forward `tasks/update` to an async method
-//! - `cancel_task_fn`: Forward `tasks/cancel` to an async method
-//!
-//! A task forwarder also declares the Tasks extension
-//! (`io.modelcontextprotocol/tasks`) in the generated description.
+//! - `tasks`: Serve the Tasks extension from a `TaskStore`: the name of a field
+//!   of the server, or an expression such as `self.state.tasks`
 //!
 //! All tool methods must be async and have one of the following signatures:
 //!
 //! ```ignore
 //! async fn tool_name(&self, context: &ServerCtx, params: ToolParams) -> Result<schema::CallToolResult>
-//! async fn task_tool(&self, context: &ServerCtx, params: ToolParams) -> Result<schema::CreateTaskResult>
-//! async fn maybe_task_tool(&self, context: &ServerCtx, params: ToolParams) -> Result<schema::CallToolResponse>
+//! async fn task_tool(&self, context: &ServerCtx, params: ToolParams) -> Result<schema::Task>
+//! async fn maybe_task_tool(&self, context: &ServerCtx, params: ToolParams) -> ToolResult<schema::CallToolResponse>
 //! async fn tool_name(&self, context: &ServerCtx, params: ToolParams) -> ToolResult<T>
 //! async fn tool_name(&self, context: &ServerCtx) -> ToolResult<T>
 //! async fn tool_name(&self, params: ToolParams) -> ToolResult<T>
@@ -60,10 +58,20 @@
 //! parameters or accept `()` for parameter-less tools.
 //! Single-argument tools still default to struct-style parameters; use
 //! `#[tool(flat)]` to force flat argument handling for one-argument tools.
+//! A call without arguments is a call with an empty object.
 //!
-//! A tool answers with a task by returning `CreateTaskResult`, or
+//! A tool answers with a task by returning `Task`, or
 //! `CallToolResponse::Task`, and only when `ServerCtx::accepts_tasks` holds;
-//! `tmcp::TaskStore::spawn` makes the task.
+//! `tmcp::TaskStore::spawn` makes the task. A server that keeps its tasks in a
+//! store of its own wraps the generated handler: a `ServerHandler` impl with
+//! `#[delegate_server_handler]` adds the task methods.
+//!
+//! `ToolResult<T>` is `Result<T, ToolError>`, and the model sees a `ToolError`
+//! as a failed call. `?` converts a `tmcp::Error` too, so a tool can use
+//! `ctx.elicit(...).await?`. An error with a protocol meaning, such as a
+//! request for client input, then answers the call as the protocol defines. A
+//! tool that builds an `InputRequiredResult` returns it with
+//! `Err(result.into())`.
 //!
 //! A delegated function uses the same optional context, parameter, and return
 //! shapes. Its first parameter is a shared state reference. The server
@@ -110,8 +118,6 @@
 //!   into `ToolSchema`, such as a `serde_json::Value`; the parameter type still
 //!   parses the arguments)
 //! - `icon = "https://..."` or `icons("a", "b")`
-//! - `defaults` (treat missing arguments as an empty object and rely on serde
-//!   defaults)
 //! - `flat` (force flat handling for single-argument tools)
 //! - `always` (always visible when using ToolSet-backed servers)
 //!
@@ -153,7 +159,7 @@
 //!     async fn my_describe(&self, context: &ServerCtx) -> Result<schema::ServerDescription> {
 //!         Ok(schema::ServerDescription::new("my_custom_server")
 //!             .with_version("2.0.0")
-//!             .with_tools(Some(true))
+//!             .with_tools()
 //!             .with_instructions("Custom server with advanced features"))
 //!     }
 //! }
@@ -198,7 +204,7 @@
 //!
 //! #[group]
 //! impl MathGroup {
-//!     async fn setup(&self, ctx: &ServerCtx) -> Result<()> { Ok(()) }
+//!     async fn setup(&self) -> Result<()> { Ok(()) }
 //!
 //!     #[tool]
 //!     async fn add(&self, a: f64, b: f64) -> ToolResult<Sum> { /* ... */ }
@@ -216,6 +222,9 @@ pub fn Group(input: proc_macro::TokenStream) -> proc_macro::TokenStream {}
 #[proc_macro_derive(ToolResponse)]
 pub fn ToolResponse(input: proc_macro::TokenStream) -> proc_macro::TokenStream {}
 /// Delegate each omitted `ServerHandler` method to one inner handler.
+///
+/// `handle_request` is not delegated: its default calls the other methods, so
+/// that a method of the impl takes effect.
 #[proc_macro_attribute]
 pub fn delegate_server_handler(
     attr: proc_macro::TokenStream,

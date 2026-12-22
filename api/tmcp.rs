@@ -4,7 +4,6 @@
 // Publish: crates.io
 // Workspace dependencies: tmcp-core, tmcp-macros
 // Workspace dependents: tmcp-examples (dev), tmcp-http
-// Unnameable: crate::request_handler::Pending
 
 //! # tmcp
 //!
@@ -28,8 +27,8 @@
 //!
 //! ## Transport Options
 //!
-//! - **TCP**: `server.listen_tcp("127.0.0.1:3000")`
-//! - **Stdio**: `server.listen_stdio()` for subprocess integration
+//! - **TCP**: `server.serve_tcp("127.0.0.1:3000")`
+//! - **Stdio**: `server.serve_stdio()` for subprocess integration
 //! - **HTTP**: the `tmcp-http` crate, which also adds OAuth
 //!
 //! ## Crates
@@ -82,8 +81,6 @@
 //! Use the trait directly when you need:
 //! - **Custom initialization**: Validate clients, negotiate capabilities, or
 //!   reject connections
-//! - **Per-connection state**: Access to `ServerCtx` in all methods for
-//!   client-specific data
 //! - **Prompts or uncommon protocol hooks**: Full access to MCP features beyond
 //!   tools and resources
 //! - **Fine-grained error handling**: Custom error responses and logging
@@ -96,8 +93,8 @@
 //!
 //! #[async_trait]
 //! impl ServerHandler for MyServer {
-//!     async fn initialize(&self, ctx: &ServerCtx, ...) -> Result<InitializeResult> {
-//!         // Custom capability negotiation
+//!     async fn describe(&self, ctx: &ServerCtx) -> Result<ServerDescription> {
+//!         // Capabilities, server information, and instructions
 //!     }
 //!
 //!     async fn list_tools(&self, ctx: &ServerCtx, ...) -> Result<ListToolsResult> {
@@ -123,36 +120,33 @@ use futures::future::BoxFuture;
 use futures_core::stream::Stream;
 use futures_sink::Sink;
 use http::Extensions;
+use schemars::JsonSchema;
 use serde::Serialize;
 use serde_core::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use tmcp_core::schema::{
     ArgumentInfo, CacheHints, CallToolResponse, CallToolResult, ClientCapabilities,
     ClientNotification, ClientRequest, CompleteContext, CompleteResult, CreateMessageParams,
-    CreateMessageResult, CreateTaskResult, Cursor, DetailedTask, ElicitRequestParams, ElicitResult,
-    Era, GetPromptResult, Implementation, InitializeResult, InputRequests, InputResponses,
-    JSONRPCMessage, JSONRPCRequest, JSONRPCResponse, ListPromptsResult,
-    ListResourceTemplatesResult, ListResourcesResult, ListRootsResult, ListToolsResult,
-    LoggingLevel, ProgressToken, Prompt, ProtocolVersion, ReadResourceResult, Reference, RequestId,
-    RequestMeta, Resource, ResourceTemplate, ServerDescription, ServerNotification, ServerRequest,
-    SubscriptionFilter, SupportedProtocolVersions, Tool,
+    CreateMessageResult, Cursor, ElicitRequestParams, ElicitResult, Era, GetPromptResult,
+    Implementation, InputResponses, JSONRPCMessage, JSONRPCRequest, JSONRPCResponse,
+    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListRootsResult,
+    ListToolsResult, LoggingLevel, ProgressToken, ProtocolVersion, ReadResourceResult, Reference,
+    RequestId, RequestMeta, ServerDescription, ServerNotification, ServerRequest,
+    SubscriptionFilter, SupportedProtocolVersions, Task, Tool,
 };
 pub use tmcp_core::{
-    Arguments, Error, McpApi, McpApiOptions, McpApiRefreshSnapshot, McpApiRefreshState,
-    McpApiRenderOptions, RequestStateCodec, Result, StateBinding, TOOL_ERROR_INTERNAL,
-    TOOL_ERROR_INVALID_INPUT, TOOL_ERROR_NOT_FOUND, TOOL_ERROR_TIMEOUT, ToolError, ToolResponse,
-    ToolResult, render_mcp_api, schema,
+    Arguments, AuthChallenge, Error, McpApi, McpApiRefreshSnapshot, McpApiRefreshState,
+    McpApiRenderOptions, Result, ToolError, ToolResponse, ToolResult, render_mcp_api, schema,
 };
 pub use tmcp_macros::{
     Group, ToolResponse, delegate_server_handler, group, mcp_server, tool, tool_group, tool_params,
     tool_result,
 };
 use tokio::{
-    Child, Command, Stdin, Stdout,
+    Child, Command, JoinHandle,
     io::{async_read::AsyncRead, async_write::AsyncWrite},
     net::addr::ToSocketAddrs,
-    sync::mpsc::{bounded::Sender, unbounded::UnboundedSender},
-    task::JoinHandle,
+    sync::mpsc::bounded::Sender,
 };
 use tokio_util::sync::CancellationToken;
 /// Default payload limit of a custom request, in bytes of JSON: 1 MiB.
@@ -172,7 +166,6 @@ pub trait ClientHandler: Send + Sync {
     async fn create_message(
         &self,
         _context: &ClientCtx,
-        _method: &str,
         _params: CreateMessageParams,
     ) -> crate::Result<CreateMessageResult> {
     }
@@ -217,15 +210,14 @@ pub trait ClientHandler: Send + Sync {
 
     /// Dispatches a parsed server request to the appropriate handler method.
     ///
-    /// The default implementation matches on the request variant and calls the
-    /// corresponding trait method. You can override this to implement
+    /// The default implementation answers a ping, and calls the trait method
+    /// of each other request. You can override this to implement
     /// global behaviors (middleware, logging) or to handle custom request
     /// types before delegating to the default logic.
     async fn handle_request(
         &self,
         context: &ClientCtx,
         request: ServerRequest,
-        method: &str,
     ) -> crate::Result<Value> {
     }
 
@@ -236,6 +228,10 @@ pub trait ClientHandler: Send + Sync {
     ///
     /// The default implementation ignores the notification. Implementations
     /// can override this method to react to server-initiated notifications.
+    ///
+    /// The connection reads the next message after this method returns, so a
+    /// handler sees the notifications of a request before its response. Do
+    /// not wait here for a request of the same client: spawn a task instead.
     async fn notification(
         &self,
         _context: &ClientCtx,
@@ -248,9 +244,6 @@ pub trait ClientHandler: Send + Sync {
 
     /// Called when the connection is being closed
     async fn on_shutdown(&self, _context: &ClientCtx) -> crate::Result<()> {}
-
-    /// Respond to a ping request from the server
-    async fn pong(&self, _context: &ClientCtx) -> crate::Result<()> {}
 }
 
 /// Default no-op implementation of ClientHandler for unit type
@@ -278,50 +271,21 @@ pub trait Group: GroupDispatch {
     }
 }
 
-/// Internal dispatch and tool registration hooks for groups.
-#[doc(hidden)]
-#[doc(hidden)]
-pub trait GroupDispatch {
-    /// Dispatch a tool call relative to this group.
-    fn call_tool<'a>(
-        &self,
-        ctx: &'a ServerCtx,
-        name: &'a str,
-        arguments: Option<Arguments>,
-    ) -> ToolCallFuture<'a>;
-
-    /// Register tools and child groups for this node.
-    fn register_tools(&self, toolset: &ToolSet, group_name: &str) -> crate::Result<()>;
-}
-
-/// Internal helper for overriding group path segments during registration.
-#[doc(hidden)]
-#[doc(hidden)]
-pub trait GroupRegistration: crate::Group + GroupDispatch {
-    /// Register a group, overriding the path segment if provided.
-    fn register_with_override(
-        &self,
-        toolset: &ToolSet,
-        parent: Option<&str>,
-        segment_override: Option<&str>,
-    ) -> crate::Result<()>;
-}
-
-impl<T> GroupRegistration for T where T: crate::Group + GroupDispatch {}
-
 /// Handler trait for implementing MCP servers.
 ///
-/// This trait defines how a server responds to client requests. Each client
-/// connection gets its own handler instance, created by the factory function
-/// passed to [`crate::Server::new`].
+/// This trait defines how a server responds to client requests. The factory
+/// passed to [`crate::Server::new`] creates one handler for each stdio, stream,
+/// TCP, or Unix connection, and for each legacy HTTP session. All modern HTTP
+/// requests of a server share one handler, so do not keep the state of a client
+/// in it: key such state by the
+/// [`RequestPrincipal`](crate::RequestPrincipal) in [`ServerCtx::extensions`].
 ///
 /// # Default Behavior Philosophy
 ///
 /// Methods follow a consistent default behavior pattern based on their purpose:
 ///
-/// **Listing methods** return empty results by default. This means a minimal
-/// server implementation automatically advertises no capabilities until you
-/// override these:
+/// **Listing methods** return empty lists by default. Overriding one does not
+/// advertise it: declare the capability in [`describe`](Self::describe).
 /// - [`list_tools`](Self::list_tools) → empty tool list
 /// - [`list_resources`](Self::list_resources) → empty resource list
 /// - [`list_prompts`](Self::list_prompts) → empty prompt list
@@ -331,7 +295,7 @@ impl<T> GroupRegistration for T where T: crate::Group + GroupDispatch {}
 /// failure:
 /// - [`call_tool`](Self::call_tool) → `Error::ToolNotFound`
 /// - [`read_resource`](Self::read_resource) → `Error::ResourceNotFound`
-/// - [`get_prompt`](Self::get_prompt) → handler error
+/// - [`get_prompt`](Self::get_prompt) → `Error::PromptNotFound`
 ///
 /// **Lifecycle methods** are no-ops by default, allowing you to hook into
 /// events only when needed:
@@ -351,7 +315,6 @@ impl<T> GroupRegistration for T where T: crate::Group + GroupDispatch {}
 /// implementation automatically. Use this trait directly when you need:
 /// - A custom [`describe`](Self::describe) (capabilities that depend on the
 ///   server's state)
-/// - Per-connection state beyond what the macro provides
 /// - Resources, prompts, or other MCP features beyond tools
 /// - Fine-grained control over error handling
 #[async_trait]
@@ -372,11 +335,16 @@ pub trait ServerHandler: Send + Sync {
     /// Ask to cancel the task `task_id`, for `tasks/cancel`. Tasks extension
     /// only.
     ///
-    /// Cancellation is cooperative: the task may still reach another final
-    /// status.
-    async fn cancel_task(&self, _context: &ServerCtx, task_id: String) -> crate::Result<()> {}
+    /// Cancellation is cooperative: a task may go on after this returns, and
+    /// may still reach another final status. The default cancels the task in
+    /// the store of [`Self::tasks`], which drops its work.
+    async fn cancel_task(&self, context: &ServerCtx, task_id: String) -> crate::Result<()> {}
 
-    /// Handle completion request
+    /// Complete an argument of a prompt or a resource template, for
+    /// `completion/complete`.
+    ///
+    /// A result carries at most 100 values: the server cuts a longer list and
+    /// sets `has_more`.
     async fn complete(
         &self,
         _context: &ServerCtx,
@@ -384,14 +352,6 @@ pub trait ServerHandler: Send + Sync {
         _argument: ArgumentInfo,
         _context_info: Option<CompleteContext>,
     ) -> crate::Result<CompleteResult> {
-    }
-
-    /// Handle sampling/createMessage request from server
-    async fn create_message(
-        &self,
-        _context: &ServerCtx,
-        _params: CreateMessageParams,
-    ) -> crate::Result<CreateMessageResult> {
     }
 
     /// Handle a request from the client with a method outside the MCP schema.
@@ -428,6 +388,10 @@ pub trait ServerHandler: Send + Sync {
     /// Describe the server: its software, its capabilities, and its
     /// instructions.
     ///
+    /// A modern request for a feature that the capabilities leave out, such
+    /// as `prompts/list` without prompts, gets [`Error::MethodNotFound`], and
+    /// does not reach the handler.
+    ///
     /// The framework answers `server/discover` and the legacy `initialize`
     /// handshake from the description, and sets its protocol versions. The
     /// request context of `context` gives the version and the client
@@ -448,17 +412,18 @@ pub trait ServerHandler: Send + Sync {
     ///
     /// The server calls it only for a request that declared the extension.
     /// An unknown task, or one that another principal owns, is
-    /// `Error::InvalidParams`. [`crate::TaskStore`] implements the task
-    /// methods.
-    async fn get_task(&self, _context: &ServerCtx, task_id: String) -> crate::Result<DetailedTask> {
-    }
+    /// `Error::InvalidParams`. The default reads the store of
+    /// [`Self::tasks`].
+    async fn get_task(&self, context: &ServerCtx, task_id: String) -> crate::Result<Task> {}
 
     /// Dispatches a parsed client request to the appropriate handler method.
     ///
-    /// The default implementation matches on the request variant and calls the
-    /// corresponding trait method. You can override this to implement
-    /// global behaviors (middleware, logging) or to handle custom request
-    /// types before delegating to the default logic.
+    /// The default implementation answers `ping` and `logging/setLevel`: the
+    /// connection keeps the level and filters its log messages by it. For
+    /// each other request it calls the trait method. The context carries the
+    /// progress token and the other `_meta` fields of the request. You can
+    /// override this to implement global behaviors (middleware, logging) or to
+    /// handle custom request types before delegating to the default logic.
     async fn handle_request(
         &self,
         context: &ServerCtx,
@@ -490,9 +455,6 @@ pub trait ServerHandler: Send + Sync {
     ) -> crate::Result<ListResourcesResult> {
     }
 
-    /// List roots (for server-initiated roots/list request)
-    async fn list_roots(&self, _context: &ServerCtx) -> crate::Result<ListRootsResult> {}
-
     /// List available tools
     async fn list_tools(
         &self,
@@ -513,27 +475,41 @@ pub trait ServerHandler: Send + Sync {
     ) -> crate::Result<()> {
     }
 
-    /// Called after the client has completed the initialize handshake.
+    /// Called once for each handler, before its first request and before
+    /// [`Self::describe`].
     ///
-    /// # Arguments
-    /// * `context` - The server context
-    /// * `remote_addr` - The remote address ("stdio" for stdio connections)
+    /// The context is that of the first modern request, or of the legacy
+    /// `initialize` handshake, so it gives the version, the capabilities, and
+    /// the identity of the client: [`ServerCtx::request_context`] and
+    /// [`ServerCtx::client_capabilities`] are always `Some` here. The request
+    /// waits for this method: an error answers it, and then closes the
+    /// connection.
+    ///
+    /// A server can keep a clone of the context for later notifications to the
+    /// client. The progress and the log messages of the request end with this
+    /// method; [`LegacyCtx::notify`](crate::legacy::LegacyCtx::notify) sends
+    /// them later.
+    ///
+    /// In the legacy era, the method may send requests to the client, but some
+    /// clients refuse them until the handshake is over, and notifications go
+    /// out only after it. React to
+    /// [`ClientNotification::Initialized`](schema::ClientNotification) in
+    /// [`Self::notification`] to ask later. A modern client gets input requests
+    /// only from `tools/call`, `prompts/get`, and `resources/read`.
+    ///
+    /// The modern requests of an HTTP server share one handler, which sees the
+    /// first request of any client. An error then answers that request, and the
+    /// next request creates another handler.
+    ///
+    /// `remote_addr` is the address of a TCP client, the path of the socket
+    /// for a Unix one, "stdio" for a stdio connection, "http" for the shared
+    /// HTTP handler, an address that starts with "http:" for a legacy HTTP
+    /// session, and "unknown" for a stream that the caller passes in.
     async fn on_connect(&self, _context: &ServerCtx, _remote_addr: &str) -> crate::Result<()> {}
 
-    /// Called during the legacy `initialize` handshake, after
-    /// [`Self::describe`] and before the response.
-    ///
-    /// The request context of `context` holds the negotiated version and the
-    /// client capabilities and identity. An error fails the handshake. The
-    /// modern era has no handshake, so this hook goes away with the legacy
-    /// era.
-    async fn on_legacy_initialize(&self, _context: &ServerCtx) -> crate::Result<()> {}
-
-    /// Called when the server is shutting down
+    /// Called once when the connection has ended, or when the HTTP server of
+    /// a shared handler stops, after the last request.
     async fn on_shutdown(&self) -> crate::Result<()> {}
-
-    /// Respond to a ping request from the client
-    async fn pong(&self, _context: &ServerCtx) -> crate::Result<()> {}
 
     /// Read a resource
     async fn read_resource(
@@ -543,13 +519,17 @@ pub trait ServerHandler: Send + Sync {
     ) -> crate::Result<ReadResourceResult> {
     }
 
-    /// Called when the resources that the subscriptions of a modern client
-    /// follow change, with all of them.
+    /// Called when the set of resources that the client follows changes, with
+    /// all of them.
     ///
-    /// A server that watches its resources only while someone follows them
-    /// uses it to start and stop watching. A legacy connection calls
-    /// [`Self::subscribe_resource`] and [`Self::unsubscribe_resource`]
-    /// instead.
+    /// The set is the union over the open `subscriptions/listen` requests of
+    /// the connection, or of all modern HTTP clients, and the
+    /// `resources/subscribe` requests of a legacy client. A followed URI also
+    /// covers the resources below it. The calls come one at a time, in order,
+    /// and the last one before [`Self::on_shutdown`] has an empty set, so a
+    /// server can watch its resources only while someone follows them.
+    ///
+    /// An error refuses the subscription that made the change.
     async fn resource_subscriptions_changed(
         &self,
         _context: &ServerCtx,
@@ -557,26 +537,33 @@ pub trait ServerHandler: Send + Sync {
     ) -> crate::Result<()> {
     }
 
-    /// Set logging level
-    async fn set_level(&self, _context: &ServerCtx, _level: LoggingLevel) -> crate::Result<()> {}
-
-    /// Subscribe to resource updates. Legacy only: a modern client
-    /// subscribes with `subscriptions/listen` (see
-    /// [`Self::resource_subscriptions_changed`]).
-    async fn subscribe_resource(&self, _context: &ServerCtx, _uri: String) -> crate::Result<()> {}
-
-    /// Unsubscribe from resource updates. Legacy only.
-    async fn unsubscribe_resource(&self, _context: &ServerCtx, _uri: String) -> crate::Result<()> {}
+    /// Return the store of the tasks that the tools of this server create.
+    ///
+    /// A server with a store declares the Tasks extension to modern clients,
+    /// and the store serves [`Self::get_task`], [`Self::update_task`], and
+    /// [`Self::cancel_task`].
+    ///
+    /// A server that keeps its tasks itself, for example in a job queue,
+    /// returns `None`. It implements the three methods, declares the
+    /// extension in [`Self::describe`] with
+    /// [`with_tasks`](ServerDescription::with_tasks), and answers a tool call
+    /// with a [`Task`](schema::Task) of its own. To tell subscribed clients
+    /// about a change, it passes
+    /// [`ServerNotification::task_status`](schema::ServerNotification::task_status)
+    /// to [`ServerCtx::notify`] of any context of the connection.
+    fn tasks(&self) -> Option<&TaskStore> {}
 
     /// Answer the input requests of the task `task_id`, for `tasks/update`.
     /// Tasks extension only.
     ///
-    /// Answers to keys that are not outstanding are ignored.
+    /// Answers to keys that are not outstanding are ignored, so a server
+    /// whose tasks ask for no input only checks that the task exists. The
+    /// default updates the store of [`Self::tasks`].
     async fn update_task(
         &self,
-        _context: &ServerCtx,
+        context: &ServerCtx,
         task_id: String,
-        _input_responses: InputResponses,
+        input_responses: InputResponses,
     ) -> crate::Result<()> {
     }
 }
@@ -601,119 +588,55 @@ pub trait ToolGroup {
 }
 
 /// Hook invoked during activation/deactivation.
-pub type ActivationHook =
-    Box<dyn Fn(&ServerCtx) -> BoxFuture<'static, crate::Result<()>> + Send + Sync>;
+pub type ActivationHook = Box<dyn Fn() -> BoxFuture<'static, crate::Result<()>> + Send + Sync>;
 
-/// MCP Client implementation
-pub struct Client<C = ()>
-where
-    C: ClientHandler + Send, {/* private fields */}
-
-/// MCP protocol methods for server interaction.
+/// A client of one MCP server.
 ///
-/// These methods implement the client-side MCP protocol operations
-/// for communicating with an MCP server.
-impl<C> Client<C>
-where
-    C: 'static + ClientHandler + Send + Sync,
-{
-    /// Wait for the task `task_id` of a tool call to finish, and return its
-    /// result. Tasks extension only.
-    ///
-    /// The client polls `tasks/get` at the task's `pollIntervalMs`, and
-    /// answers each new input request through `tasks/update` with the client
-    /// handler. A failed task is its JSON-RPC error, and a cancelled one is
-    /// [`Error::Cancelled`].
-    pub async fn await_task(&self, task_id: &str) -> crate::Result<CallToolResult>;
+/// Configure it with the `with_` methods, and connect it with one of the
+/// `connect_` methods. Its methods then take `&self`, so an `Arc<Client>` can
+/// serve many tasks at once.
+///
+/// ```ignore
+/// let mut client = Client::new("my-client", "1.0.0");
+/// client.connect_tcp("127.0.0.1:3000").await?;
+/// let result = client.call_tool("echo", EchoArgs { message }).await?;
+/// ```
+pub struct Client<C: ClientHandler = ()> {/* private fields */}
 
-    /// Call a tool with the given name and arguments.
+impl Client<()> {
+    /// Create a new MCP client with default configuration.
+    pub fn new(name: impl Into<String>, version: impl Into<String>) -> Self;
+
+    /// Answer the server with `handler`.
     ///
-    /// Arguments can be any serializable type. For tools that take no
-    /// arguments, pass `()` which serializes to an empty JSON object `{}`.
-    /// This is the idiomatic way to call parameter-less tools.
+    /// The handler receives callbacks when the server initiates requests:
+    /// - [`ClientHandler::create_message`] - LLM sampling requests (if
+    ///   capability enabled)
+    /// - [`ClientHandler::list_roots`] - Filesystem root discovery
+    /// - [`ClientHandler::elicit`] - User input requests
+    /// - [`ClientHandler::custom_request`] - Requests with methods outside the
+    ///   MCP schema
     ///
-    /// # Example
+    /// Without a custom handler, the default `()` handler returns errors for
+    /// server-initiated requests, which is appropriate for clients that don't
+    /// need to respond to server callbacks.
+    pub fn with_handler<C: ClientHandler>(self, handler: C) -> Client<C>;
+}
+
+impl<C: 'static + ClientHandler> Client<C> {
+    /// Call the tool `name`. Await the call for its result.
+    ///
+    /// `arguments` is any value that serializes to a JSON object: a struct, a
+    /// map, or [`Arguments`]. Pass `()` to a tool without parameters. A value
+    /// that does not serialize fails the call when it is awaited.
     ///
     /// ```ignore
-    /// // With a struct
-    /// #[derive(Serialize)]
-    /// struct EchoArgs { message: String }
     /// let result = client.call_tool("echo", EchoArgs { message: "hello".into() }).await?;
-    ///
-    /// // With no arguments - () serializes to {}
-    /// let result = client.call_tool("ping", ()).await?;
-    ///
-    /// // HashMap also works for dynamic arguments
-    /// let mut args = HashMap::new();
-    /// args.insert("key", "value");
-    /// let result = client.call_tool("dynamic", args).await?;
+    /// let status: Status = client.call_tool("status", ()).structured().await?;
     /// ```
-    pub async fn call_tool(
-        &self,
-        name: impl Into<String> + Send,
-        arguments: impl Send + Serialize,
-    ) -> crate::Result<CallToolResult>;
-
-    /// Call a tool and deserialize the JSON text response into a typed result.
     ///
-    /// This is a convenience method for tools that return JSON in their text
-    /// content. It:
-    /// 1. Serializes the arguments
-    /// 2. Calls the tool
-    /// 3. Extracts the first text content block
-    /// 4. Parses it as JSON and deserializes into type `R`
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// #[derive(Serialize)]
-    /// struct CalcArgs { a: i32, b: i32 }
-    ///
-    /// #[derive(Deserialize)]
-    /// struct CalcResult { sum: i32 }
-    ///
-    /// let result: CalcResult = client.call_tool_json("add", CalcArgs { a: 1, b: 2 }).await?;
-    /// ```
-    pub async fn call_tool_json<R: DeserializeOwned>(
-        &self,
-        name: impl Into<String> + Send,
-        arguments: impl Send + Serialize,
-    ) -> crate::Result<R>;
-
-    /// Call a tool, and return its result or the handle of the task that
-    /// the server created for it.
-    ///
-    /// A server answers with a task only when the client declares the Tasks
-    /// extension ([`schema::TASKS_EXTENSION`]) on a modern connection.
-    /// [`Client::await_task`] then waits for its result; [`Client::call_tool`]
-    /// does both.
-    pub async fn call_tool_response(
-        &self,
-        name: impl Into<String> + Send,
-        arguments: impl Send + Serialize,
-    ) -> crate::Result<CallToolResponse>;
-
-    /// Call a tool and deserialize the structured content into a typed result.
-    ///
-    /// This is a convenience method for tools that return structured content.
-    pub async fn call_tool_structured<R: DeserializeOwned>(
-        &self,
-        name: impl Into<String> + Send,
-        arguments: impl Send + Serialize,
-    ) -> crate::Result<R>;
-
-    /// Call a tool with a request-scoped progress token.
-    ///
-    /// Servers may mirror progress with `notifications/progress` while this
-    /// request is in flight. Hosts are not required to display those
-    /// notifications, so callers should still use durable tool APIs when they
-    /// need recoverable progress.
-    pub async fn call_tool_with_progress(
-        &self,
-        name: impl Into<String> + Send,
-        arguments: impl Send + Serialize,
-        progress_token: ProgressToken,
-    ) -> crate::Result<CallToolResult>;
+    /// See [`ToolCall`] for a deadline, metadata, and tasks.
+    pub fn call_tool(&self, name: impl Into<String>, arguments: impl Serialize) -> ToolCall<'_, C>;
 
     /// Ask the server to cancel a task. Cancellation is cooperative: the task
     /// may still finish. Tasks extension only.
@@ -727,6 +650,9 @@ where
         context: Option<CompleteContext>,
     ) -> crate::Result<CompleteResult>;
 
+    /// Return the era of the connection, after [`Self::init`].
+    pub fn era(&self) -> Option<Era>;
+
     /// Get a prompt by name with optional arguments
     pub async fn get_prompt(
         &self,
@@ -735,18 +661,13 @@ where
     ) -> crate::Result<GetPromptResult>;
 
     /// Return the state of a task. Tasks extension only.
-    pub async fn get_task(&self, task_id: impl Into<String> + Send) -> crate::Result<DetailedTask>;
+    pub async fn get_task(&self, task_id: impl Into<String> + Send) -> crate::Result<Task>;
 
-    /// Run the legacy `initialize` handshake with the configured versions and
-    /// capabilities. Prefer [`Self::init`], which also detects modern servers.
+    /// Returns whether this client has an active transport.
     ///
-    /// The client offers its preferred legacy version. The handshake exists
-    /// only in the legacy era.
-    pub async fn initialize(
-        &mut self,
-        capabilities: ClientCapabilities,
-        client_info: Implementation,
-    ) -> crate::Result<InitializeResult>;
+    /// This method does not send a request. It becomes false when the peer
+    /// closes the transport or after [`Self::disconnect`] starts.
+    pub fn is_connected(&self) -> bool;
 
     /// List available prompts with optional pagination
     pub async fn list_prompts(
@@ -772,7 +693,7 @@ where
         cursor: impl Into<Option<Cursor>> + Send,
     ) -> crate::Result<ListToolsResult>;
 
-    /// Subscribe to the change notifications that `filter` selects.
+    /// Subscribe to the changes that `filter` selects.
     ///
     /// A modern connection opens a `subscriptions/listen` request and waits
     /// for its acknowledgment, which names the types that the server agreed to
@@ -784,8 +705,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error when the client has not run [`Self::init`], or the
-    /// server refuses the subscription.
+    /// Returns an error when the client has not run [`Self::init`], when the
+    /// server refuses the subscription, or when it sends no acknowledgment
+    /// before the request deadline of the client.
     pub async fn listen(&self, filter: SubscriptionFilter) -> crate::Result<Subscription>;
 
     /// Check that the server answers.
@@ -795,11 +717,65 @@ where
     /// answers.
     pub async fn ping(&self) -> crate::Result<()>;
 
+    /// Return the protocol version of the connection, after [`Self::init`].
+    pub fn protocol_version(&self) -> Option<&ProtocolVersion>;
+
     /// Read a resource by URI
     pub async fn read_resource(
         &self,
         uri: impl Into<String> + Send,
     ) -> crate::Result<ReadResourceResult>;
+
+    /// Send any standard request, and return the future of its response as
+    /// soon as it is sent.
+    ///
+    /// Use it to send a request now and await it later, or to know its ID. The
+    /// methods of the client, such as [`Self::call_tool`], are the better way
+    /// to get a result: this request runs one round only. A server that asks
+    /// for client input ends it with [`Error::InputRequired`], and a tool call
+    /// that a server answers with a task decodes only as a
+    /// [`CallToolResponse`].
+    ///
+    /// `timeout` is the deadline of the request, which includes its send. A
+    /// zero duration disables it, and `None` takes the default of the client.
+    /// A request past its deadline is cancelled, and fails with
+    /// [`Error::Timeout`].
+    ///
+    /// ```ignore
+    /// let limit = Duration::from_secs(5);
+    /// let pending = client
+    ///     .request::<ListToolsResult>(ClientRequest::list_tools(None), limit)
+    ///     .await?;
+    /// let id = pending.id().clone();
+    /// let tools = pending.await?;
+    /// ```
+    pub async fn request<T: DeserializeOwned>(
+        &self,
+        request: ClientRequest,
+        timeout: impl Into<Option<Duration>> + Send,
+    ) -> crate::Result<PendingRequest<T>>;
+
+    /// Send a custom request to the server and wait for its result.
+    ///
+    /// The server answers with
+    /// [`ServerHandler::custom_request`](crate::ServerHandler::custom_request),
+    /// in both eras, and the result decodes into `T`. A modern connection adds
+    /// the protocol fields to the `_meta` of the request. The deadline of the
+    /// request starts before its send. Dropping the future cancels the
+    /// request: the client sends `notifications/cancelled`, also when the
+    /// deadline passes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::PayloadTooLarge`] when the params or the result are
+    /// larger than the payload limit of the request, and
+    /// [`Error::MethodNotFound`] when the server has no answer for the method.
+    pub async fn send_request<T>(&self, request: CustomRequest) -> crate::Result<T>
+    where
+        T: DeserializeOwned;
+
+    /// Return the description of the server, after [`Self::init`].
+    pub fn server(&self) -> Option<&ServerDescription>;
 
     /// Set the logging level
     ///
@@ -807,16 +783,10 @@ where
     /// sets the log level of each later request instead, in its `_meta`.
     pub async fn set_level(&self, level: LoggingLevel) -> crate::Result<()>;
 
-    /// Subscribe to resource updates
-    ///
-    /// Legacy only: a modern connection subscribes with `subscriptions/listen`.
-    pub async fn subscribe_resource(&self, uri: impl Into<String> + Send) -> crate::Result<()>;
-
-    /// Unsubscribe from resource updates
-    ///
-    /// Legacy only: a modern connection ends its `subscriptions/listen`
-    /// stream instead.
-    pub async fn unsubscribe_resource(&self, uri: impl Into<String> + Send) -> crate::Result<()>;
+    /// Return the protocol versions that the server supports, after
+    /// [`Self::init`]. A legacy server names only the version of the
+    /// connection. Before `init` there are none.
+    pub fn supported_versions(&self) -> &[ProtocolVersion];
 
     /// Answer the input requests of a task. Tasks extension only.
     pub async fn update_task(
@@ -825,69 +795,75 @@ where
         input_responses: InputResponses,
     ) -> crate::Result<()>;
 
-    /// Replace the MCP protocol versions offered by this client.
-    pub fn with_protocol_versions(self, versions: SupportedProtocolVersions) -> Self;
-}
-
-impl Client<()> {
-    /// Create a new MCP client with default configuration.
-    pub fn new(name: impl Into<String>, version: impl Into<String>) -> Self;
-
     /// Set the client capabilities.
     pub fn with_capabilities(self, capabilities: ClientCapabilities) -> Self;
 
-    /// Set a custom handler for server-initiated requests.
+    /// Set how long the client waits for the answer to its `server/discover`
+    /// probe before it treats the server as legacy. A zero duration waits
+    /// without a deadline.
     ///
-    /// This method uses a **type state pattern**: it transforms `Client<()>`
-    /// into `Client<C>` where `C` implements [`ClientHandler`]. This
-    /// compile-time change ensures the handler is set before connecting,
-    /// rather than allowing runtime failures from missing handlers.
+    /// Without it, [`Self::connect_process`] and [`Self::connect_child`] wait
+    /// for the request timeout of the client, because a command can take long
+    /// to start. Every other connection waits 10 seconds, or the request
+    /// timeout when that is shorter. A client without a legacy version has no
+    /// fallback, and always waits for the request timeout.
+    pub fn with_discovery_timeout(self, timeout: Duration) -> Self;
+
+    /// Set how many rounds of client input one request may run. The default is
+    /// 32.
     ///
-    /// The handler receives callbacks when the server initiates requests:
-    /// - [`ClientHandler::pong`] - Server health checks
-    /// - [`ClientHandler::create_message`] - LLM sampling requests (if
-    ///   capability enabled)
-    /// - [`ClientHandler::list_roots`] - Filesystem root discovery
-    /// - [`ClientHandler::elicit`] - User input requests
-    /// - [`ClientHandler::custom_request`] - Requests with methods outside the
-    ///   MCP schema
+    /// A request that asks again after the last round fails, and the client
+    /// handler does not see what it asks for. The rounds of a task count in the
+    /// same way. Zero refuses every request for input on a modern connection.
+    pub fn with_input_rounds(self, rounds: usize) -> Self;
+
+    /// Replace the MCP protocol versions offered by this client.
+    pub fn with_protocol_versions(self, versions: SupportedProtocolVersions) -> Self;
+
+    /// Set the default request timeout for this connection. A change after
+    /// the connect applies to later requests.
     ///
-    /// Without a custom handler, the default `()` handler returns errors for
-    /// server-initiated requests, which is appropriate for clients that don't
-    /// need to respond to server callbacks.
-    pub fn with_handler<C: ClientHandler>(self, handler: C) -> Client<C>;
+    /// The deadline of a request starts before its send, so a blocked
+    /// transport counts toward it. A zero duration disables the deadline. See
+    /// [`Self::without_request_timeout`].
+    pub fn with_request_timeout(self, timeout: Duration) -> Self;
+
+    /// Wait for every response without a deadline.
+    ///
+    /// Use this for a peer whose tools can block on a human decision, or for a
+    /// handshake with a server that builds before it answers. Transport
+    /// shutdown and cancellation still complete a pending request.
+    pub fn without_request_timeout(self) -> Self;
 }
 
-impl<C> Client<C>
-where
-    C: 'static + ClientHandler + Send,
-{
-    /// Notify the server that an in-flight request is cancelled.
-    pub async fn cancel(&self, request_id: RequestId) -> crate::Result<()>;
-
+impl<C: 'static + ClientHandler> Client<C> {
     /// Connect using the provided transport, without the initialization
-    /// handshake. Call [`Self::init`] next.
+    /// handshake. Call [`Self::init`] next. An earlier connection ends first.
     pub async fn connect(&mut self, transport: Box<dyn Transport>) -> crate::Result<()>;
 
-    /// Connect to an already-spawned child and initialize the MCP handshake.
+    /// Connect to an already-spawned child and initialize the connection.
     ///
     /// The child must have piped standard input and output. This method takes
-    /// ownership of those pipes, connects the client, and runs initialization.
-    /// It kills the child if pipe attachment or initialization fails.
+    /// ownership of those pipes. It kills the child if pipe attachment or
+    /// initialization fails, or if the future drops.
+    ///
+    /// The probe of [`Self::init`] waits as in [`Self::connect_process`].
+    /// Unlike that method, this one cannot start a legacy server again that
+    /// exits on the probe.
     pub async fn connect_child(&mut self, process: Child) -> crate::Result<SpawnedServer>;
 
-    /// Spawn a process, connect to it, and initialize the MCP handshake.
+    /// Spawn a process, connect to it over its standard input and output, and
+    /// initialize the connection.
     ///
-    /// This method spawns a new process, establishes an MCP connection
-    /// through its standard input and output streams, and runs the initialize
-    /// handshake.
+    /// Some legacy servers exit on any request before `initialize`, so they do
+    /// not survive the probe of [`Self::init`]. When the process closes its
+    /// output on the probe or after it, a client that offers a legacy version
+    /// starts the command once more, and uses the legacy handshake.
     ///
-    /// # Arguments
-    /// * `command` - A configured tokio::process::Command ready to be spawned
+    /// The probe waits as long as any other request, because a command can
+    /// take long to start. [`Self::with_discovery_timeout`] sets another time.
     ///
-    /// # Returns
-    /// Returns a [`SpawnedServer`] containing the process handle and server
-    /// info.
+    /// Dropping the future kills the process.
     pub async fn connect_process(&mut self, command: Command) -> crate::Result<SpawnedServer>;
 
     /// Spawn a process and connect to it via its stdin/stdout without
@@ -958,147 +934,58 @@ where
         path: impl AsRef<Path>,
     ) -> crate::Result<ServerDescription>;
 
-    /// Disconnect the active transport and wait for its message loop to stop.
+    /// Disconnect the active transport and wait for the connection to end.
     ///
-    /// Pending requests terminate with [`Error::TransportDisconnected`]. It is
+    /// Pending requests terminate with [`Error::ConnectionClosed`]. It is
     /// safe to call this method repeatedly, and the client can connect again
     /// after it returns.
     pub async fn disconnect(&mut self);
 
-    /// Return the era of the connection, after [`Self::init`].
-    pub fn era(&self) -> Option<Era>;
-
     /// Establish the protocol era of the connection, and describe the server.
     ///
     /// When the client offers a modern version, it probes the server with
-    /// `server/discover`. A discover result, or a recognized modern error that
-    /// names a shared modern version, makes the connection modern: each later
-    /// request carries the version, the capabilities, and the client info in
-    /// its `_meta`. Any other answer, or none within the discovery timeout
-    /// (see [`Self::with_discovery_timeout`]), falls back to the legacy
-    /// `initialize` handshake when the client offers a legacy version.
+    /// `server/discover`. A discover result with a shared modern version makes
+    /// the connection modern: each later request carries the version, the
+    /// capabilities, and the client info in its `_meta`. When the server
+    /// refuses the version, the client probes once more with a modern version
+    /// that the server names, or uses the legacy `initialize` handshake when
+    /// the two share only a legacy version.
     ///
-    /// Calling `init` triggers the `ClientHandler::on_connect` callback once
-    /// the era is established.
-    pub async fn init(&mut self) -> crate::Result<ServerDescription>
-    where
-        C: Sync;
-
-    /// Returns whether this client has an active transport.
+    /// An answer that no modern server gives, or none within the discovery
+    /// timeout (see [`Self::with_discovery_timeout`]), also leads to
+    /// `initialize` when the client offers a legacy version. A failure of the
+    /// transport does not: it says nothing about the server.
     ///
-    /// This method does not send a request. It becomes false when the peer
-    /// closes the transport or after [`Self::disconnect`] starts.
-    pub fn is_connected(&self) -> bool;
-
-    /// Send a request and return its id plus a typed response future.
-    pub async fn request<T>(
-        &self,
-        request: ClientRequest,
-    ) -> crate::Result<(RequestId, crate::request_handler::Pending<T>)>
-    where
-        T: 'static + DeserializeOwned + Send;
-
-    /// Send a request and return a handle exposing its id and pending response.
-    pub async fn request_handle<T>(
-        &self,
-        request: ClientRequest,
-    ) -> crate::Result<ClientRequestHandle<T>>
-    where
-        T: 'static + DeserializeOwned + Send;
-
-    /// Send a request with a per-request timeout overriding the connection
-    /// default, and return a handle exposing its id and pending response.
-    ///
-    /// The deadline starts before the send, not when the caller first polls
-    /// the pending response. A zero duration disables the deadline of this
-    /// request.
-    pub async fn request_handle_with_timeout<T>(
-        &self,
-        request: ClientRequest,
-        timeout: Duration,
-    ) -> crate::Result<ClientRequestHandle<T>>
-    where
-        T: 'static + DeserializeOwned + Send;
-
-    /// Send a request with a per-request timeout overriding the connection
-    /// default, and wait for the typed response.
-    pub async fn request_with_timeout<T>(
-        &self,
-        request: ClientRequest,
-        timeout: Duration,
-    ) -> crate::Result<T>
-    where
-        T: 'static + DeserializeOwned + Send;
-
-    /// Send a custom request to the server and wait for its result.
-    ///
-    /// The server answers with
-    /// [`ServerHandler::custom_request`](crate::ServerHandler::custom_request),
-    /// in both eras, and the result decodes into `T`. A modern connection adds
-    /// the protocol fields to the `_meta` of the request. The deadline of the
-    /// request starts before its send. Dropping the future cancels the
-    /// request: the client sends `notifications/cancelled`, also when the
-    /// deadline passes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::PayloadTooLarge`] when the params or the result are
-    /// larger than the payload limit of the request, and
-    /// [`Error::MethodNotFound`] when the server has no answer for the method.
-    pub async fn send_request<T>(&self, request: CustomRequest) -> crate::Result<T>
-    where
-        T: DeserializeOwned;
-
-    /// Return the description of the server, after [`Self::init`].
-    pub fn server(&self) -> Option<&ServerDescription>;
-
-    /// Wait for an in-flight request, cancelling it if `cancel` resolves first.
-    ///
-    /// Local cancellation sends `notifications/cancelled`, drops the pending
-    /// response future, and returns [`Error::Cancelled`]. The remote server may
-    /// still continue work after receiving the advisory cancellation notice.
-    pub async fn wait_cancellable<T, F>(
-        &self,
-        handle: ClientRequestHandle<T>,
-        cancel: F,
-    ) -> crate::Result<T>
-    where
-        F: Future<Output = ()> + Send,
-        T: 'static + DeserializeOwned + Send;
-
-    /// Set how long [`Self::init`] waits for the answer to its
-    /// `server/discover` probe before it treats the server as legacy.
-    pub fn with_discovery_timeout(self, timeout: Duration) -> Self;
-
-    /// Set the default request timeout for this connection. A change after
-    /// the connect applies to later requests.
-    ///
-    /// The deadline of a request starts before its send, so a blocked
-    /// transport counts toward it. A zero duration disables the deadline. See
-    /// [`Self::without_request_timeout`].
-    pub fn with_request_timeout(self, timeout: Duration) -> Self;
-
-    /// Wait for every response without a deadline.
-    ///
-    /// Use this for a peer whose tools can block on a human decision, or for a
-    /// handshake with a server that builds before it answers. Transport
-    /// shutdown and cancellation still complete a pending request.
-    pub fn without_request_timeout(self) -> Self;
+    /// The [`ClientHandler::on_connect`] callback runs once the era is
+    /// established. On a connection that is already initialized, `init` only
+    /// describes the server.
+    pub async fn init(&mut self) -> crate::Result<ServerDescription>;
 }
 
-/// Context provided to `ClientHandler` implementations for interacting with the
-/// server
+impl<C: 'static + ClientHandler> Client<C> {
+    /// Wait for the task `task_id` of a tool call to finish, and return its
+    /// result. Tasks extension only.
+    ///
+    /// The client polls the task at the interval that the server suggests, and
+    /// answers each input request with the client handler. It polls again after
+    /// a failure of the transport, unless several follow one another. A task
+    /// that asks for input more often than [`Self::with_input_rounds`] allows
+    /// is an error of the client. A failed task is its
+    /// JSON-RPC error, and a cancelled one is [`Error::Cancelled`].
+    ///
+    /// Dropping the future, or an error of the client, leaves the task
+    /// running. See [`Self::cancel_task`].
+    pub async fn await_task(&self, task_id: &str) -> crate::Result<CallToolResult>;
+}
+
+/// The context of a [`ClientHandler`] call: the server request that the call
+/// answers, and a way to notify the server.
 ///
-/// This context is only valid for the duration of a single method call and
-/// should not be stored or used outside of that scope. The Clone implementation
-/// is for internal framework use only.
+/// A clone may outlive the call. It stops working once its connection closes.
 #[derive(Clone)]
 pub struct ClientCtx {/* private fields */}
 
 impl ClientCtx {
-    /// Send a cancellation notification for the current request
-    pub fn cancel(&self, reason: Option<String>) -> crate::Result<()>;
-
     /// Wait for cancellation of the request that this context handles.
     ///
     /// A request across a transport is cancelled when the server sends
@@ -1119,19 +1006,6 @@ impl ClientCtx {
     #[must_use]
     pub fn request_id(&self) -> Option<&RequestId>;
 }
-
-/// In-flight client request with its assigned JSON-RPC request id.
-pub struct ClientRequestHandle<T> {/* private fields */}
-
-impl<T> ClientRequestHandle<T> {
-    /// Split this handle into its request id and pending response future.
-    pub fn into_parts(self) -> (RequestId, crate::request_handler::Pending<T>);
-
-    /// Borrow the JSON-RPC request id assigned to this request.
-    pub fn request_id(&self) -> &RequestId;
-}
-
-impl !Sync for ClientRequestHandle {}
 
 /// A request with a method outside the MCP schema.
 ///
@@ -1219,61 +1093,52 @@ pub struct GroupInfo {
     pub tool_count: usize,
 }
 
-/// The endpoint of a server that serves modern requests that each arrive on
-/// their own, such as the POST requests of the HTTP transport.
+/// A handle on a listener that serves each connection that it accepts, from
+/// [`Server::serve_tcp`] or `Server::serve_unix`.
 ///
-/// One handler instance serves every request of the endpoint, and its held
-/// handlers and subscriptions span the requests. A hook for the HTTP
-/// transport of `tmcp-http`. Not a stable API.
-#[doc(hidden)]
-#[doc(hidden)]
-pub struct ModernEndpoint {/* private fields */}
-
-impl ModernEndpoint {
-    /// Create an endpoint with one handler of `server`.
-    pub fn new(server: &Server) -> Self;
-
-    /// Route a request: `None` for a request without a modern protocol
-    /// version, and else its request context or the error that answers it.
-    pub fn route(&self, request: &JSONRPCRequest) -> Option<crate::Result<RequestContext>>;
-
-    /// Route a notification to the open subscriptions, and return the copies
-    /// for the stream that carries it: an acknowledgment opens its
-    /// subscription and goes to its own stream.
-    pub fn route_notification(&self, notification: &ServerNotification) -> Vec<ServerNotification>;
-
-    /// Serve one modern request with the protocol context `request_context`.
-    ///
-    /// The notifications of the request go to `notifications`. `cancel`
-    /// cancels the request, as a client that closes its response stream does.
-    pub async fn serve(
-        &self,
-        request: JSONRPCRequest,
-        request_context: RequestContext,
-        extensions: Extensions,
-        cancel: CancellationToken,
-        notifications: Sender<ServerNotification>,
-    ) -> JSONRPCResponse;
-
-    /// Return the protocol versions of the endpoint.
-    pub fn versions(&self) -> &SupportedProtocolVersions;
+/// `A` is the address of the listener: a socket address, or the path of a
+/// socket file.
+///
+/// Dropping the handle detaches the listener, which goes on, and
+/// [`Self::stop`] leaves the open connections. A
+/// [`ServerHandle`](crate::ServerHandle) does the opposite: dropping it stops
+/// the server, and a stop ends its connections.
+pub struct ListenerHandle<A> {
+    /// The address that the listener is bound to.
+    pub bound_addr: A,
+    /* private fields */
 }
 
-/// Fan-out delivering a server notification to every active session.
-#[doc(hidden)]
-pub type NotificationFanout = Box<dyn Fn(&ServerNotification) + Send + Sync>;
+impl<A> ListenerHandle<A> {
+    /// Send a server notification to the clients of the open connections.
+    ///
+    /// A legacy client receives the kinds that the server's capabilities
+    /// announce, and a modern client those that its subscriptions ask for.
+    pub fn send_server_notification(&self, notification: &ServerNotification);
 
-/// The decoded `Mcp-Param-*` headers of a modern HTTP request, keyed by the
-/// lowercase name portion.
+    /// Stop accepting connections, and wait until the listener is closed.
+    /// A socket file is then gone.
+    ///
+    /// The open connections go on until their clients disconnect.
+    pub async fn stop(self) -> crate::Result<()>;
+}
+
+/// A request in flight, from [`Client::request`](crate::Client::request).
 ///
-/// A transport that mirrors tool parameters into headers puts them into the
-/// extensions of each `tools/call`, and the endpoint checks them against the
-/// tool's `x-mcp-header` annotations. A hook for the HTTP transport of
-/// `tmcp-http`. Not a stable API.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-#[doc(hidden)]
-#[doc(hidden)]
-pub struct ParamHeaders(pub HashMap<String, String>);
+/// It is the future of the decoded response. Dropping it before the response
+/// arrives cancels the request.
+#[derive(Debug)]
+#[must_use = "dropping a pending request cancels it"]
+pub struct PendingRequest<T> {/* private fields */}
+
+impl<T> PendingRequest<T> {
+    /// Return the JSON-RPC ID of the request.
+    pub fn id(&self) -> &RequestId;
+}
+
+impl<T> Future for PendingRequest<T> {
+    type Output = Result<T, Error>;
+}
 
 /// The protocol context of one request: its version and the client
 /// capabilities and identity that apply to it.
@@ -1312,8 +1177,8 @@ impl RequestContext {
 /// The authenticated principal of a request.
 ///
 /// A transport that authenticates its requests puts it into their
-/// extensions. The request state of a held handler then binds to it, so that
-/// only the same principal can resume the handler.
+/// extensions. The state of a request that asks for client input then binds
+/// to it, so that only the same principal can send the answers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RequestPrincipal(pub String);
 
@@ -1327,9 +1192,9 @@ pub struct Server {/* private fields */}
 impl Server {
     /// Create a new server with a handler factory.
     ///
-    /// The factory function is called once for each incoming connection,
-    /// allowing each connection to have its own handler instance with
-    /// independent state.
+    /// The factory makes one handler for each stdio, stream, TCP, or Unix
+    /// connection and for each legacy HTTP session. All modern HTTP requests
+    /// share one handler.
     ///
     /// Server capabilities are specified by returning them from the handler's
     /// [`ServerHandler::describe`] method. This makes the handler the single
@@ -1349,8 +1214,8 @@ impl Server {
     ///     async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
     ///         Ok(ServerDescription::new("my-server")
     ///             .with_version("1.0.0")
-    ///             .with_tools(None)
-    ///             .with_prompts(Some(true))
+    ///             .with_tools()
+    ///             .with_prompts_list_changed()
     ///             .with_instructions("A helpful MCP server"))
     ///     }
     /// }
@@ -1362,6 +1227,9 @@ impl Server {
     where
         C: 'static + ServerHandler,
         G: 'static + Fn() -> C + Send + Sync;
+
+    /// Return the protocol versions that the server accepts.
+    pub fn protocol_versions(&self) -> &SupportedProtocolVersions;
 
     /// Serve connections from stdin/stdout.
     ///
@@ -1389,10 +1257,13 @@ impl Server {
 
     /// Serve TCP connections by accepting them in a loop
     ///
-    /// Returns a [`TcpServerHandle`] that can be used to stop accepting new
-    /// connections. Existing connections will continue until they complete
-    /// or their clients disconnect.
-    pub async fn serve_tcp(self, addr: impl ToSocketAddrs) -> crate::Result<TcpServerHandle>;
+    /// Each connection gets a handler of its own. The returned
+    /// [`ListenerHandle`] stops the loop. The open connections continue until
+    /// they complete or their clients disconnect.
+    pub async fn serve_tcp(
+        self,
+        addr: impl ToSocketAddrs,
+    ) -> crate::Result<ListenerHandle<SocketAddr>>;
 
     /// Serve Unix domain socket connections at `path` by accepting them in a
     /// loop.
@@ -1400,20 +1271,33 @@ impl Server {
     /// The server binds a new socket file at `path`, which must not exist, and
     /// gives it mode 0600, so that only its owner can connect. A socket in a
     /// directory that only the owner can enter closes the window between the
-    /// bind and the mode change. The returned [`UnixServerHandle`] stops the
-    /// accept loop and removes the socket file.
-    pub async fn serve_unix(self, path: impl AsRef<Path>) -> crate::Result<UnixServerHandle>;
+    /// bind and the mode change. The returned [`ListenerHandle`] stops the
+    /// loop and removes the socket file.
+    pub async fn serve_unix(self, path: impl AsRef<Path>)
+    -> crate::Result<ListenerHandle<PathBuf>>;
 
-    /// Set the cache hints of the cacheable modern results that set none:
-    /// `server/discover`, the lists, and `resources/read`.
+    /// Set the cache hints of `server/discover` and of the lists, when their
+    /// results set none.
     ///
     /// The default is `ttlMs: 0` and `cacheScope: "private"`, which is always
     /// safe. A result sets its own hints with its `with_cache` builder. Give a
-    /// list the same scope on every page. A legacy result carries no hints.
+    /// list the same scope on every page. The contents of a resource can be
+    /// private to a user, so a `resources/read` result keeps the default
+    /// unless it sets its own hints. A legacy result carries no hints.
     pub fn with_cache_hints(self, hints: CacheHints) -> Self;
 
     /// Replace the MCP protocol versions accepted by this server.
     pub fn with_protocol_versions(self, versions: SupportedProtocolVersions) -> Self;
+
+    /// Sign the state of explicit input-required results with `key`, so that
+    /// the instances of a server that share the key accept each other's state.
+    ///
+    /// Without a key, each connection, and the HTTP endpoint, makes a random
+    /// one. The key protects the state from changes, but does not hide it from
+    /// the client. A handler that waits in
+    /// [`ServerCtx::elicit`](crate::ServerCtx::elicit) or another ask lives in
+    /// one process, so its retry must reach the same instance.
+    pub fn with_state_key(self, key: [u8; 32]) -> Self;
 }
 
 /// Context provided to `ServerHandler` implementations for interacting with
@@ -1432,14 +1316,16 @@ impl ServerCtx {
     #[must_use]
     pub fn accepts_tasks(&self) -> bool;
 
-    /// Send a cancellation notification for the current request
-    pub fn cancel(&self, reason: Option<String>) -> crate::Result<()>;
-
     /// Wait until the current request is cancelled.
     ///
-    /// A client cancels a request with `notifications/cancelled`. A host
-    /// without a transport cancels the token of [`Self::for_request`]. A
-    /// context without a request never resolves this future.
+    /// A client cancels a request with `notifications/cancelled`, or over HTTP
+    /// when it closes the response stream. A host without a transport cancels
+    /// the token of [`Self::for_request`]. A context without a request never
+    /// resolves this future.
+    ///
+    /// Cancellation does not drop the handler: a handler with long work waits
+    /// for this future beside it, and returns early. Its result then goes
+    /// nowhere.
     pub async fn cancelled(&self);
 
     /// Return the capabilities that the client declared for the current
@@ -1461,17 +1347,54 @@ impl ServerCtx {
     /// in-process contexts have no connection and never resolve this future.
     pub async fn connection_closed(&self);
 
-    /// Handle LLM sampling requests - ask the client to create a message
+    /// Ask the client to create a message with its model.
+    ///
+    /// [`Self::elicit`] says where a handler can ask, and how the wait ends.
     pub async fn create_message(
         &self,
         params: CreateMessageParams,
     ) -> crate::Result<CreateMessageResult>;
 
-    /// Handle elicitation requests - ask the client for user input
+    /// Ask the client to create a message with its model, with `timeout` as
+    /// the deadline of the request in place of the default of 30 seconds.
+    ///
+    /// A slow model, or a person who approves the request, can need more time.
+    /// [`Self::elicit_with_timeout`] says what a zero duration means.
+    pub async fn create_message_with_timeout(
+        &self,
+        params: CreateMessageParams,
+        timeout: Duration,
+    ) -> crate::Result<CreateMessageResult>;
+
+    /// Ask the client for user input, and wait for the answer.
+    ///
+    /// The code is the same in both eras. A legacy client gets a request. A
+    /// modern client gets an input-required result, and sends the answer with
+    /// a retry of its request. The handler waits meanwhile in this process, so
+    /// the retry must reach it. From the retry on, the progress, the log
+    /// messages, and the cancellation of this context are those of the retry.
+    ///
+    /// The deadline is 30 seconds. [`Self::elicit_with_timeout`] sets another
+    /// one, which a person needs for most forms.
+    ///
+    /// A server keeps at most 256 handlers that wait for one principal. All
+    /// clients of an HTTP server without authentication count as one, so one of
+    /// them can take every place, and an ask then fails. Such a server returns
+    /// an [`InputRequiredResult`](schema::InputRequiredResult) instead, as
+    /// [`Self::input`] describes: no handler waits for its answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InputNotAllowed`] on a modern request other than
+    /// `tools/call`, `prompts/get`, and `resources/read`,
+    /// [`Error::MissingClientCapability`] when a modern client did not declare
+    /// the capability, [`Error::Timeout`] past the deadline,
+    /// [`Error::Cancelled`] when no retry can bring the answer any more, and
+    /// [`Error::ConnectionClosed`] when the connection ends.
     pub async fn elicit(&self, params: ElicitRequestParams) -> crate::Result<ElicitResult>;
 
     /// Ask the client for user input, with `timeout` as the deadline of the
-    /// request in place of the default deadline of the connection.
+    /// request in place of the default of 30 seconds.
     ///
     /// A person answers an elicitation, so a server can wait longer than for
     /// a machine. A zero duration disables the deadline: cancellation and the
@@ -1484,8 +1407,8 @@ impl ServerCtx {
     ) -> crate::Result<ElicitResult>;
 
     /// Return the era of the current request. A context without a request
-    /// context, such as a connection context or an in-process host that sets
-    /// none, is legacy.
+    /// context has the era of its connection; for an in-process host that sets
+    /// none, that is legacy.
     #[must_use]
     pub fn era(&self) -> Era;
 
@@ -1521,24 +1444,41 @@ impl ServerCtx {
         client: impl 'static + ClientHandler,
     ) -> Self;
 
-    /// Decode the answer under `key` of a retry of the current request, or
-    /// return `None` without one.
+    /// Decode the answer to the input request `key`, or return `None` when
+    /// the current request carries none.
+    ///
+    /// A handler of `tools/call`, `prompts/get`, or `resources/read` that
+    /// keeps nothing between the rounds asks for input with an
+    /// [`InputRequiredResult`](schema::InputRequiredResult), which converts
+    /// into an [`Error`]. The client then sends the request again, with the
+    /// answers and with the state of [`Self::input_state`], and the handler
+    /// runs from its start.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidParams`] when the answer does not decode as
+    /// Returns [`Error::InputRejected`] when the answer does not decode as
     /// `T`.
     pub fn input<T: DeserializeOwned>(&self, key: &str) -> crate::Result<Option<T>>;
 
-    /// Return the answers that a retry of the current request carries, for a
-    /// handler that asked with an explicit input-required result.
-    #[must_use]
-    pub fn input_responses(&self) -> Option<&InputResponses>;
+    /// Decode the state that the handler gave to its input-required result
+    /// with [`with_state`](schema::InputRequiredResult::with_state), or return
+    /// `None` when the current request carries none.
+    ///
+    /// The state passes through the client, which can read it but not change
+    /// it: tmcp refuses a request whose state was changed, has expired, or
+    /// belongs to another method, other params, or another principal. A client
+    /// can leave the state out, so a handler must not trust its absence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InputRejected`] when the state does not decode as `S`.
+    pub fn input_state<S: DeserializeOwned>(&self) -> crate::Result<Option<S>>;
 
     /// Return whether the current request has been cancelled.
     ///
     /// A handler that asked for client input on a modern request follows the
-    /// retry that it answers now.
+    /// retry that it answers now. It counts as cancelled when no retry can
+    /// come any more.
     #[must_use]
     pub fn is_cancelled(&self) -> bool;
 
@@ -1551,7 +1491,9 @@ impl ServerCtx {
     #[must_use]
     pub fn legacy(&self) -> Option<LegacyCtx<'_>>;
 
-    /// List available filesystem roots from the client
+    /// Ask the client for its filesystem roots.
+    ///
+    /// [`Self::elicit`] says where a handler can ask, and how the wait ends.
     pub async fn list_roots(&self) -> crate::Result<ListRootsResult>;
 
     /// Create a context that can emit notifications but cannot request client
@@ -1560,14 +1502,35 @@ impl ServerCtx {
 
     /// Send a notification to the client
     ///
-    /// A server-wide notification, such as a list change or a task status,
-    /// reaches the subscriptions that ask for it, even from a context that
-    /// outlives its request.
+    /// Progress and log messages belong to the current request. They stop when
+    /// the request is answered or cancelled, and a log message goes out only
+    /// when the server declares the `logging` capability and the client asked
+    /// for its level: with the log level of a modern request, or with
+    /// `logging/setLevel` in the legacy era, where no level admits every
+    /// message. [`LegacyCtx::notify`] sends them to a legacy client outside a
+    /// request.
+    ///
+    /// Progress carries the token of the current request, from
+    /// [`Self::progress_token`], and a higher value each time. A relay passes
+    /// the values of its own server on in this way;
+    /// [`Self::send_progress`] counts by itself.
+    ///
+    /// Any other notification, such as a list change or a task status,
+    /// concerns the whole server. It reaches the modern subscriptions that ask
+    /// for it, and a legacy client, even from a context that outlives its
+    /// request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the notification queue is full or closed, and
+    /// [`Error::InvalidRequest`] for progress with another token or a value
+    /// that does not rise. A notification that the client does not receive is
+    /// not an error.
     pub fn notify(&self, notification: ServerNotification) -> crate::Result<()>;
 
     /// Return the progress token for this request, if present.
     #[must_use]
-    pub fn progress_token(&self) -> Option<&ProgressToken>;
+    pub fn progress_token(&self) -> Option<ProgressToken>;
 
     /// Return the protocol context of the current request: its version and
     /// the client capabilities and identity that apply to it.
@@ -1582,11 +1545,6 @@ impl ServerCtx {
     #[must_use]
     pub fn request_meta(&self, key: &str) -> Option<&Value>;
 
-    /// Return the request state that a retry of the current request carries,
-    /// for a handler that asked with an explicit input-required result.
-    #[must_use]
-    pub fn request_state(&self) -> Option<&str>;
-
     /// Check that the client declared `required` for the current request.
     ///
     /// # Errors
@@ -1597,8 +1555,7 @@ impl ServerCtx {
 
     /// Send a structured logging notification without a logger name.
     ///
-    /// Unlike progress, logging is not request-scoped. Serialization and
-    /// notification queue failures are returned to the caller.
+    /// [`Self::notify`] says which messages the client receives.
     ///
     /// # Errors
     ///
@@ -1619,24 +1576,18 @@ impl ServerCtx {
         data: impl Serialize,
     ) -> crate::Result<()>;
 
-    /// Send an informational progress notification for the current request.
+    /// Report one more step of progress on the current request, with a message
+    /// for the user.
     ///
-    /// Progress is best-effort: missing tokens and bounded-queue failures are
-    /// ignored.
+    /// Progress is best-effort: nothing is sent when the client did not ask for
+    /// it, or when its queue is full.
     pub fn send_progress(&self, message: &str);
 
-    /// Send a progress notification for the current request.
+    /// Report one more step of progress on the current request, out of
+    /// `total` steps when the number is known.
     ///
-    /// Each call increments the request-local progress counter. Missing
-    /// progress tokens and bounded-queue failures are ignored because MCP
-    /// progress is advisory.
+    /// Progress is best-effort, as for [`Self::send_progress`].
     pub fn send_progress_update(&self, total: Option<f64>, message: Option<&str>);
-
-    /// Send an informational progress notification with a known total.
-    ///
-    /// Progress is best-effort: missing tokens and bounded-queue failures are
-    /// ignored.
-    pub fn send_progress_with_total(&self, message: &str, total: f64);
 
     /// Create a new context with request-scoped extensions.
     ///
@@ -1644,15 +1595,6 @@ impl ServerCtx {
     /// an HTTP request. A host without a transport can set its own values.
     #[must_use]
     pub fn with_extensions(&self, extensions: Extensions) -> Self;
-
-    /// Create a new context that carries the answers and the request state of
-    /// a retry.
-    #[must_use]
-    pub fn with_input(
-        &self,
-        responses: Option<InputResponses>,
-        request_state: Option<String>,
-    ) -> Self;
 
     /// Create a new context with a specific progress token.
     #[must_use]
@@ -1674,7 +1616,12 @@ impl ServerCtx {
     pub fn with_request_meta(&self, meta: Map<String, Value>) -> Self;
 }
 
-/// Handle for controlling a running MCP server instance
+/// A handle on a running server: one connection over a stream, or an HTTP
+/// server with all of its clients.
+///
+/// Dropping the handle stops the server, and [`Self::stop`] ends its
+/// connections. A [`ListenerHandle`] does the opposite: its listener goes on
+/// when the handle drops, and a stop leaves the open connections.
 pub struct ServerHandle {
     /// The bound listener address, when the server is bound to a network port.
     ///
@@ -1723,8 +1670,8 @@ impl ServerHandle {
 
     /// Send a server notification to connected clients.
     ///
-    /// Notifications are gated against each connection's negotiated
-    /// capabilities by its connection loop.
+    /// A legacy client receives the kinds that the server's capabilities
+    /// announce, and a modern client those that its subscriptions ask for.
     pub fn send_server_notification(&self, notification: &ServerNotification);
 
     /// Record the HTTP endpoint of a listener: its bound address, when it
@@ -1741,6 +1688,10 @@ impl ServerHandle {
     pub fn signal_stop(&self);
 
     /// Stop the server and wait for the background task to finish.
+    ///
+    /// Handlers see [`ServerCtx::connection_closed`](crate::ServerCtx::connection_closed),
+    /// and the responses of those that end within two seconds still go out. The
+    /// server aborts the others.
     pub async fn stop(self) -> crate::Result<()>;
 }
 
@@ -1756,87 +1707,100 @@ pub struct SpawnedServer {
     ///
     /// Use this to manage the process lifecycle (wait, kill, check status).
     pub process: Child,
-    /// The description of the server: its era, protocol version, name,
-    /// version, and capabilities.
-    pub server_info: ServerDescription,
+    /// The description of the server: its software, capabilities, and
+    /// instructions.
+    pub server: ServerDescription,
 }
 
-/// An open subscription of a client, from
-/// [`Client::listen`](crate::Client::listen).
+/// An open subscription, from [`Client::listen`](crate::Client::listen).
 ///
-/// It yields the change notifications that the server agreed to send, and
-/// ends when the server closes the subscription or the connection ends.
-/// Dropping it ends the subscription: a modern client cancels its
-/// `subscriptions/listen` request, and an emulated legacy subscription stops
-/// following its resources.
+/// It yields the changes that the server reports. A change says that something
+/// is stale, so a new change of the same list, resource or task replaces one
+/// that still waits for the reader.
+///
+/// `None` ends the subscription after the server closed it. When the
+/// connection or the stream of the subscription is lost, or the reader falls
+/// far behind, the last item is an error. The client can then listen again,
+/// and must assume that it missed changes.
+///
+/// ```ignore
+/// let mut changes = client.listen(filter).await?;
+/// while let Some(change) = changes.next().await {
+///     refresh(change?).await;
+/// }
+/// ```
+///
+/// Dropping the subscription cancels it at the server.
 #[derive(Debug)]
+#[must_use = "dropping a subscription cancels it"]
 pub struct Subscription {/* private fields */}
 
 impl Subscription {
-    /// Return the notification types that the server agreed to send.
+    /// Return the notification types that the server agreed to send, which
+    /// can be fewer than the client asked for.
     pub fn accepted(&self) -> &SubscriptionFilter;
 
     /// Return the ID of the subscription: the ID of its
     /// `subscriptions/listen` request.
     pub fn id(&self) -> &RequestId;
 
-    /// Wait for the next notification, or `None` when the subscription ends.
-    pub async fn next(&mut self) -> Option<ServerNotification>;
+    /// Wait for the next change. See [`Subscription`] for the end.
+    pub async fn next(&mut self) -> Option<crate::Result<ServerNotification>>;
 }
-
-impl Drop for Subscription {}
 
 impl Stream for Subscription {
-    type Item = ServerNotification;
+    type Item = Result<ServerNotification, Error>;
 }
 
-impl !Sync for Subscription {}
-
-/// The stream of one subscription, for a transport whose requests each have
-/// their own response stream.
+/// The handle that the work of a task uses to report on it, and to ask the
+/// client for input.
 ///
-/// A transport puts it into the extensions of a `subscriptions/listen`
-/// request; the change notifications of the subscription then go to it. A
-/// hook for the HTTP transport of `tmcp-http`. Not a stable API.
-#[derive(Clone)]
-#[doc(hidden)]
-#[doc(hidden)]
-pub struct SubscriptionSink(pub UnboundedSender<ServerNotification>);
-
-/// The handle that the work of a task uses to report on it.
+/// The task is `input_required` while at least one ask waits for its answer.
+/// Asks may run at the same time. An ask has no deadline of its own: dropping
+/// it, for example with [`tokio::time::timeout`], withdraws its request. An
+/// ask fails with [`Error::MissingClientCapability`] when the client did not
+/// declare what it needs, and with [`Error::Cancelled`] once the task has
+/// ended.
 pub struct TaskHandle {/* private fields */}
 
 impl TaskHandle {
-    /// Ask the client for input, and wait for its answers.
-    ///
-    /// The task is `input_required` until the client answers every request
-    /// through `tasks/update`. The answers come back under the keys of
-    /// `requests`; on the wire each key carries the round, so it is unique
-    /// over the task's life.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Cancelled`] when the task is cancelled first.
-    pub async fn ask(&self, requests: InputRequests) -> crate::Result<InputResponses>;
+    /// Ask the client to sample a model.
+    pub async fn create_message(
+        &self,
+        params: CreateMessageParams,
+    ) -> crate::Result<CreateMessageResult>;
 
-    /// Wait until the client cancels the task.
-    pub async fn cancelled(&self);
+    /// Ask the client for user input.
+    pub async fn elicit(&self, params: ElicitRequestParams) -> crate::Result<ElicitResult>;
 
     /// Return the ID of the task.
     pub fn id(&self) -> &str;
 
-    /// Set the human-readable message about the current status.
+    /// Ask for the filesystem roots of the client.
+    pub async fn list_roots(&self) -> crate::Result<ListRootsResult>;
+
+    /// Set the human-readable message about the current status. A task that
+    /// has ended keeps its message.
     pub fn set_status_message(&self, message: impl Into<String>);
 }
 
-/// An in-memory store of tasks. Clones share the store.
+/// An in-memory store of tasks. Clones share the tasks.
+///
+/// The store owns the work of its tasks: the work stops when the client
+/// cancels the task, when the time to live of the task ends, and when the
+/// last clone of the store is dropped. Only the principal that created a task
+/// can reach it.
+///
+/// The store keeps at most 1024 tasks for each principal. A new task then
+/// takes the place of the one that finished first, and the store refuses it
+/// when all of them still run. The clients of a server without authentication
+/// count as one principal.
 #[derive(Clone, Default)]
 pub struct TaskStore {/* private fields */}
 
 impl TaskStore {
-    /// Ask to cancel a task, for `tasks/cancel`. Cancellation is
-    /// cooperative and eventually consistent: a task that has finished keeps
-    /// its status.
+    /// Cancel a task and drop its work, for `tasks/cancel`. A task that has
+    /// finished keeps its status.
     ///
     /// # Errors
     ///
@@ -1850,7 +1814,7 @@ impl TaskStore {
     ///
     /// Returns [`Error::InvalidParams`] for an unknown task, or one that
     /// another principal created.
-    pub fn get(&self, ctx: &ServerCtx, task_id: &str) -> crate::Result<DetailedTask>;
+    pub fn get(&self, ctx: &ServerCtx, task_id: &str) -> crate::Result<Task>;
 
     /// Create a store that keeps each task for an hour and suggests polling
     /// each second.
@@ -1860,22 +1824,30 @@ impl TaskStore {
     /// handle that answers the request.
     ///
     /// The task exists before this returns, so a `tasks/get` for it succeeds
-    /// at once. The work runs in the background: its result completes the
-    /// task, its error fails the task, and a cancellation drops it.
+    /// at once. The work runs in the background, and its outcome is the
+    /// outcome that the tool would have without a task: a result completes
+    /// the task, [`Error::InvalidParams`] completes it with a tool error, and
+    /// any other error or a panic fails it. Work that returns a
+    /// [`ToolResult`](crate::ToolResult) converts its error with
+    /// `CallToolResult::try_from`.
+    ///
+    /// Cancellation drops the work at its current `await`: the work does not
+    /// see it, so its cleanup belongs in a [`Drop`] implementation. The work
+    /// asks the client for input through its [`TaskHandle`]. The input
+    /// methods of `ctx` work only until the tool returns.
     ///
     /// # Errors
     ///
     /// Returns [`Error::MissingClientCapability`] for a request that cannot
-    /// receive a task: see [`ServerCtx::accepts_tasks`].
-    pub fn spawn<T, F, Fut>(&self, ctx: &ServerCtx, work: F) -> crate::Result<CreateTaskResult>
+    /// receive a task: see [`ServerCtx::accepts_tasks`]. Returns
+    /// [`Error::InternalError`] when too many tasks of the principal run.
+    pub fn spawn<F, Fut>(&self, ctx: &ServerCtx, work: F) -> crate::Result<Task>
     where
-        F: FnOnce(TaskHandle) -> Fut,
-        Fut: 'static + Future<Output = crate::Result<T>> + Send,
-        T: Serialize;
+        F: 'static + FnOnce(TaskHandle) -> Fut + Send,
+        Fut: 'static + Future<Output = crate::Result<CallToolResult>> + Send;
 
     /// Answer the outstanding input requests of a task, for `tasks/update`.
-    /// Answers to keys that are not outstanding are ignored. The work
-    /// resumes when every outstanding request has its answer.
+    /// Answers to keys that are not outstanding are ignored.
     ///
     /// # Errors
     ///
@@ -1888,38 +1860,83 @@ impl TaskStore {
         responses: InputResponses,
     ) -> crate::Result<()>;
 
-    /// Return a store that suggests polling at `interval`.
+    /// Suggest to clients that they poll each new task at `interval`.
     pub fn with_poll_interval(self, interval: Duration) -> Self;
 
-    /// Return a store that keeps each task for `ttl` after its creation, or
-    /// for the life of the store when `ttl` is `None`.
+    /// Keep each new task for `ttl` after its creation, or for the life of
+    /// the store when `ttl` is `None`.
+    ///
+    /// The time to live bounds the work too. A task that still runs at its
+    /// end fails, its work is dropped, and the store forgets the task.
     pub fn with_ttl(self, ttl: Option<Duration>) -> Self;
 }
 
-/// Handle for controlling a running TCP MCP server
+/// A tool call, from [`Client::call_tool`].
 ///
-/// Unlike [`ServerHandle`] which manages a single connection, `TcpServerHandle`
-/// manages an accept loop that spawns handlers for multiple connections.
-pub struct TcpServerHandle {
-    /// The bound listener address.
+/// Await it for the [`CallToolResult`]. The `with_` methods configure the call
+/// first, and [`structured`](Self::structured) and
+/// [`response`](Self::response) await another form of the result:
+///
+/// ```ignore
+/// let result = client.call_tool("echo", args).await?;
+/// let sum: Sum = client.call_tool("add", args).structured().await?;
+/// let result = client
+///     .call_tool("build", args)
+///     .with_timeout(Duration::from_secs(600))
+///     .await?;
+/// ```
+///
+/// The call does nothing until it is awaited. It then sends the request, asks
+/// the client handler for each input that the server needs, and waits for the
+/// task when the server answers with one. Dropping it cancels the request, or
+/// the task that it waits for.
+///
+/// Functions that take a [`Future`], and not an [`IntoFuture`], need
+/// `into_future()`.
+#[must_use = "a tool call does nothing until it is awaited"]
+pub struct ToolCall<'a, C: ClientHandler = ()> {/* private fields */}
+
+impl<'a, C: 'static + ClientHandler> ToolCall<'a, C> {
+    /// Call the tool, and return its result or the task that the server
+    /// created for it.
     ///
-    /// Always present: TCP servers are always bound to a socket address.
-    pub bound_addr: SocketAddr,
-    /* private fields */
+    /// A server creates a task only when the client declares the Tasks
+    /// extension, on a modern connection. The task then belongs to the caller:
+    /// see [`Client::await_task`] and [`Client::cancel_task`].
+    pub async fn response(self) -> crate::Result<CallToolResponse>;
+
+    /// Call the tool, and decode the structured content of its result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ToolExecutionFailed`] when the result is a tool error,
+    /// and [`Error::JsonParse`] when it has no structured content or the
+    /// content does not decode as `T`.
+    pub async fn structured<T: DeserializeOwned>(self) -> crate::Result<T>;
+
+    /// Add a field to the `_meta` of the request.
+    pub fn with_meta(self, key: impl Into<String>, value: impl Into<Value>) -> Self;
+
+    /// Ask the server for progress notifications with this token. They go to
+    /// [`ClientHandler::notification`].
+    pub fn with_progress_token(self, token: impl Into<ProgressToken>) -> Self;
+
+    /// Set the deadline of the whole call, with its rounds of client input and
+    /// the wait for its task. A call past it is cancelled, and fails with
+    /// [`Error::Timeout`]. A zero duration disables every deadline of the
+    /// call.
+    ///
+    /// Without it, each request of the call has the default deadline of the
+    /// client, and the call as a whole has none. See
+    /// [`Client::with_request_timeout`].
+    pub fn with_timeout(self, timeout: Duration) -> Self;
 }
 
-impl TcpServerHandle {
-    /// Stop accepting new connections and wait for the accept loop to finish.
-    ///
-    /// Note: This stops accepting new connections but does not terminate
-    /// existing connections - they will continue until they complete or
-    /// their clients disconnect.
-    pub async fn stop(self) -> crate::Result<()>;
+impl<'a, C: 'static + ClientHandler> IntoFuture for ToolCall<'a, C> {
+    type IntoFuture =
+        Pin<Box<dyn Future<Output = <ToolCall<'a, C> as IntoFuture>::Output> + Send + 'a>>;
+    type Output = Result<CallToolResult, Error>;
 }
-
-/// Boxed future returned by tool-call dispatch, as used by
-/// [`ToolSet::call_tool_with`] and [`GroupDispatch::call_tool`].
-pub type ToolCallFuture<'a> = BoxFuture<'a, crate::Result<CallToolResponse>>;
 
 /// Boxed future returned by tool handlers registered with [`ToolSet::register`]
 /// and [`ToolSet::register_with_visibility`].
@@ -1930,45 +1947,20 @@ pub type ToolFuture<'a> = BoxFuture<'a, crate::Result<CallToolResult>>;
 pub struct ToolSet {/* private fields */}
 
 impl ToolSet {
-    /// Activate a group and emit `notifications/tools/list_changed` if
-    /// visibility changed.
-    pub async fn activate_group(&self, name: &str, ctx: &ServerCtx) -> crate::Result<bool>;
-
-    /// Dispatch dynamic tools registered with handlers (macro fallback).
-    #[doc(hidden)]
-    pub async fn call_dynamic_tool(
-        &self,
-        ctx: &ServerCtx,
-        name: &str,
-        arguments: Option<Arguments>,
-    ) -> crate::Result<CallToolResult>;
-
-    /// Call a tool by name.
+    /// Activate a group, and return whether the visible set changed.
     ///
-    /// Returns `ToolNotFound` if the tool doesn't exist or is not currently
-    /// visible.
-    pub async fn call_tool(
-        &self,
-        ctx: &ServerCtx,
-        name: &str,
-        arguments: Option<Arguments>,
-    ) -> crate::Result<CallToolResult>;
+    /// The caller announces a change: an operator with
+    /// [`ServerHandle::send_server_notification`](crate::ServerHandle::send_server_notification)
+    /// or
+    /// [`ListenerHandle::send_server_notification`](crate::ListenerHandle::send_server_notification)
+    /// and [`ServerNotification::tool_list_changed`], and a tool with
+    /// [`Self::notify_list_changed`].
+    pub async fn activate_group(&self, name: &str) -> crate::Result<bool>;
 
-    /// Call a tool, delegating to a handler method on the server.
-    pub async fn call_tool_with<H, F>(
-        &self,
-        handler: &H,
-        ctx: &ServerCtx,
-        name: &str,
-        arguments: Option<Arguments>,
-        dispatch: F,
-    ) -> crate::Result<CallToolResponse>
-    where
-        F: for<'a> Fn(&'a H, &'a ServerCtx, &'a str, Option<Arguments>) -> ToolCallFuture<'a>;
-
-    /// Deactivate a group and emit `notifications/tools/list_changed` if
-    /// visibility changed.
-    pub async fn deactivate_group(&self, name: &str, ctx: &ServerCtx) -> crate::Result<bool>;
+    /// Deactivate a group with its descendants, and return whether the
+    /// visible set changed. The caller announces a change, as for
+    /// [`Self::activate_group`].
+    pub async fn deactivate_group(&self, name: &str) -> crate::Result<bool>;
 
     /// Run macro-generated registration once per ToolSet instance.
     ///
@@ -1988,10 +1980,9 @@ impl ToolSet {
 
     /// List the tools visible to the request of `ctx`.
     ///
-    /// Tools are returned in deterministic name-sorted order (ascending);
-    /// cursors are interpreted as offsets into that ordering. A modern
-    /// request sees no group activation tools: in the modern era the visible
-    /// set is server state that the operator changes with
+    /// The list is sorted by name and has one page, so any cursor is an
+    /// error. A modern request sees no group activation tools: in the modern
+    /// era the visible set is server state that the operator changes with
     /// [`ToolSet::activate_group`], not a side effect of client calls.
     pub fn list_tools(
         &self,
@@ -2020,12 +2011,7 @@ impl ToolSet {
 
     /// Register tool metadata without a handler (macro-only).
     #[doc(hidden)]
-    pub fn register_schema(
-        &self,
-        name: &str,
-        tool: Tool,
-        visibility: Visibility,
-    ) -> crate::Result<()>;
+    pub fn register_schema(&self, tool: Tool, visibility: Visibility) -> crate::Result<()>;
 
     /// Register a tool with explicit visibility.
     pub fn register_with_visibility<F>(
@@ -2040,6 +2026,23 @@ impl ToolSet {
 
     /// Remove a tool by name. Returns the tool definition if it existed.
     pub fn unregister(&self, name: &str) -> Option<Tool>;
+
+    /// Resolve a tool's handler in a single read-lock lookup.
+    ///
+    /// Returns `ToolNotFound` when the tool is missing or not currently
+    /// visible, and `Ok(None)` when the tool is visible but has no dynamic
+    /// handler: the generated code then dispatches it. Only the handler `Arc`
+    /// is cloned; the tool definition and its schema stay behind the lock.
+    #[doc(hidden)]
+    pub fn visible_handler(
+        &self,
+        ctx: &ServerCtx,
+        name: &str,
+    ) -> crate::Result<
+        Option<
+            Arc<dyn Send + Sync + for<'a> Fn(&'a ServerCtx, Option<Arguments>) -> ToolFuture<'a>>,
+        >,
+    >;
 }
 
 /// Read-only view used by visibility predicates.
@@ -2057,25 +2060,6 @@ impl ToolSetView<'_> {
     pub fn is_group_active(&self, name: &str) -> bool;
 }
 
-/// Handle for controlling a running Unix domain socket MCP server
-///
-/// Like [`TcpServerHandle`], it manages an accept loop that spawns handlers
-/// for multiple connections.
-pub struct UnixServerHandle {
-    /// The path of the bound socket file.
-    pub path: PathBuf,
-    /* private fields */
-}
-
-impl UnixServerHandle {
-    /// Stop accepting new connections, wait for the accept loop to finish, and
-    /// remove the socket file.
-    ///
-    /// Existing connections continue until they complete or their clients
-    /// disconnect.
-    pub async fn stop(self) -> crate::Result<()>;
-}
-
 /// Controls when a tool appears in `list_tools`.
 #[derive(Clone)]
 pub enum Visibility {
@@ -2091,41 +2075,13 @@ pub enum Visibility {
     When(Arc<dyn Fn(&ToolSetView<'_>) -> bool + Send + Sync>),
 }
 
-/// Collect every page returned by a remote `prompts/list`.
-pub async fn collect_client_prompts<C>(client: &Client<C>) -> crate::Result<Vec<Prompt>>
-where
-    C: 'static + ClientHandler + Send;
-
-/// Collect every page returned by a remote `resources/templates/list`.
-pub async fn collect_client_resource_templates<C>(
-    client: &Client<C>,
-) -> crate::Result<Vec<ResourceTemplate>>
-where
-    C: 'static + ClientHandler + Send;
-
-/// Collect every page returned by a remote `resources/list`.
-pub async fn collect_client_resources<C>(client: &Client<C>) -> crate::Result<Vec<Resource>>
-where
-    C: 'static + ClientHandler + Send;
-
-/// Collect every page returned by a remote `tools/list`.
-pub async fn collect_client_tools<C>(client: &Client<C>) -> crate::Result<Vec<Tool>>
-where
-    C: 'static + ClientHandler + Send;
-
-/// Return the JSON-RPC response that answers a request with `error`, with the
-/// error codes of `era`. A hook for the HTTP transport of `tmcp-http`. Not a
-/// stable API.
-#[doc(hidden)]
-#[doc(hidden)]
-pub fn error_response(era: Era, id: RequestId, error: Error) -> JSONRPCResponse;
-
 /// Handle one custom request with a server handler, without a transport.
 ///
 /// The request takes the path of a custom request on a connection: tmcp
 /// checks the payload limit of the handler and calls
-/// [`ServerHandler::custom_request`]. `context` is the context of this
-/// request, as for [`handle_request`]; a context with a modern request
+/// [`ServerHandler::custom_request`], with a context that carries the progress
+/// token and the other `_meta` fields of `params`. `context` is the context of
+/// this request, as for [`handle_request`]; a context with a modern request
 /// context serves a modern request.
 ///
 /// # Errors
@@ -2160,6 +2116,9 @@ where
 /// [`ServerHandler::describe`]. The host calls [`ServerHandler::on_connect`],
 /// [`ServerHandler::notification`], and [`ServerHandler::on_shutdown`] itself.
 ///
+/// A handler that asks for client input asks the client handler of
+/// [`ServerCtx::in_process`] in both eras.
+///
 /// The handler runs in the task of the caller. When the token of `context` is
 /// cancelled, the handler sees the cancellation, and this function returns
 /// [`Error::Cancelled`] after the handler finishes, because a connection
@@ -2177,45 +2136,26 @@ where
     H: ?Sized + ServerHandler,
     T: DeserializeOwned;
 
-/// Inspect a connected MCP client, with the server description from its
-/// [`Client::init`].
+/// Inspect the server of an initialized client.
 ///
 /// # Errors
 ///
-/// Returns any error raised by the remote server's listing methods.
-pub async fn inspect_client<C>(
+/// Returns [`Error::InvalidRequest`] before [`Client::init`], and any error of
+/// the server's listing methods.
+pub async fn inspect_client<C: 'static + ClientHandler>(
     client: &Client<C>,
-    server: &ServerDescription,
-) -> crate::Result<McpApi>
-where
-    C: 'static + ClientHandler + Send;
-
-/// Inspect a server handler using the default MCP inspection client identity.
-///
-/// # Errors
-///
-/// Returns any error raised by the handler's initialize or listing methods.
-pub async fn inspect_server(handler: &(impl ?Sized + ServerHandler)) -> crate::Result<McpApi>;
-
-/// Inspect a server handler using explicit MCP inspection settings.
-///
-/// # Errors
-///
-/// Returns any error raised by the handler's initialize or listing methods.
-pub async fn inspect_server_with(
-    handler: &(impl ?Sized + ServerHandler),
-    options: McpApiOptions,
 ) -> crate::Result<McpApi>;
 
-/// Return the wire message of a server notification. A hook for the HTTP
-/// transport of `tmcp-http`. Not a stable API.
-#[doc(hidden)]
-#[doc(hidden)]
-pub fn notification_message(notification: &ServerNotification) -> JSONRPCMessage;
+/// Inspect a server handler, as a client without capabilities sees it.
+///
+/// # Errors
+///
+/// Returns any error raised by the handler's describe or listing methods.
+pub async fn inspect_server(handler: &(impl ?Sized + ServerHandler)) -> crate::Result<McpApi>;
 
 #[doc(hidden)]
 pub mod __private {
-    //! Crates re-exported for use by tmcp's generated macro code.
+    //! Runtime support of the code that tmcp's macros generate.
     //!
     //! This module is an implementation detail of the tmcp macros and carries no
     //! stability guarantees; do not use it directly.
@@ -2224,6 +2164,104 @@ pub mod __private {
     pub use schemars;
     pub use serde;
     pub use serde_json;
+    /// Internal dispatch and tool registration hooks for groups.
+    #[doc(hidden)]
+    pub trait GroupDispatch {
+        /// Dispatch a tool call relative to this group.
+        fn call_tool<'a>(
+            &self,
+            ctx: &'a ServerCtx,
+            name: &'a str,
+            arguments: Option<Arguments>,
+        ) -> ToolCallFuture<'a>;
+
+        /// Register tools and child groups for this node.
+        fn register_tools(&self, toolset: &ToolSet, group_name: &str) -> crate::Result<()>;
+    }
+
+    /// What a `#[tool]` function returns.
+    pub trait ToolOutcome {
+        /// Return the response of the call, or the error that answers it.
+        fn into_response(self) -> crate::Result<CallToolResponse>;
+    }
+
+    impl<T: Into<CallToolResponse>> ToolOutcome for ToolResult<T> {}
+
+    impl<T: Into<CallToolResponse>> ToolOutcome for crate::Result<T> {}
+
+    /// A protocol type, which says nothing about the output of its tool.
+    // Not dyn-compatible.
+    pub trait Undescribed {
+        /// Return `tool` as it is.
+        fn describe(tool: Tool) -> Tool {}
+    }
+
+    /// The `T` of a tool that returns `ToolResult<T>`.
+    ///
+    /// `Output::<T>::describe` is the inherent function for a `T` with a JSON
+    /// schema, and the function of [`Undescribed`] for a protocol type.
+    pub struct Output<T>(_);
+
+    impl<T: JsonSchema> Output<T> {
+        /// Add the output schema of `T` to `tool`.
+        pub fn describe(tool: Tool) -> Tool;
+    }
+
+    impl Undescribed for Output<CallToolResponse> {}
+
+    impl Undescribed for Output<CallToolResult> {}
+
+    impl Undescribed for Output<Task> {}
+
+    /// The future of a generated tool call.
+    pub type ToolCallFuture<'a> = BoxFuture<'a, crate::Result<CallToolResponse>>;
+
+    /// Check a fixed tool list, and sort it by name as a
+    /// [`ToolSet`](crate::ToolSet) does.
+    pub fn fixed_tools(tools: Vec<Tool>) -> crate::Result<Vec<Tool>>;
+
+    /// Answer `tools/list` from the outcome of [`fixed_tools`].
+    pub fn list_fixed_tools(
+        tools: &crate::Result<Vec<Tool>>,
+        cursor: Option<Cursor>,
+    ) -> crate::Result<ListToolsResult>;
+
+    /// Register a group under `parent`, with `segment` as its path segment, or
+    /// with its own name for `None`.
+    pub fn register_group<G: crate::Group>(
+        group: &G,
+        toolset: &ToolSet,
+        parent: Option<&str>,
+        segment: Option<&str>,
+    ) -> crate::Result<()>;
+
+    /// Register the tools of `group`, each with whether it is always visible. The
+    /// tools that change the state of the group always are.
+    pub fn register_group_tools(
+        toolset: &ToolSet,
+        group: &str,
+        tools: Vec<(Tool, bool)>,
+    ) -> crate::Result<()>;
+
+    /// Register the tools of a server that stay visible.
+    pub fn register_tools(toolset: &ToolSet, tools: Vec<Tool>) -> crate::Result<()>;
+
+    /// Encode the output of a tool as structured content.
+    pub fn structured_result(output: impl Serialize) -> CallToolResult;
+
+    /// Return the response of a call that fails with `error`.
+    pub fn tool_error(error: ToolError) -> crate::Result<CallToolResponse>;
+
+    /// Return the name of a tool relative to the group with the path segment
+    /// `segment`, or `None` for a tool outside it.
+    pub fn tool_in_group<'a>(name: &'a str, segment: &str) -> Option<&'a str>;
+
+    /// Decode the arguments of a tool call. Absent arguments are an empty object,
+    /// and refused ones are a tool error.
+    pub fn tool_params<T: DeserializeOwned>(arguments: Option<Arguments>) -> ToolResult<T>;
+
+    /// Add the required argument that selects the state of a delegated tool.
+    pub fn with_state_param<T: JsonSchema>(tool: Tool, name: &str, description: &str) -> Tool;
 }
 
 pub mod legacy {
@@ -2242,6 +2280,26 @@ pub mod legacy {
     pub struct LegacyCtx<'a> {/* private fields */}
 
     impl<'a> LegacyCtx<'a> {
+        /// Send a notification to the client that belongs to no request of it.
+        ///
+        /// [`ServerCtx::notify`] drops the progress and the log messages of a
+        /// request that has ended. This method sends them as long as the
+        /// connection lives, also from a context that outlives its request, such
+        /// as the one of
+        /// [`ServerHandler::on_connect`](crate::ServerHandler::on_connect). A
+        /// console or a background task of the server uses it.
+        ///
+        /// The capabilities of the server and the log level of the client gate
+        /// the notification as usual, so nothing goes out before the `initialize`
+        /// handshake is over. Send progress only for a token of a request that
+        /// still runs, with rising values.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error when the notification queue is full or closed. A
+        /// notification that the client does not receive is not an error.
+        pub fn notify(&self, notification: &ServerNotification) -> crate::Result<()>;
+
         /// Send a ping request to the client and wait for the response.
         ///
         /// # Errors
@@ -2265,7 +2323,7 @@ pub mod legacy {
         /// ([`Error::Timeout`](crate::Error::Timeout)). The cancellation notice
         /// does not use the bounded notification queue, so a full queue does not
         /// drop it. When the connection ends, the request fails with
-        /// [`Error::TransportDisconnected`](crate::Error::TransportDisconnected).
+        /// [`Error::ConnectionClosed`](crate::Error::ConnectionClosed).
         ///
         /// The cancellation of the current request does not cancel the custom
         /// request. Select on [`ServerCtx::cancelled`] for that.
@@ -2283,21 +2341,7 @@ pub mod legacy {
 
 pub mod testutils {
     //! Test utilities for building tmcp integration tests.
-    //! Test utilities for `tmcp`.
-    //!
-    //! This module aggregates the helper types and functions that are useful when
-    //! writing unit and integration tests against this crate. Everything is kept
-    //! behind the `testutils` module so that the public API surface of the crate
-    //! remains clean while still making the helpers available to *external* test
-    //! crates via `use tmcp::testutils::*`.
-    //!
-    //! The intent is **not** to provide a full-blown test framework but rather to
-    //! centralise the small bits of boiler-plate that were previously copied into
-    //! each individual test file (creation of in-emory duplex streams, sending
-    //! and receiving newline-delimited JSON-RPC messages, spinning up an in-process
-    //! server, …). Centralising this logic makes the tests shorter, avoids subtle
-    //! divergences, and gives downstream users example code they can re-use in
-    //! their own test suites.
+    //! Helpers to test handlers and servers in memory.
 
     /// Test context for [`ClientHandler`] implementations.
     ///
@@ -2342,8 +2386,7 @@ pub mod testutils {
     /// JSON, which lets tests assert the exact wire-level protocol a server
     /// produces.
     pub struct WireConnection {
-        /// Handle to the running server, exposed so tests can stop it or inspect
-        /// captured capabilities.
+        /// The running server.
         pub server: ServerHandle,
         /* private fields */
     }
@@ -2351,8 +2394,10 @@ pub mod testutils {
     impl WireConnection {
         /// Receive the next message sent by the server.
         ///
-        /// Panics if the connection closes or no message arrives within
-        /// [`WIRE_RECV_TIMEOUT`].
+        /// # Panics
+        ///
+        /// Panics if the connection closes, or if no message arrives within five
+        /// seconds.
         pub async fn recv(&mut self) -> Value;
 
         /// Send one raw JSON-RPC message as a newline-delimited JSON line.
@@ -2373,12 +2418,19 @@ pub mod testutils {
         pub async fn start_server(server: Server) -> crate::Result<Self>;
     }
 
-    /// Spin up an in-memory server using the supplied handler factory
-    /// and establish a connected [`Client`] without running initialization.
+    /// Connect `client` to `server` in memory, without the handshake of
+    /// [`Client::init`].
     ///
-    /// The helper takes care of wiring up the in-memory transport and saves the
-    /// caller from having to remember the exact incantations required to start the
-    /// server in the background.
+    /// Configure both sides before, for example with their protocol versions.
+    pub async fn connect<C>(
+        server: Server,
+        client: Client<C>,
+    ) -> crate::Result<(Client<C>, ServerHandle)>
+    where
+        C: 'static + ClientHandler;
+
+    /// Connect a default client to a server with `handler_factory`, as
+    /// [`connect`] does.
     pub async fn connected_client_and_server<H, F>(
         handler_factory: F,
     ) -> crate::Result<(Client<()>, ServerHandle)>
@@ -2386,8 +2438,8 @@ pub mod testutils {
         F: 'static + Fn() -> H + Send + Sync,
         H: 'static + ServerHandler;
 
-    /// Helper function to create a connected client and server with a custom client
-    /// handler. The client transport is connected but not initialized.
+    /// Connect a client with `client_handler` to a server with `handler_factory`,
+    /// as [`connect`] does.
     pub async fn connected_client_and_server_with_conn<H, F, C>(
         handler_factory: F,
         client_handler: C,
@@ -2397,14 +2449,8 @@ pub mod testutils {
         F: 'static + Fn() -> H + Send + Sync,
         H: 'static + ServerHandler;
 
-    /// Conveniently create **two** independent in-memory duplex pipes that together
-    /// form a bidirectional channel suitable for wiring up a test client and
-    /// server.
-    ///
-    /// The return value is laid out so that the first two elements can be given to
-    /// the server (`reader`, `writer`) and the remaining pair to the client. The
-    /// exact concrete stream types are hidden behind `impl Trait` so that callers
-    /// don't have to rely on the *exact* type (`tokio::io::DuplexStream`).
+    /// Create the in-memory streams of a client and a server: the reader and the
+    /// writer of the server, and then those of the client.
     pub fn make_duplex_pair() -> (
         (impl 'static + AsyncRead + Send + Sync + Unpin),
         (impl 'static + AsyncWrite + Send + Sync + Unpin),
@@ -2423,23 +2469,16 @@ pub mod testutils {
         F: 'static + Fn() -> H + Send + Sync,
         H: 'static + ServerHandler;
 
-    /// Gracefully shut down a client–server pair previously created with
-    /// [`connected_client_and_server`]. The helper first drops the client so that
-    /// the underlying transport is closed and then waits (with a short timeout) for
-    /// the server task to notice the closed connection and terminate.
+    /// Drop `client`, which closes the transport, and stop `server` with a short
+    /// limit.
     pub async fn shutdown_client_and_server<C>(client: Client<C>, server: ServerHandle)
     where
         C: 'static + ClientHandler;
 
-    /// Create a ClientCtx for testing purposes.
-    /// This creates a ClientCtx with only notification capability (no
-    /// request/response).
+    /// Create the context of a [`ClientHandler`] call, whose notifications go to
+    /// `notification_tx`. The matching server context is
+    /// [`ServerCtx::notification_only`].
     pub fn test_client_ctx(notification_tx: Sender<ClientNotification>) -> ClientCtx;
-
-    /// Create a ServerCtx for testing purposes.
-    /// This creates a ServerCtx with only notification capability (no
-    /// request/response).
-    pub fn test_server_ctx(notification_tx: Sender<ServerNotification>) -> ServerCtx;
 }
 
 pub mod transport {
@@ -2454,9 +2493,9 @@ pub mod transport {
         /// Get a framed stream for reading/writing JSON-RPC messages
         fn framed(self: Box<Self>) -> crate::Result<Box<dyn TransportStream>>;
 
-        /// Get the remote address for this transport
-        /// Returns "stdio" for stdio connections, or the actual address for network
-        /// connections
+        /// Return the address of the peer: "stdio" for a stdio connection, the
+        /// address of a network connection, and "unknown" for a stream without
+        /// one.
         fn remote_addr(&self) -> String {}
     }
 
@@ -2495,6 +2534,10 @@ pub mod transport {
     }
 
     /// A received JSON-RPC message plus transport-specific metadata.
+    ///
+    /// A transport that fails one request, and not the connection, answers it
+    /// with an error response of its own and an [`Error`] in `extensions`. The
+    /// client then fails the request with that error in place of the response.
     pub struct IncomingMessage {
         /// The decoded JSON-RPC payload.
         pub message: JSONRPCMessage,
@@ -2502,8 +2545,79 @@ pub mod transport {
         pub extensions: Extensions,
     }
 
-    /// Duplex wrapper for stdin/stdout, used by stdio transport.
-    pub type StdioDuplex = GenericDuplex<Stdin, Stdout>;
+    /// The hooks of a transport whose requests each have a stream of their own,
+    /// for the HTTP transport of `tmcp-http`. Not a stable API.
+    #[doc(hidden)]
+    pub struct ModernEndpoint {/* private fields */}
+
+    impl ModernEndpoint {
+        /// Create an endpoint of `server`.
+        pub fn new(server: &Server) -> Self;
+
+        /// Send a server-wide notification to the subscriptions that asked for
+        /// its kind.
+        pub fn notify(&self, notification: &ServerNotification);
+
+        /// Route a request: `None` for a legacy request, and else the context of
+        /// a modern request or the error that answers it.
+        pub fn route(&self, request: &JSONRPCRequest) -> Option<crate::Result<RequestContext>>;
+
+        /// Serve one modern request.
+        pub async fn serve(&self, request: ModernRequest) -> JSONRPCResponse;
+
+        /// Stop the endpoint, and wait until it has stopped: its subscriptions
+        /// close, asks for client input fail, and the running requests get a
+        /// grace period. Then the handler shuts down.
+        pub async fn shutdown(&self);
+
+        /// Return the protocol versions of the endpoint.
+        pub fn versions(&self) -> &SupportedProtocolVersions;
+    }
+
+    /// The hooks of a transport whose requests each have a stream of their own,
+    /// for the HTTP transport of `tmcp-http`. Not a stable API.
+    #[doc(hidden)]
+    pub struct ModernRequest {
+        /// The request.
+        pub request: JSONRPCRequest,
+        /// Its protocol context, from [`ModernEndpoint::route`].
+        pub context: RequestContext,
+        /// The authenticated principal that sent it.
+        pub principal: Option<RequestPrincipal>,
+        /// The headers that mirror the parameters of a tool call.
+        pub param_headers: ParamHeaders,
+        /// The transport extensions of the request.
+        pub extensions: Extensions,
+        /// Cancels the request, as when the client closes its response stream.
+        pub cancel: CancellationToken,
+        /// Receives the notifications of the request, in order, before its
+        /// response: progress, log messages, and those of a subscription, which
+        /// start with the acknowledgment.
+        pub notifications: Sender<ServerNotification>,
+    }
+
+    /// The hooks of a transport whose requests each have a stream of their own,
+    /// for the HTTP transport of `tmcp-http`. Not a stable API.
+    #[doc(hidden)]
+    pub type NotificationFanout = Box<dyn Fn(&ServerNotification) + Send + Sync>;
+
+    /// The hooks of a transport whose requests each have a stream of their own,
+    /// for the HTTP transport of `tmcp-http`. Not a stable API.
+    #[derive(Clone, Debug, Default, Eq, PartialEq)]
+    #[doc(hidden)]
+    pub struct ParamHeaders(pub HashMap<String, String>);
+
+    /// The hooks of a transport whose requests each have a stream of their own,
+    /// for the HTTP transport of `tmcp-http`. Not a stable API.
+    #[derive(Clone)]
+    #[doc(hidden)]
+    pub struct RequestStream(_);
+
+    impl RequestStream {
+        /// Create a stream that gives each message to `deliver`, which must not
+        /// block.
+        pub fn new(deliver: impl 'static + Fn(JSONRPCMessage) + Send + Sync) -> Self;
+    }
 
     /// Standard I/O transport using stdin/stdout.
     #[derive(Default)]
@@ -2517,6 +2631,9 @@ pub mod transport {
     impl<S> StreamTransport<S> {
         /// Create a transport over an existing stream.
         pub fn new(stream: S) -> Self;
+
+        /// Set the address of the peer.
+        pub fn with_remote_addr(self, remote_addr: impl Into<String>) -> Self;
     }
 
     impl<S> Transport for StreamTransport<S> where
@@ -2533,4 +2650,14 @@ pub mod transport {
     }
 
     impl Transport for TcpClientTransport {}
+
+    /// The hooks of a transport whose requests each have a stream of their own,
+    /// for the HTTP transport of `tmcp-http`. Not a stable API.
+    #[doc(hidden)]
+    pub fn error_response(id: RequestId, error: Error) -> JSONRPCResponse;
+
+    /// The hooks of a transport whose requests each have a stream of their own,
+    /// for the HTTP transport of `tmcp-http`. Not a stable API.
+    #[doc(hidden)]
+    pub fn notification_message(notification: &ServerNotification) -> JSONRPCMessage;
 }
