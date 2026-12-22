@@ -3,10 +3,10 @@
 //! The fixed discriminators of the wire (`mode`, `type`) are private fields:
 //! the constructors set them, and the decoder checks them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use serde::{Deserialize, Serialize};
-use serde_json::Number;
+use serde::{Deserialize, Deserializer, Serialize, de::Error as DeError};
+use serde_json::{Number, Value};
 
 use super::RequestMeta;
 use crate::macros::with_open_meta;
@@ -158,8 +158,9 @@ pub struct ElicitSchema {
     /// The schema type.
     #[serde(rename = "type")]
     schema_type: ObjectType,
-    /// Property schemas for each requested field.
-    pub properties: HashMap<String, PrimitiveSchemaDefinition>,
+    /// Property schemas for each requested field, by name. The order in which
+    /// the server added them is not kept.
+    pub properties: BTreeMap<String, PrimitiveSchemaDefinition>,
     /// Names of required properties.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub required: Option<Vec<String>>,
@@ -283,7 +284,9 @@ value_conversion! {
 }
 
 /// Restricted schema definitions that only allow primitive types.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Decoding ignores the keywords that a field schema does not have.
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum PrimitiveSchemaDefinition {
     /// An enumerated choice schema.
@@ -296,8 +299,37 @@ pub enum PrimitiveSchemaDefinition {
     Boolean(BooleanSchema),
 }
 
+impl<'de> Deserialize<'de> for PrimitiveSchemaDefinition {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let schema = Value::deserialize(deserializer)?;
+        let has = |keyword: &str| schema.get(keyword).is_some();
+        match schema["type"].as_str() {
+            Some("string") if has("enumNames") => {
+                LegacyTitledEnumSchema::deserialize(schema).map(Into::into)
+            }
+            Some("string") if has("enum") => {
+                UntitledSingleSelectEnumSchema::deserialize(schema).map(Into::into)
+            }
+            Some("string") if has("oneOf") => {
+                TitledSingleSelectEnumSchema::deserialize(schema).map(Into::into)
+            }
+            Some("string") => StringSchema::deserialize(schema).map(Into::into),
+            Some("number" | "integer") => NumberSchema::deserialize(schema).map(Into::into),
+            Some("boolean") => BooleanSchema::deserialize(schema).map(Into::into),
+            Some("array") if schema["items"].get("anyOf").is_some() => {
+                TitledMultiSelectEnumSchema::deserialize(schema).map(Into::into)
+            }
+            Some("array") => UntitledMultiSelectEnumSchema::deserialize(schema).map(Into::into),
+            _ => Err(DeError::custom(
+                "a form field has no type that a form allows",
+            )),
+        }
+        .map_err(D::Error::custom)
+    }
+}
+
 /// Schema for an enumerated form field.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum EnumSchema {
     /// Single-select enum.
@@ -309,7 +341,7 @@ pub enum EnumSchema {
 }
 
 /// Schema for a single-select enum form field.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum SingleSelectEnumSchema {
     /// Options without display titles.
@@ -319,7 +351,7 @@ pub enum SingleSelectEnumSchema {
 }
 
 /// Schema for a multi-select enum form field.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum MultiSelectEnumSchema {
     /// Options without display titles.
@@ -401,7 +433,6 @@ field_conversion! {
 
 /// Schema for a string form field.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StringSchema {
     /// The schema type tag.
     #[serde(rename = "type")]
@@ -497,7 +528,6 @@ fn number(value: f64) -> Option<Number> {
 
 /// Schema for a numeric form field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct NumberSchema {
     /// Whether the field takes any number or only integers.
     #[serde(rename = "type")]
@@ -565,7 +595,6 @@ impl Default for NumberSchema {
 
 /// Schema for a boolean form field.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct BooleanSchema {
     /// The schema type tag.
     #[serde(rename = "type")]
@@ -617,7 +646,6 @@ fn strings(values: impl IntoIterator<Item = impl Into<String>>) -> Vec<String> {
 
 /// Single-select enum schema whose options have no display titles.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct UntitledSingleSelectEnumSchema {
     /// The schema type tag.
     #[serde(rename = "type")]
@@ -653,7 +681,6 @@ impl UntitledSingleSelectEnumSchema {
 
 /// Single-select enum schema whose options carry display titles.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TitledSingleSelectEnumSchema {
     /// The schema type tag.
     #[serde(rename = "type")]
@@ -968,6 +995,40 @@ mod tests {
             assert_eq!(serde_json::to_value(&field).unwrap(), wire);
             let back: PrimitiveSchemaDefinition = serde_json::from_value(wire.clone()).unwrap();
             assert_eq!(serde_json::to_value(&back).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn unknown_keywords_do_not_change_the_kind_of_a_field() {
+        for (mut field, extra) in [
+            (json!({"type": "string", "minLength": 1}), "pattern"),
+            (json!({"type": "integer", "minimum": 1}), "multipleOf"),
+            (json!({"type": "boolean"}), "x-vendor"),
+            (json!({"type": "string", "enum": ["a"]}), "x-vendor"),
+            (
+                json!({"type": "string", "oneOf": [{"const": "a", "title": "A"}]}),
+                "x-vendor",
+            ),
+            (
+                json!({"type": "string", "enum": ["a"], "enumNames": ["A"]}),
+                "x-vendor",
+            ),
+            (
+                json!({"type": "array", "items": {"type": "string", "enum": ["a"]}}),
+                "uniqueItems",
+            ),
+        ] {
+            let plain = field.clone();
+            field[extra] = json!("^a");
+            let decoded: PrimitiveSchemaDefinition =
+                serde_json::from_value(field).unwrap_or_else(|error| panic!("{plain}: {error}"));
+            assert_eq!(serde_json::to_value(decoded).unwrap(), plain);
+        }
+        for invalid in [
+            json!({"type": "object"}),
+            json!({"type": "string", "enum": [1]}),
+        ] {
+            assert!(serde_json::from_value::<PrimitiveSchemaDefinition>(invalid).is_err());
         }
     }
 

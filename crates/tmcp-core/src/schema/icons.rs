@@ -1,4 +1,5 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 /// An optionally-sized icon that can be displayed in a user interface.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,9 +14,21 @@ pub struct Icon {
     /// used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sizes: Option<Vec<String>>,
-    /// Optional specifier for the theme this icon is designed for.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional specifier for the theme this icon is designed for. An unknown
+    /// theme of a peer reads as none.
+    #[serde(
+        default,
+        deserialize_with = "known_theme",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub theme: Option<IconTheme>,
+}
+
+/// Decode a theme, and drop one that is not known: it costs only the hint,
+/// where an error would cost the whole list that holds the icon.
+fn known_theme<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<IconTheme>, D::Error> {
+    let theme = Value::deserialize(deserializer)?;
+    Ok(IconTheme::deserialize(theme).ok())
 }
 
 impl Icon {

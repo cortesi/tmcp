@@ -268,6 +268,12 @@ fn decode_request(mut object: Map<String, Value>) -> Result<JSONRPCRequest, Malf
         )),
     };
     let jsonrpc = string("jsonrpc")?;
+    if jsonrpc != JSONRPC_VERSION {
+        return Err(refuse(
+            INVALID_REQUEST,
+            format!("invalid request: `jsonrpc` must be \"{JSONRPC_VERSION}\""),
+        ));
+    }
     let method = string("method")?;
     let params = object
         .get("params")
@@ -795,6 +801,11 @@ mod tests {
             ),
             (
                 json!({"jsonrpc": "2.0", "id": 7, "method": 5}),
+                Some(RequestId::Number(7)),
+                INVALID_REQUEST,
+            ),
+            (
+                json!({"jsonrpc": "1.0", "id": 7, "method": "ping"}),
                 Some(RequestId::Number(7)),
                 INVALID_REQUEST,
             ),
