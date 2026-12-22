@@ -41,7 +41,11 @@ use super::{
     legacy::client::{LegacySession, SseCursor, run_event_stream},
 };
 use crate::{
-    auth::{OAuth2Client, challenge::bearer_challenge, util::bearer_header},
+    auth::{
+        OAuth2Client,
+        challenge::bearer_challenge,
+        util::{bearer_header, require_https_or_loopback},
+    },
     schema::{
         ErrorObject, HEADER_MISMATCH, INTERNAL_ERROR, JSONRPC_VERSION, JSONRPCErrorResponse,
         JSONRPCMessage, JSONRPCRequest, JSONRPCResponse, ProtocolVersion, Request, RequestId,
@@ -98,7 +102,11 @@ impl HttpClientTransport {
         }
     }
 
-    /// Attach an OAuth client used to fetch bearer tokens for requests.
+    /// Attach an OAuth client used to fetch bearer tokens for requests. The
+    /// endpoint must then use HTTPS, or be on a loopback host.
+    ///
+    /// While the client has no token, the requests go without one, and the
+    /// [`Error::AuthorizationFailed`] has the challenge of the server.
     pub fn with_oauth(mut self, oauth_client: Arc<OAuth2Client>) -> Self {
         self.oauth_client = Some(oauth_client);
         self
@@ -124,6 +132,9 @@ impl HttpClientTransport {
 #[async_trait]
 impl Transport for HttpClientTransport {
     async fn connect(&mut self) -> Result<()> {
+        if self.oauth_client.is_some() {
+            require_https_or_loopback(&self.endpoint, "MCP endpoint")?;
+        }
         // The first POST opens the first connection.
         info!("Connecting to HTTP endpoint: {}", self.endpoint);
         Ok(())
@@ -511,13 +522,15 @@ impl Connection {
         Ok(headers)
     }
 
-    /// Attach a bearer token from the configured OAuth client, returning the
-    /// token used.
+    /// Attach the bearer token of the configured OAuth client, and return it.
+    /// Without a token, the server says in its refusal what the client needs.
     pub async fn attach_bearer(&self, headers: &mut HeaderMap) -> Result<Option<String>> {
         let Some(oauth_client) = &self.oauth_client else {
             return Ok(None);
         };
-        let token = oauth_client.get_valid_token().await?;
+        let Some(token) = oauth_client.valid_token().await? else {
+            return Ok(None);
+        };
         headers.insert(header::AUTHORIZATION, bearer_header(&token)?);
         Ok(Some(token))
     }

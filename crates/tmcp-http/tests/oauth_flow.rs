@@ -6,8 +6,11 @@ mod tests {
     use std::{
         collections::HashMap,
         future::pending,
-        sync::{Arc, Mutex},
-        time::Duration,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
     };
 
     use async_trait::async_trait;
@@ -23,11 +26,15 @@ mod tests {
     use tmcp_http::{
         ClientHttpExt,
         auth::{
-            AuthorizationServerMetadata, ClientMetadata, OAuth2Client, OAuth2Config, OAuth2Token,
-            ProtectedResource, TokenStore, TokenStoreGuard,
+            AuthorizationCallback, AuthorizationServerMetadata, ClientMetadata, OAuth2Client,
+            OAuth2Config, OAuth2Token, ProtectedResource, TokenStore, TokenStoreGuard,
         },
     };
-    use tokio::net::TcpListener;
+    use tokio::{
+        net::TcpListener,
+        sync::{Semaphore, mpsc},
+        time::timeout,
+    };
     use url::Url;
 
     /// The redirect URL of the test client.
@@ -590,9 +597,10 @@ mod tests {
         assert!(error.to_string().contains("timed out"), "{error}");
     }
 
-    /// A store that holds one token.
+    /// A store that holds one token, and that refuses to save while the flag
+    /// is set.
     #[derive(Default)]
-    struct OneToken(Mutex<Option<OAuth2Token>>);
+    struct OneToken(Mutex<Option<OAuth2Token>>, AtomicBool);
 
     #[async_trait]
     impl TokenStore for OneToken {
@@ -605,6 +613,9 @@ mod tests {
         }
 
         async fn save(&self, _previous: &OAuth2Token, token: &OAuth2Token) -> Result<()> {
+            if self.1.load(Ordering::SeqCst) {
+                return Err(Error::Transport("the disk is full".to_owned()));
+            }
             *self.0.lock().unwrap() = Some(token.clone());
             Ok(())
         }
@@ -630,5 +641,196 @@ mod tests {
         client.refresh_access_token().await.unwrap();
         let (_, form) = stub.last_token_request();
         assert_eq!(form["refresh_token"], "refresh-2");
+    }
+
+    /// The configuration of a client whose server at `origin` publishes no
+    /// metadata.
+    fn unlisted(origin: &str) -> OAuth2Config {
+        OAuth2Config {
+            client_id: "client".to_owned(),
+            auth_url: format!("{origin}/authorize"),
+            token_url: format!("{origin}/token"),
+            redirect_url: REDIRECT.to_owned(),
+            ..OAuth2Config::default()
+        }
+    }
+
+    /// An expired token, which `refresh_token` can replace.
+    fn expired(refresh_token: &str) -> OAuth2Token {
+        OAuth2Token {
+            access_token: format!("access of {refresh_token}"),
+            refresh_token: Some(refresh_token.to_owned()),
+            expires_in: None,
+            expires_at: Some(Instant::now()),
+            issuer: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_refresh_keeps_the_new_refresh_token() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (seen, mut requests) = mpsc::unbounded_channel();
+        let token = {
+            let gate = Arc::clone(&gate);
+            async move |Form(form): Form<HashMap<String, String>>| {
+                seen.send(form["refresh_token"].clone()).unwrap();
+                gate.acquire().await.unwrap().forget();
+                Json(json!({
+                    "access_token": "new", "token_type": "Bearer",
+                    "refresh_token": "second", "expires_in": 3600
+                }))
+            }
+        };
+        let origin = listen(Router::new().route("/token", post(token))).await;
+        let client = Arc::new(OAuth2Client::new(unlisted(&origin)).unwrap());
+        client.set_token(expired("first")).await.unwrap();
+
+        // The caller leaves after the server has used the refresh token.
+        let caller = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.get_valid_token().await }
+        });
+        assert_eq!(requests.recv().await.as_deref(), Some("first"));
+        caller.abort();
+        caller.await.unwrap_err();
+        gate.add_permits(1);
+
+        let token = timeout(Duration::from_secs(5), client.get_valid_token()).await;
+        assert_eq!(token.expect("a prompt token").unwrap(), "new");
+        let current = client.current_token().await.unwrap();
+        assert_eq!(current.refresh_token.as_deref(), Some("second"));
+        assert!(requests.try_recv().is_err(), "one refresh is enough");
+    }
+
+    #[tokio::test]
+    async fn a_token_can_last_longer_than_the_clock() {
+        let token = async || {
+            Json(json!({
+                "access_token": "new", "token_type": "Bearer", "expires_in": u64::MAX
+            }))
+        };
+        let origin = listen(Router::new().route("/token", post(token))).await;
+        let client = OAuth2Client::new(unlisted(&origin)).unwrap();
+        client.set_token(expired("first")).await.unwrap();
+        assert_eq!(client.get_valid_token().await.unwrap(), "new");
+        assert_eq!(client.get_valid_token().await.unwrap(), "new");
+    }
+
+    #[tokio::test]
+    async fn a_token_that_the_store_refused_is_saved_before_the_next_refresh() {
+        let (stub, origin) = Stub::serve().await;
+        let store = Arc::new(OneToken::default());
+        let client = OAuth2Client::new(unlisted(&origin))
+            .unwrap()
+            .with_token_store(Arc::clone(&store) as Arc<dyn TokenStore>);
+        *store.0.lock().unwrap() = Some(expired("refresh-0"));
+        let used = || stub.last_token_request().1["refresh_token"].clone();
+        let refuse = |refuses| store.1.store(refuses, Ordering::SeqCst);
+
+        refuse(true);
+        client.refresh_access_token().await.unwrap();
+        assert_eq!(used(), "refresh-0");
+        client.refresh_access_token().await.unwrap();
+        assert_eq!(used(), "refresh-1");
+        refuse(false);
+        client.refresh_access_token().await.unwrap();
+        assert_eq!(used(), "refresh-2");
+        let stored = store.0.lock().unwrap().clone().unwrap();
+        assert_eq!(stored.refresh_token.as_deref(), Some("refresh-3"));
+
+        // A token of another holder is newer than what the store refused.
+        refuse(true);
+        client.refresh_access_token().await.unwrap();
+        *store.0.lock().unwrap() = Some(expired("other"));
+        refuse(false);
+        client.refresh_access_token().await.unwrap();
+        assert_eq!(used(), "other");
+    }
+
+    #[tokio::test]
+    async fn a_client_without_a_token_learns_what_the_server_needs() {
+        let (_stub, origin) = Stub::serve().await;
+        let oauth = Arc::new(OAuth2Client::new(unlisted(&origin)).unwrap());
+        let error = Client::new("client", "1")
+            .connect_http_with_oauth(format!("{origin}/mcp"), oauth)
+            .await
+            .unwrap_err();
+        let Error::AuthorizationFailed {
+            challenge: Some(challenge),
+            ..
+        } = error
+        else {
+            panic!("expected a challenge, got {error:?}");
+        };
+        assert_eq!(challenge.scopes, ["basic"]);
+    }
+
+    #[tokio::test]
+    async fn a_token_does_not_go_to_a_remote_host_in_clear_text() {
+        let oauth = Arc::new(OAuth2Client::new(unlisted("https://auth.example.com")).unwrap());
+        // A documentation address, where nobody answers.
+        let mut client = Client::new("client", "1");
+        let connect = client.connect_http_with_oauth("http://192.0.2.1/mcp", oauth);
+        let error = timeout(Duration::from_secs(5), connect)
+            .await
+            .expect("no request")
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidConfiguration(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_flow_ends_at_the_authorization_server_where_it_began() {
+        let (stub, origin) = Stub::serve().await;
+        let client = |issuer: &str| {
+            OAuth2Client::new(OAuth2Config {
+                issuer: Some(issuer.to_owned()),
+                ..unlisted(&origin)
+            })
+            .unwrap()
+        };
+        let flow = client("https://honest.example.com").begin_authorization();
+        let callback = grant(flow.auth_url()).parse().unwrap();
+        let error = client("https://other.example.com")
+            .exchange_code(flow, callback)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::AuthorizationFailed { .. }),
+            "{error:?}"
+        );
+        assert!(stub.0.lock().unwrap().tokens.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_client_without_an_issuer_learns_which_one_to_set() {
+        let client = OAuth2Client::new(unlisted("https://auth.example.com")).unwrap();
+        let flow = client.begin_authorization();
+        let redirect = format!("{}&iss=https://auth.example.com", grant(flow.auth_url()));
+        let callback: AuthorizationCallback = redirect.parse().unwrap();
+        assert_eq!(callback.issuer(), Some("https://auth.example.com"));
+        let error = client.exchange_code(flow, callback).await.unwrap_err();
+        assert!(matches!(error, Error::InvalidConfiguration(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_metadata_document_needs_an_https_url_with_a_path() {
+        let (stub, origin) = Stub::serve().await;
+        let changes = json!({"client_id_metadata_document_supported": true});
+        let server = stub.metadata(&origin, changes).await;
+        for document in [
+            "http://client.example.com/metadata.json",
+            "https://client.example.com",
+            "https://client.example.com/",
+            "client",
+        ] {
+            let client = ClientMetadata::new("test", REDIRECT).with_client_id(document);
+            let error = OAuth2Config::register(&server, &client, "")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidConfiguration(_)),
+                "{document}: {error:?}"
+            );
+        }
     }
 }

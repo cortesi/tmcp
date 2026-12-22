@@ -3,7 +3,7 @@
 
 use std::{
     fmt,
-    sync::{Arc, Mutex as StdMutex, PoisonError},
+    sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -157,7 +157,12 @@ pub type TokenStoreGuard = Box<dyn Send + Sync>;
 ///
 /// Before each refresh, the client takes the store's lock and loads the stored
 /// token. It saves the replacement token after the refresh, and after an
-/// authorization flow that replaces a stored token.
+/// authorization flow that replaces a stored token. After a failed save, it
+/// saves the token again before the next refresh.
+///
+/// Keep the access token, the refresh token, the expiration time (see
+/// [`OAuth2Token::system_expires_at`]), and the issuer of each token. See
+/// [`OAuth2Config`] for what else a new process needs.
 #[async_trait]
 pub trait TokenStore: Send + Sync {
     /// Excludes other refreshes of the same credential until the guard drops.
@@ -169,15 +174,46 @@ pub trait TokenStore: Send + Sync {
     async fn save(&self, previous: &OAuth2Token, token: &OAuth2Token) -> Result<(), Error>;
 }
 
-/// The shared store's token, reconciled against the cache.
-///
-/// Holds the store's refresh-exclusion guard until dropped, so it must stay
-/// alive through any refresh request and the `save` that follows it.
-struct StoreBaseline {
-    /// Refresh-exclusion guard held for the baseline's lifetime.
-    _guard: TokenStoreGuard,
-    /// The store's token at the time of the reconciliation.
+/// The token that a refresh replaces.
+struct Baseline {
+    /// Refresh exclusion of the store, held until the new token is saved.
+    _guard: Option<TokenStoreGuard>,
+    /// The token.
     token: OAuth2Token,
+    /// What the store holds, when there is a store. It is an older token after
+    /// a failed save.
+    stored: Option<OAuth2Token>,
+}
+
+/// A token that the store did not take.
+struct Unsaved {
+    /// The access token that the store held, when known. The store may have
+    /// another one by now, from another holder.
+    replaces: Option<String>,
+    /// The token to save.
+    token: OAuth2Token,
+}
+
+/// The token of a client, which outlives a caller that stops waiting for a
+/// refresh.
+struct TokenState {
+    /// Cached token stored behind a lock.
+    token: RwLock<Option<OAuth2Token>>,
+    /// Mutex serializing every token lifecycle mutation.
+    lifecycle_lock: Mutex<()>,
+    /// Monotonic notification of installed token revisions.
+    revision_tx: watch::Sender<u64>,
+    /// The token to save before the store is read again.
+    unsaved: StdMutex<Option<Unsaved>>,
+    /// The scopes that the last completed flow requested, or those of the
+    /// configuration.
+    scopes: StdMutex<Vec<String>>,
+}
+
+/// Lock a value that each holder replaces whole, so that a poisoned lock holds
+/// a valid one.
+fn lock<T>(value: &StdMutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// OAuth2 client with token caching and refresh support.
@@ -186,17 +222,10 @@ pub struct OAuth2Client {
     client: ConfiguredClient,
     /// Configuration used to build the OAuth2 client.
     config: OAuth2Config,
-    /// Cached token stored behind a lock.
-    token: RwLock<Option<OAuth2Token>>,
-    /// Mutex serializing every token lifecycle mutation.
-    lifecycle_lock: Mutex<()>,
-    /// Monotonic notification of installed token revisions.
-    token_revision_tx: watch::Sender<u64>,
+    /// The token and what belongs to it.
+    state: Arc<TokenState>,
     /// Optional shared durable store coordinating refreshes across holders.
     token_store: Option<Arc<dyn TokenStore>>,
-    /// The scopes that the last completed flow requested, or those of the
-    /// configuration.
-    scopes: StdMutex<Vec<String>>,
     /// Timeout bounding a token-endpoint request.
     request_timeout: Duration,
 }
@@ -234,14 +263,17 @@ impl OAuth2Client {
             client = client.set_auth_type(AuthType::RequestBody);
         }
 
-        let (token_revision_tx, _) = watch::channel(0);
+        let (revision_tx, _) = watch::channel(0);
         Ok(Self {
             client,
-            scopes: StdMutex::new(config.scopes.clone()),
+            state: Arc::new(TokenState {
+                token: RwLock::new(None),
+                lifecycle_lock: Mutex::new(()),
+                revision_tx,
+                unsaved: StdMutex::new(None),
+                scopes: StdMutex::new(config.scopes.clone()),
+            }),
             config,
-            token: RwLock::new(None),
-            lifecycle_lock: Mutex::new(()),
-            token_revision_tx,
             token_store: None,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
         })
@@ -278,11 +310,7 @@ impl OAuth2Client {
     /// Return the scopes that the last completed flow requested, or those of
     /// the configuration.
     pub fn scopes(&self) -> Vec<String> {
-        // The set is replaced whole, so a poisoned lock holds a valid one.
-        self.scopes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        lock(&self.state.scopes).clone()
     }
 
     /// Begin an authorization code flow with PKCE for the scopes of the
@@ -334,13 +362,26 @@ impl OAuth2Client {
     /// The callback must have the state of the flow and come from its issuer
     /// (RFC 9207). Only then does the code go to the token endpoint, or an
     /// error of the authorization server to the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfiguration`] when the callback names an
+    /// issuer and [`OAuth2Config::issuer`] is not set. See
+    /// [`AuthorizationCallback::issuer`]. A refusal is an
+    /// [`Error::AuthorizationFailed`], also for a flow that began at a client
+    /// of another issuer.
     pub async fn exchange_code(
         &self,
         flow: AuthorizationFlow,
         callback: AuthorizationCallback,
     ) -> Result<OAuth2Token, Error> {
+        if flow.issuer != self.config.issuer {
+            return Err(Error::authorization_failed(
+                "the flow began at a client of another authorization server",
+            ));
+        }
         let code = flow.code(callback)?;
-        let _lifecycle_guard = self.lifecycle_lock.lock().await;
+        let _lifecycle_guard = self.state.lifecycle_lock.lock().await;
 
         let mut request = self
             .client
@@ -356,177 +397,209 @@ impl OAuth2Client {
             .await?;
         let token = self.token(&response, None);
 
-        *self.scopes.lock().unwrap_or_else(PoisonError::into_inner) = flow.scopes;
+        *lock(&self.state.scopes) = flow.scopes;
         self.install_token_locked(token.clone()).await;
-        if let Some(store) = &self.token_store
-            && let Err(error) = replace_stored(store.as_ref(), &token).await
-        {
-            warn!("Failed to save the OAuth token to the shared store: {error}");
+        if let Some(store) = &self.token_store {
+            self.replace_stored(store.as_ref(), &token).await;
         }
         Ok(token)
     }
 
     /// Retrieve a valid access token, refreshing if necessary.
+    ///
+    /// A refresh goes on when the future drops, because the authorization
+    /// server can have replaced the refresh token already.
     pub async fn get_valid_token(&self) -> Result<String, Error> {
-        let now = Instant::now();
+        self.valid_token().await?.ok_or_else(|| self.no_token())
+    }
+
+    /// Retrieve a valid access token like [`Self::get_valid_token`], or `None`
+    /// when the client has no token at all.
+    pub(crate) async fn valid_token(&self) -> Result<Option<String>, Error> {
+        if let Some(token) = &*self.state.token.read().await
+            && token_is_fresh(token, Instant::now())
         {
-            let token_guard = self.token.read().await;
-            if let Some(token) = &*token_guard
-                && token_is_fresh(token, now)
-            {
-                return Ok(token.access_token.clone());
-            }
+            return Ok(Some(token.access_token.clone()));
         }
-
-        let _lifecycle_guard = self.lifecycle_lock.lock().await;
-
-        // Check again after obtaining the lock in case another task refreshed
-        let refresh_token_opt = {
-            let token_guard = self.token.read().await;
-            if let Some(token) = &*token_guard {
-                if token_is_fresh(token, Instant::now()) {
-                    return Ok(token.access_token.clone());
-                }
-                token.refresh_token.clone()
-            } else {
-                None
-            }
-        };
-
-        if let Some(store) = &self.token_store {
-            let baseline = self.reconcile_with_store(store).await?;
-            if token_is_fresh(&baseline.token, Instant::now()) {
-                return Ok(baseline.token.access_token.clone());
-            }
-            let token = self.refresh_and_store(store, baseline).await?;
-            return Ok(token.access_token);
-        }
-
-        if let Some(refresh_token) = refresh_token_opt {
-            let token = self.request_refreshed_token(&refresh_token).await?;
-            let access_token = token.access_token.clone();
-            self.install_token_locked(token).await;
-            Ok(access_token)
-        } else {
-            Err(Error::authorization_failed(
-                "No valid token available".to_string(),
-            ))
-        }
+        let token = self
+            .refresh_if(|token| !token_is_fresh(token, Instant::now()))
+            .await?;
+        Ok(token.map(|token| token.access_token))
     }
 
     /// Refresh the access token if the cached token still matches the caller's
-    /// token.
+    /// token. A refresh goes on when the future drops.
     pub async fn refresh_access_token_if_current(
         &self,
         current_access_token: &str,
     ) -> Result<String, Error> {
-        let _lifecycle_guard = self.lifecycle_lock.lock().await;
-        let token = self.token.read().await.clone().ok_or_else(|| {
-            Error::authorization_failed("No token available for refresh".to_string())
-        })?;
-
-        if token.access_token != current_access_token {
-            return Ok(token.access_token);
-        }
-
-        if let Some(store) = &self.token_store {
-            let baseline = self.reconcile_with_store(store).await?;
-            if baseline.token.access_token != current_access_token {
-                return Ok(baseline.token.access_token.clone());
-            }
-            let token = self.refresh_and_store(store, baseline).await?;
-            return Ok(token.access_token);
-        }
-
-        let refresh_token = token
-            .refresh_token
-            .ok_or_else(|| Error::authorization_failed("No refresh token available".to_string()))?;
-        let token = self.request_refreshed_token(&refresh_token).await?;
-        let access_token = token.access_token.clone();
-        self.install_token_locked(token).await;
-        Ok(access_token)
+        let current = current_access_token.to_owned();
+        self.refresh_if(move |token| token.access_token == current)
+            .await?
+            .map(|token| token.access_token)
+            .ok_or_else(|| self.no_token())
     }
 
-    /// Refresh the currently cached token unconditionally.
+    /// Refresh the currently cached token unconditionally. The refresh goes on
+    /// when the future drops.
     pub async fn refresh_access_token(&self) -> Result<OAuth2Token, Error> {
-        let _lifecycle_guard = self.lifecycle_lock.lock().await;
-
-        if let Some(store) = &self.token_store {
-            let baseline = self.reconcile_with_store(store).await?;
-            return self.refresh_and_store(store, baseline).await;
-        }
-
-        let refresh_token = self
-            .token
-            .read()
-            .await
-            .as_ref()
-            .and_then(|token| token.refresh_token.clone())
-            .ok_or_else(|| Error::authorization_failed("No refresh token available".to_string()))?;
-        let token = self.request_refreshed_token(&refresh_token).await?;
-        self.install_token_locked(token.clone()).await;
-        Ok(token)
+        self.refresh_if(|_| true)
+            .await?
+            .ok_or_else(|| self.no_token())
     }
 
-    /// Reconcile the cache against the shared store before a refresh.
-    ///
-    /// Locks the store, loads its token, and—when the store's access token
-    /// differs from the cached one, meaning another holder already replaced
-    /// it—installs the stored token in the cache. Returns the resulting
-    /// baseline token together with the still-held store guard, which the
-    /// caller must keep alive through any refresh request and the `save`
-    /// that follows. Clears the cache and fails, without any HTTP request,
-    /// when the store no longer holds the credential. Callers must already
-    /// hold `lifecycle_lock`.
-    async fn reconcile_with_store(
-        &self,
-        store: &Arc<dyn TokenStore>,
-    ) -> Result<StoreBaseline, Error> {
-        let guard = store.lock().await?;
-        let Some(stored) = store.load().await? else {
-            *self.token.write().await = None;
-            return Err(Error::authorization_failed(
-                "Stored OAuth credential no longer exists".to_string(),
-            ));
-        };
-        self.check_token_issuer(&stored)?;
-
-        let differs = match &*self.token.read().await {
-            Some(cached) => cached.access_token != stored.access_token,
-            None => true,
-        };
-        if differs {
-            self.install_token_locked(stored.clone()).await;
-        }
-
-        Ok(StoreBaseline {
-            _guard: guard,
-            token: stored,
+    /// Return the error of a client that has no token at all.
+    fn no_token(&self) -> Error {
+        Error::authorization_failed(if self.token_store.is_some() {
+            "The stored OAuth credential no longer exists"
+        } else {
+            "The client has no OAuth token"
         })
     }
 
-    /// Refresh from a store baseline, install the result, and save it back.
+    /// Return the current token, after a refresh when it is `stale`, or `None`
+    /// without a token.
     ///
-    /// The refresh uses `baseline`'s refresh token. A save failure is logged
-    /// and otherwise ignored: the new token is already installed and valid,
-    /// and it is up to the store owner to decide what a failed save means.
-    /// Dropping `baseline` at the end releases the store guard, so the store
-    /// stays locked for the whole request and the save.
-    async fn refresh_and_store(
+    /// The work runs on its own task until its end, also when the caller stops
+    /// waiting: once the authorization server has replaced the refresh token,
+    /// only the new one is valid.
+    async fn refresh_if(
         &self,
-        store: &Arc<dyn TokenStore>,
-        baseline: StoreBaseline,
-    ) -> Result<OAuth2Token, Error> {
-        let refresh_token =
-            baseline.token.refresh_token.clone().ok_or_else(|| {
-                Error::authorization_failed("No refresh token available".to_string())
-            })?;
-        let new_token = self.request_refreshed_token(&refresh_token).await?;
-        self.install_token_locked(new_token.clone()).await;
-        if let Err(error) = store.save(&baseline.token, &new_token).await {
-            warn!("Failed to save refreshed OAuth token to the shared store: {error}");
+        stale: impl Fn(&OAuth2Token) -> bool + Send + Sync + 'static,
+    ) -> Result<Option<OAuth2Token>, Error> {
+        let client = Self {
+            client: self.client.clone(),
+            config: self.config.clone(),
+            state: Arc::clone(&self.state),
+            token_store: self.token_store.clone(),
+            request_timeout: self.request_timeout,
+        };
+        tokio::spawn(async move { client.refresh_if_locked(stale).await })
+            .await
+            .unwrap_or_else(|error| {
+                Err(Error::InternalError(format!(
+                    "The token refresh failed: {error}"
+                )))
+            })
+    }
+
+    /// Do the work of [`Self::refresh_if`].
+    async fn refresh_if_locked(
+        &self,
+        stale: impl Fn(&OAuth2Token) -> bool,
+    ) -> Result<Option<OAuth2Token>, Error> {
+        let _lifecycle_guard = self.state.lifecycle_lock.lock().await;
+        // Another caller can have refreshed the token during the wait.
+        let cached = self.current_token().await;
+        if cached.as_ref().is_some_and(|token| !stale(token)) {
+            return Ok(cached);
         }
-        Ok(new_token)
+        let baseline = match &self.token_store {
+            Some(store) => self.reconcile_with_store(store.as_ref()).await?,
+            None => cached.map(|token| Baseline {
+                _guard: None,
+                token,
+                stored: None,
+            }),
+        };
+        let Some(baseline) = baseline else {
+            return Ok(None);
+        };
+        if !stale(&baseline.token) {
+            return Ok(Some(baseline.token));
+        }
+        let refresh_token = baseline
+            .token
+            .refresh_token
+            .as_deref()
+            .ok_or_else(|| Error::authorization_failed("No refresh token available"))?;
+        let token = self.request_refreshed_token(refresh_token).await?;
+        self.install_token_locked(token.clone()).await;
+        if let (Some(store), Some(stored)) = (&self.token_store, &baseline.stored) {
+            self.save(store.as_ref(), stored, &token).await;
+        }
+        Ok(Some(token))
+    }
+
+    /// Lock the store, and return its token as the baseline of a refresh.
+    ///
+    /// The token goes to the cache when another holder has replaced the cached
+    /// one. A token that the store did not take before is newer than the one
+    /// that it replaces, so it goes to the store first. Clears the cache and
+    /// returns `None` when the store no longer holds the credential. Callers
+    /// must already hold `lifecycle_lock`.
+    async fn reconcile_with_store(
+        &self,
+        store: &dyn TokenStore,
+    ) -> Result<Option<Baseline>, Error> {
+        let guard = store.lock().await?;
+        let Some(stored) = store.load().await? else {
+            *self.state.token.write().await = None;
+            *lock(&self.state.unsaved) = None;
+            return Ok(None);
+        };
+        self.check_token_issuer(&stored)?;
+
+        let unsaved = lock(&self.state.unsaved).take();
+        if let Some(Unsaved { replaces, token }) = unsaved
+            && replaces.is_none_or(|replaces| replaces == stored.access_token)
+        {
+            let saved = self.save(store, &stored, &token).await;
+            return Ok(Some(Baseline {
+                _guard: Some(guard),
+                stored: Some(if saved { token.clone() } else { stored }),
+                token,
+            }));
+        }
+
+        let cached = self.current_token().await;
+        if cached.is_none_or(|cached| cached.access_token != stored.access_token) {
+            self.install_token_locked(stored.clone()).await;
+        }
+        Ok(Some(Baseline {
+            _guard: Some(guard),
+            token: stored.clone(),
+            stored: Some(stored),
+        }))
+    }
+
+    /// Save `token` in place of `stored`, and return whether the store took
+    /// it. The token is installed and valid in any case, so a failure only
+    /// leaves it for the next refresh to save.
+    async fn save(
+        &self,
+        store: &dyn TokenStore,
+        stored: &OAuth2Token,
+        token: &OAuth2Token,
+    ) -> bool {
+        let saved = store.save(stored, token).await;
+        if let Err(error) = &saved {
+            warn!("Failed to save the OAuth token to the shared store: {error}");
+        }
+        *lock(&self.state.unsaved) = saved.is_err().then(|| Unsaved {
+            replaces: Some(stored.access_token.clone()),
+            token: token.clone(),
+        });
+        saved.is_ok()
+    }
+
+    /// Replace the token of `store` with the `token` of a new grant. A store
+    /// without a token has no credential to replace: its owner creates it.
+    async fn replace_stored(&self, store: &dyn TokenStore, token: &OAuth2Token) {
+        let replaced = async {
+            let _guard = store.lock().await?;
+            if let Some(stored) = store.load().await? {
+                self.save(store, &stored, token).await;
+            }
+            Ok::<_, Error>(())
+        };
+        if let Err(error) = replaced.await {
+            warn!("Failed to reach the shared store of the OAuth token: {error}");
+            *lock(&self.state.unsaved) = Some(Unsaved {
+                replaces: None,
+                token: token.clone(),
+            });
+        }
     }
 
     /// Request a replacement token without mutating the cache.
@@ -601,7 +674,8 @@ impl OAuth2Client {
                 .or(refresh_token)
                 .map(str::to_owned),
             expires_in,
-            expires_at: expires_in.map(|duration| Instant::now() + duration),
+            // A lifetime past the range of `Instant` has no end in practice.
+            expires_at: expires_in.and_then(|lifetime| Instant::now().checked_add(lifetime)),
             issuer: self.config.issuer.clone(),
         }
     }
@@ -617,7 +691,8 @@ impl OAuth2Client {
     /// [`OAuth2Token::with_issuer`].
     pub async fn set_token(&self, token: OAuth2Token) -> Result<(), Error> {
         self.check_token_issuer(&token)?;
-        let _lifecycle_guard = self.lifecycle_lock.lock().await;
+        let _lifecycle_guard = self.state.lifecycle_lock.lock().await;
+        *lock(&self.state.unsaved) = None;
         self.install_token_locked(token).await;
         Ok(())
     }
@@ -639,33 +714,23 @@ impl OAuth2Client {
 
     /// Return the currently cached token, if one is present.
     pub async fn current_token(&self) -> Option<OAuth2Token> {
-        self.token.read().await.clone()
+        self.state.token.read().await.clone()
     }
 
     /// Subscribe to monotonic notifications for installed token revisions.
     pub fn subscribe_token_revisions(&self) -> watch::Receiver<u64> {
-        self.token_revision_tx.subscribe()
+        self.state.revision_tx.subscribe()
     }
 
     /// Install one token and publish its revision while holding the token lock.
     async fn install_token_locked(&self, token: OAuth2Token) {
-        let mut current = self.token.write().await;
+        let mut current = self.state.token.write().await;
         *current = Some(token);
-        self.token_revision_tx.send_modify(|revision| {
+        self.state.revision_tx.send_modify(|revision| {
             *revision = revision
                 .checked_add(1)
                 .expect("OAuth token revision overflow");
         });
-    }
-}
-
-/// Replace the token of `store` with `token`. A store without a token has no
-/// credential to replace: its owner creates it.
-async fn replace_stored(store: &dyn TokenStore, token: &OAuth2Token) -> Result<(), Error> {
-    let _guard = store.lock().await?;
-    match store.load().await? {
-        Some(previous) => store.save(&previous, token).await,
-        None => Ok(()),
     }
 }
 
