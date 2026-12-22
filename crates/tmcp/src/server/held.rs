@@ -45,7 +45,7 @@ const RETRY_GRACE: Duration = Duration::from_secs(60);
 
 /// How long a parked handler waits when one of its asks has no deadline, and
 /// how long the state of an explicit input-required result stays valid.
-const DEFAULT_LIFETIME: Duration = Duration::from_secs(60 * 60);
+pub const DEFAULT_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
 /// The most handlers that one principal parks at once.
 const MAX_PARKED: usize = 256;
@@ -535,6 +535,11 @@ impl HeldTable {
         for held in parked.handlers.values() {
             held.close();
         }
+    }
+
+    /// Abort the handlers that still run.
+    pub fn abort(&self) {
+        self.tasks.lock().expect("held table lock").abort_all();
     }
 
     /// Wait for every handler to finish. Dropping the future aborts those

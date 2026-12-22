@@ -40,9 +40,9 @@ use crate::{
     Error, Result, ServerCtx, ServerHandler,
     context::{ClientPeer, InFlight},
     era::{self, RequestContext, Routed},
-    jsonrpc::{jsonrpc_response_in, parse_typed_notification, parse_typed_request},
+    jsonrpc::{error_response, jsonrpc_response_in, parse_typed_notification, parse_typed_request},
     legacy::{
-        session,
+        session::{self, LegacySession},
         stream::{RequestStream, withdrawal},
     },
     request_handler::{CancelSender, RequestHandler},
@@ -92,11 +92,11 @@ impl Core {
     /// Queue `response`, unless the client cancelled the request `id`.
     async fn respond(&self, id: &RequestId, response: JSONRPCResponse) {
         if self.in_flight.finish(id) {
-            info!("Server suppressing response for cancelled request: {id:?}");
+            debug!("Server suppressing response for cancelled request: {id:?}");
             return;
         }
         let message = JSONRPCMessage::Response(response);
-        info!("Server sending {}", message.summary());
+        debug!("Server sending {}", message.summary());
         self.send(message).await;
     }
 
@@ -117,7 +117,7 @@ impl Core {
     ) {
         handshakes.wait().await;
         let id = request.id.clone();
-        info!(
+        debug!(
             "Server handling request: {id:?} method: {}",
             request.request.method
         );
@@ -130,7 +130,7 @@ impl Core {
             ctx = ctx.with_request_stream(stream);
         }
         let session = self.shared.legacy.session.get();
-        let context = session.map(session::LegacySession::request_context);
+        let context = session.map(LegacySession::request_context);
         let response = match era::route(&request, context, &self.shared.versions) {
             Ok(Routed::Initialize) => {
                 let result = caught(self.initialize(&ctx, request.request)).await;
@@ -152,7 +152,7 @@ impl Core {
                 });
                 jsonrpc_response_in(era, id.clone(), result.await)
             }
-            Err(error) => jsonrpc_response_in::<()>(Era::Modern, id.clone(), Err(error)),
+            Err(error) => error_response(id.clone(), error),
         };
         self.respond(&id, response).await;
     }
@@ -175,18 +175,16 @@ impl Core {
         else {
             return Err(Error::MethodNotFound(request.method));
         };
-        let (result, session) = session::initialize(
-            self.handler.as_ref(),
-            ctx,
+        let mut session = LegacySession::negotiate(
             &self.shared.versions,
             &protocol_version,
             *capabilities,
             client_info,
-        )
-        .await?;
-        let context = session.request_context();
+        )?;
+        let ctx = ctx.with_request_context(session.request_context());
+        self.connect(&ctx).await?;
+        let result = session.describe(self.handler.as_ref(), &ctx).await?;
         state.set(session).map_err(|_| repeated())?;
-        self.connect(&ctx.with_request_context(context)).await?;
         Ok(result)
     }
 
@@ -197,6 +195,9 @@ impl Core {
         let connected = self
             .connected
             .get_or_init(|| async {
+                // The handler can keep the context, whose request then ends.
+                let ctx = &ctx.for_dispatch(None);
+                let _closing = ctx.scope.close_on_drop();
                 match caught(self.handler.on_connect(ctx, &self.remote_addr)).await {
                     Ok(()) => true,
                     Err(error) => {
@@ -229,7 +230,7 @@ impl Core {
         let ctx = self.ctx.with_extensions(extensions);
         let session = self.shared.legacy.session.get();
         match session
-            .map(session::LegacySession::request_context)
+            .map(LegacySession::request_context)
             .or_else(|| self.modern.get().cloned())
         {
             Some(context) => ctx.with_request_context(context),
@@ -294,10 +295,11 @@ struct Writer {
 }
 
 impl Writer {
-    /// Start the writer of `sink`, with the queue of its messages and the
-    /// queue of the IDs of abandoned requests.
+    /// Start the writer of `sink`, with the requests of the server, the queue
+    /// of its messages, and the queue of the IDs of abandoned requests.
     fn start(
         sink: SplitSink<Wire, JSONRPCMessage>,
+        requests: RequestHandler,
         queue: mpsc::Receiver<JSONRPCMessage>,
         abandoned: mpsc::UnboundedReceiver<RequestId>,
     ) -> Self {
@@ -307,7 +309,7 @@ impl Writer {
         let task = tokio::spawn({
             let finish = finish.clone();
             async move {
-                if let Err(error) = write(sink, queue, abandoned, finish).await {
+                if let Err(error) = write(sink, requests, queue, abandoned, finish).await {
                     error!("Error sending message to client: {error}");
                 }
                 drop(guard);
@@ -321,9 +323,43 @@ impl Writer {
     }
 }
 
+/// Send `message`, and flush it: the split sink reports a refusal only then.
+///
+/// A message that the transport refuses, because it is too large, fails alone
+/// and not the connection: an error response replaces a response, and an error
+/// answers a request of the server, which `requests` tracks.
+async fn send(
+    sink: &mut SplitSink<Wire, JSONRPCMessage>,
+    requests: &RequestHandler,
+    message: JSONRPCMessage,
+) -> Result<()> {
+    let refusal = match &message {
+        JSONRPCMessage::Response(JSONRPCResponse::Result(response)) => {
+            Some((response.id.clone(), true))
+        }
+        JSONRPCMessage::Request(request) => Some((request.id.clone(), false)),
+        _ => None,
+    };
+    let error = match sink.send(message).await {
+        Err(error @ Error::InvalidMessageFormat { .. }) => error,
+        outcome => return outcome,
+    };
+    error!("A message was not sent: {error}");
+    let Some((id, is_response)) = refusal else {
+        return Ok(());
+    };
+    let response = error_response(id, error);
+    if is_response {
+        return sink.send(JSONRPCMessage::Response(response)).await;
+    }
+    requests.handle_response(response).await;
+    Ok(())
+}
+
 /// Write the queued messages until `finish`, and then those that are left.
 async fn write(
     mut sink: SplitSink<Wire, JSONRPCMessage>,
+    requests: RequestHandler,
     mut queue: mpsc::Receiver<JSONRPCMessage>,
     mut abandoned: mpsc::UnboundedReceiver<RequestId>,
     finish: CancellationToken,
@@ -334,17 +370,17 @@ async fn write(
             Some(id) = abandoned.recv() => {
                 // The request goes out before its cancellation.
                 while let Ok(message) = queue.try_recv() {
-                    sink.feed(message).await?;
+                    send(&mut sink, &requests, message).await?;
                 }
                 sink.send(withdrawal(id)).await?;
             }
-            Some(message) = queue.recv() => sink.send(message).await?,
+            Some(message) = queue.recv() => send(&mut sink, &requests, message).await?,
             () = finish.cancelled() => break,
         }
     }
     queue.close();
     while let Some(message) = queue.recv().await {
-        sink.feed(message).await?;
+        send(&mut sink, &requests, message).await?;
     }
     sink.close().await
 }
@@ -426,10 +462,10 @@ impl Connection {
         let (sink, incoming) = transport.framed()?.split();
         let (queue, queued) = mpsc::channel(WRITE_QUEUE);
         let (abandoned_tx, abandoned) = mpsc::unbounded_channel();
-        let writer = Writer::start(sink, queued, abandoned);
+        let requests = outbound_requests(queue.clone(), abandoned_tx);
+        let writer = Writer::start(sink, requests.clone(), queued, abandoned);
         let outlet = Outlet::Connection(queue.clone());
         let shared = Shared::new(server, Audience::Connection(outlet.clone()));
-        let requests = outbound_requests(queue.clone(), abandoned_tx);
         let peer = ClientPeer::Remote {
             requests: requests.clone(),
         };
@@ -536,11 +572,7 @@ impl Connection {
         // cancel it.
         let Some(cancel) = core.in_flight.begin(&request.id) else {
             let error = Error::InvalidRequest("a request with this ID is in progress".to_owned());
-            self.send(jsonrpc_response_in::<()>(
-                Era::Modern,
-                request.id,
-                Err(error),
-            ));
+            self.send(error_response(request.id, error));
             return;
         };
         if request.request.method == "initialize" {
@@ -621,6 +653,7 @@ impl Connection {
             () = overdue.clone() => warn!("Aborting the handlers of a stopped server"),
         }
         tasks.abort_all();
+        shared.held.abort();
         callback_task.abort();
         core.shut_down().await;
 

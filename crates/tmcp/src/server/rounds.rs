@@ -4,10 +4,10 @@
 use futures::future::try_join_all;
 use serde_json::Value;
 
-use super::dispatch::check_input_requests;
+use super::{dispatch::check_input_requests, held::DEFAULT_LIFETIME};
 use crate::{
     Error, Result, ServerCtx, ServerHandler,
-    schema::{ClientRequest, InputRequest, InputResponses},
+    schema::{ClientRequest, InputRequest, InputResponses, ServerRequest},
 };
 
 /// The most rounds of client input that one request runs.
@@ -38,16 +38,14 @@ pub async fn run<H: ServerHandler + ?Sized>(
         rounds += 1;
         check_input_requests(&input)?;
         let asks = input.input_requests.iter().map(|(key, ask)| async move {
-            let answer = match ask {
-                InputRequest::Elicit(params) => {
-                    serde_json::to_value(ctx.elicit((**params).clone()).await?)
-                }
-                InputRequest::CreateMessage(params) => {
-                    serde_json::to_value(ctx.create_message((**params).clone()).await?)
-                }
-                InputRequest::ListRoots(_) => serde_json::to_value(ctx.list_roots().await?),
-            }?;
-            Ok::<_, Error>((key.clone(), answer))
+            let request = match ask {
+                InputRequest::Elicit(params) => ServerRequest::Elicit(params.clone()),
+                InputRequest::CreateMessage(params) => ServerRequest::CreateMessage(params.clone()),
+                InputRequest::ListRoots(_) => ServerRequest::list_roots(),
+            };
+            // The client has the time that a modern client has for a retry.
+            let answer = ctx.request_with_timeout::<Value>(request, Some(DEFAULT_LIFETIME));
+            Ok::<_, Error>((key.clone(), answer.await?))
         });
         let answers = try_join_all(asks).await?;
         round = ctx.with_input(

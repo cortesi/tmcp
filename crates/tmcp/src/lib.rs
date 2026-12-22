@@ -74,8 +74,6 @@
 //! Use the trait directly when you need:
 //! - **Custom initialization**: Validate clients, negotiate capabilities, or
 //!   reject connections
-//! - **Per-connection state**: Access to `ServerCtx` in all methods for
-//!   client-specific data
 //! - **Prompts or uncommon protocol hooks**: Full access to MCP features beyond
 //!   tools and resources
 //! - **Fine-grained error handling**: Custom error responses and logging

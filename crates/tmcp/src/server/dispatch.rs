@@ -33,7 +33,7 @@ use crate::{
     custom,
     era::{RequestContext, accepts_input_required},
     jsonrpc::{jsonrpc_response_in, params_object, parse_typed_request, result_object},
-    legacy::session::{self, LegacyState},
+    legacy::session::{self, LegacySession, LegacyState},
     request_handler::{RequestHandler, request_body},
     schema::{legacy::project_legacy_result, *},
     tasks::missing_tasks_extension,
@@ -149,15 +149,19 @@ impl Shared {
                 .expect("the header parameter cache is not poisoned")
                 .clear();
         }
-        match &self.audience {
-            Audience::Host(outlet) => return outlet.try_send(notification.clone()),
-            Audience::Connection(outlet) if self.legacy.admits(notification) => {
-                outlet.try_send(notification.clone())?;
-            }
-            Audience::Connection(_) | Audience::Endpoint => {}
-        }
         self.hub.publish(notification);
-        Ok(())
+        self.notify_legacy(notification)
+    }
+
+    /// Send a notification to a host, or to a legacy client that admits it.
+    pub fn notify_legacy(&self, notification: &ServerNotification) -> Result<()> {
+        match &self.audience {
+            Audience::Host(outlet) => outlet.try_send(notification.clone()),
+            Audience::Connection(outlet) if self.legacy.admits(notification) => {
+                outlet.try_send(notification.clone())
+            }
+            Audience::Connection(_) | Audience::Endpoint => Ok(()),
+        }
     }
 
     /// Return whether the client receives a log message of `level` for the
@@ -321,16 +325,12 @@ async fn framework_request<H: ServerHandler + ?Sized>(
             ..
         } => {
             let versions = &shared.versions;
-            session::initialize(
-                handler,
-                ctx,
-                versions,
-                &protocol_version,
-                *capabilities,
-                client_info,
-            )
-            .await
-            .and_then(|(result, _)| Ok(serde_json::to_value(result)?))
+            let mut session =
+                LegacySession::negotiate(versions, &protocol_version, *capabilities, client_info)?;
+            let ctx = ctx.with_request_context(session.request_context());
+            Ok(serde_json::to_value(
+                session.describe(handler, &ctx).await?,
+            )?)
         }
         ClientRequest::Subscribe { uri, .. } => {
             session::follow(handler, ctx, shared, uri, true).await?;
@@ -433,16 +433,17 @@ fn check_leaving_input(ctx: &ServerCtx, input: &InputRequiredResult) -> Result<(
     ctx.require_client_capability(&input.required_capabilities())
 }
 
-/// Check that an input-required result asks for something.
+/// Check that an input-required result asks for something, or has a state. A
+/// result with only a state asks the client to try again later.
 ///
 /// # Errors
 ///
-/// Returns an internal error for a result without a request: no retry could
-/// bring the handler further.
+/// Returns an internal error for an empty result: no retry could bring the
+/// handler further.
 pub fn check_input_requests(input: &InputRequiredResult) -> Result<()> {
-    if input.input_requests.is_empty() {
+    if input.input_requests.is_empty() && input.request_state.is_none() {
         return Err(Error::InternalError(
-            "an input-required result asks for no input".to_owned(),
+            "an input-required result has no input request and no state".to_owned(),
         ));
     }
     Ok(())

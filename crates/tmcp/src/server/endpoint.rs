@@ -181,6 +181,9 @@ impl ModernEndpoint {
             .handler
             .get_or_try_init(|| async {
                 let handler = self.server.create_handler();
+                // The handler can keep the context, whose request then ends.
+                let ctx = ctx.for_dispatch(None);
+                let _closing = ctx.scope.close_on_drop();
                 handler.on_connect(&ctx, REMOTE_ADDR).await?;
                 Ok::<_, Error>(handler)
             })

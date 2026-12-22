@@ -79,7 +79,7 @@ trait Accept: Send + Sync + 'static {
     /// The stream of an accepted connection.
     type Stream: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static;
 
-    /// Accept the next connection, and name its peer for the log.
+    /// Accept the next connection, and return the address of its peer.
     fn next(&self) -> impl Future<Output = io::Result<(Self::Stream, String)>> + Send;
 }
 
@@ -128,7 +128,8 @@ where
     S: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
 {
     info!("New connection from {peer}");
-    match server.serve(Box::new(StreamTransport::new(stream))).await {
+    let transport = StreamTransport::new(stream).with_remote_addr(&peer);
+    match server.serve(Box::new(transport)).await {
         Ok(()) => info!("Connection from {peer} closed"),
         Err(error) => error!("Error handling connection from {peer}: {error}"),
     }
