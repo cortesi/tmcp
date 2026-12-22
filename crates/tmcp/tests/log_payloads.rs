@@ -39,7 +39,7 @@ mod tests {
     #[async_trait]
     impl ServerHandler for EchoServer {
         async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
-            Ok(ServerDescription::new("echo-server"))
+            Ok(ServerDescription::new("echo-server").with_tools())
         }
 
         async fn call_tool(

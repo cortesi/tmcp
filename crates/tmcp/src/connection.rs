@@ -136,17 +136,19 @@ pub trait ClientHandler: Send + Sync {
 
 /// Handler trait for implementing MCP servers.
 ///
-/// This trait defines how a server responds to client requests. Each client
-/// connection gets its own handler instance, created by the factory function
-/// passed to [`crate::Server::new`].
+/// This trait defines how a server responds to client requests. The factory
+/// passed to [`crate::Server::new`] creates one handler for each stdio, stream,
+/// TCP, or Unix connection, and for each legacy HTTP session. All modern HTTP
+/// requests of a server share one handler, so do not keep the state of a client
+/// in it: key such state by the
+/// [`RequestPrincipal`](crate::RequestPrincipal) in [`ServerCtx::extensions`].
 ///
 /// # Default Behavior Philosophy
 ///
 /// Methods follow a consistent default behavior pattern based on their purpose:
 ///
-/// **Listing methods** return empty results by default. This means a minimal
-/// server implementation automatically advertises no capabilities until you
-/// override these:
+/// **Listing methods** return empty lists by default. Overriding one does not
+/// advertise it: declare the capability in [`describe`](Self::describe).
 /// - [`list_tools`](Self::list_tools) → empty tool list
 /// - [`list_resources`](Self::list_resources) → empty resource list
 /// - [`list_prompts`](Self::list_prompts) → empty prompt list
@@ -156,7 +158,7 @@ pub trait ClientHandler: Send + Sync {
 /// failure:
 /// - [`call_tool`](Self::call_tool) → `Error::ToolNotFound`
 /// - [`read_resource`](Self::read_resource) → `Error::ResourceNotFound`
-/// - [`get_prompt`](Self::get_prompt) → handler error
+/// - [`get_prompt`](Self::get_prompt) → `Error::PromptNotFound`
 ///
 /// **Lifecycle methods** are no-ops by default, allowing you to hook into
 /// events only when needed:
@@ -176,20 +178,28 @@ pub trait ClientHandler: Send + Sync {
 /// implementation automatically. Use this trait directly when you need:
 /// - A custom [`describe`](Self::describe) (capabilities that depend on the
 ///   server's state)
-/// - Per-connection state beyond what the macro provides
 /// - Resources, prompts, or other MCP features beyond tools
 /// - Fine-grained control over error handling
 #[async_trait]
 pub trait ServerHandler: Send + Sync {
-    /// Called once for each handler, before its first request.
+    /// Called once for each handler, before its first request and before
+    /// [`Self::describe`].
     ///
     /// The context is that of the first modern request, or of the legacy
     /// `initialize` handshake, so it gives the version, the capabilities, and
-    /// the identity of the client. The request waits for this method: an
-    /// error answers it, and then closes the connection.
+    /// the identity of the client: [`ServerCtx::request_context`] and
+    /// [`ServerCtx::client_capabilities`] are always `Some` here. The request
+    /// waits for this method: an error answers it, and then closes the
+    /// connection.
+    ///
+    /// A server can keep a clone of the context for later notifications to the
+    /// client. The progress and the log messages of the request end with this
+    /// method; [`LegacyCtx::notify`](crate::legacy::LegacyCtx::notify) sends
+    /// them later.
     ///
     /// In the legacy era, the method may send requests to the client, but some
-    /// clients refuse them until the handshake is over. React to
+    /// clients refuse them until the handshake is over, and notifications go
+    /// out only after it. React to
     /// [`ClientNotification::Initialized`](schema::ClientNotification) in
     /// [`Self::notification`] to ask later. A modern client gets input requests
     /// only from `tools/call`, `prompts/get`, and `resources/read`.
@@ -198,8 +208,10 @@ pub trait ServerHandler: Send + Sync {
     /// first request of any client. An error then answers that request, and the
     /// next request creates another handler.
     ///
-    /// `remote_addr` is the address of the client: "stdio" for a stdio
-    /// connection, and "http" for the shared HTTP handler.
+    /// `remote_addr` is the address of a TCP client, the path of the socket
+    /// for a Unix one, "stdio" for a stdio connection, "http" for the shared
+    /// HTTP handler, an address that starts with "http:" for a legacy HTTP
+    /// session, and "unknown" for a stream that the caller passes in.
     async fn on_connect(&self, _context: &ServerCtx, _remote_addr: &str) -> Result<()> {
         Ok(())
     }
@@ -212,6 +224,10 @@ pub trait ServerHandler: Send + Sync {
 
     /// Describe the server: its software, its capabilities, and its
     /// instructions.
+    ///
+    /// A modern request for a feature that the capabilities leave out, such
+    /// as `prompts/list` without prompts, gets [`Error::MethodNotFound`], and
+    /// does not reach the handler.
     ///
     /// The framework answers `server/discover` and the legacy `initialize`
     /// handshake from the description, and sets its protocol versions. The

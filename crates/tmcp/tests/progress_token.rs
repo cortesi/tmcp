@@ -200,7 +200,9 @@ impl MetaEcho {
 #[async_trait]
 impl ServerHandler for MetaEcho {
     async fn describe(&self, _ctx: &ServerCtx) -> Result<schema::ServerDescription> {
-        Ok(schema::ServerDescription::new("meta-echo"))
+        Ok(schema::ServerDescription::new("meta-echo")
+            .with_tools()
+            .with_resources())
     }
 
     async fn list_tools(

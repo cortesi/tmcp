@@ -33,7 +33,6 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
-use tracing::error;
 
 use crate::{
     Error, Result, ServerHandler,
@@ -44,7 +43,7 @@ use crate::{
 /// Fan-out delivering a server notification to every active session.
 pub type NotificationFanout = Box<dyn Fn(&ServerNotification) + Send + Sync>;
 
-/// Factory invoked once per connection to create its handler.
+/// Creates the handler of a connection or an endpoint.
 type HandlerFactory = Arc<dyn Fn() -> Arc<dyn ServerHandler> + Send + Sync>;
 
 /// MCP Server implementation
@@ -66,9 +65,9 @@ pub struct Server {
 impl Server {
     /// Create a new server with a handler factory.
     ///
-    /// The factory function is called once for each incoming connection,
-    /// allowing each connection to have its own handler instance with
-    /// independent state.
+    /// The factory makes one handler for each stdio, stream, TCP, or Unix
+    /// connection and for each legacy HTTP session. All modern HTTP requests
+    /// share one handler.
     ///
     /// Server capabilities are specified by returning them from the handler's
     /// [`ServerHandler::describe`] method. This makes the handler the single
@@ -220,9 +219,12 @@ impl Server {
     }
 }
 
-/// Handle for controlling a running MCP server instance
+/// A handle on a running server: one connection over a stream, or an HTTP
+/// server with all of its clients.
 ///
-/// Dropping the handle stops the server.
+/// Dropping the handle stops the server, and [`Self::stop`] ends its
+/// connections. A [`ListenerHandle`] does the opposite: its listener goes on
+/// when the handle drops, and a stop leaves the open connections.
 pub struct ServerHandle {
     /// Join handle for the server task.
     handle: JoinHandle<()>,
@@ -253,11 +255,8 @@ impl ServerHandle {
         let shared = connection.shared();
         let shutdown_token = CancellationToken::new();
         let task = tokio::spawn(connection.run(shutdown_token.clone()));
-        let fanout: NotificationFanout = Box::new(move |notification| {
-            if let Err(error) = shared.announce(notification) {
-                error!("Failed to send server notification {notification:?}: {error}");
-            }
-        });
+        let fanout: NotificationFanout =
+            Box::new(move |notification| shared.broadcast(notification));
         Ok(Self::listener(task, shutdown_token, fanout))
     }
 

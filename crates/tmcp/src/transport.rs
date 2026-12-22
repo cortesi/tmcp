@@ -53,9 +53,9 @@ pub trait Transport: Send + Sync {
     /// Get a framed stream for reading/writing JSON-RPC messages
     fn framed(self: Box<Self>) -> Result<Box<dyn TransportStream>>;
 
-    /// Get the remote address for this transport
-    /// Returns "stdio" for stdio connections, or the actual address for network
-    /// connections
+    /// Return the address of the peer: "stdio" for a stdio connection, the
+    /// address of a network connection, and "unknown" for a stream without
+    /// one.
     fn remote_addr(&self) -> String {
         "unknown".to_string()
     }
@@ -253,6 +253,8 @@ impl TcpClientTransport {
 pub struct StreamTransport<S> {
     /// Underlying stream used for framed JSON-RPC I/O.
     stream: Option<S>,
+    /// The address of the peer, when it is known.
+    remote_addr: Option<String>,
 }
 
 impl<S> StreamTransport<S> {
@@ -260,7 +262,14 @@ impl<S> StreamTransport<S> {
     pub fn new(stream: S) -> Self {
         Self {
             stream: Some(stream),
+            remote_addr: None,
         }
+    }
+
+    /// Set the address of the peer.
+    pub fn with_remote_addr(mut self, remote_addr: impl Into<String>) -> Self {
+        self.remote_addr = Some(remote_addr.into());
+        self
     }
 }
 
@@ -296,6 +305,12 @@ where
     fn framed(self: Box<Self>) -> Result<Box<dyn TransportStream>> {
         let stream = self.stream.ok_or(Error::ConnectionClosed)?;
         Ok(Box::new(FramedTransport::new(stream)))
+    }
+
+    fn remote_addr(&self) -> String {
+        self.remote_addr
+            .clone()
+            .unwrap_or_else(|| "unknown".to_owned())
     }
 }
 

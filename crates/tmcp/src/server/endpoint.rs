@@ -109,9 +109,7 @@ impl ModernEndpoint {
     /// Send a server-wide notification to the subscriptions that asked for
     /// its kind.
     pub fn notify(&self, notification: &ServerNotification) {
-        if let Err(error) = self.shared.announce(notification) {
-            error!("Failed to send server notification: {error}");
-        }
+        self.shared.broadcast(notification);
     }
 
     /// Serve one modern request.
@@ -181,6 +179,9 @@ impl ModernEndpoint {
             .handler
             .get_or_try_init(|| async {
                 let handler = self.server.create_handler();
+                // The handler can keep the context, whose request then ends.
+                let ctx = ctx.for_dispatch(None);
+                let _closing = ctx.scope.close_on_drop();
                 handler.on_connect(&ctx, REMOTE_ADDR).await?;
                 Ok::<_, Error>(handler)
             })

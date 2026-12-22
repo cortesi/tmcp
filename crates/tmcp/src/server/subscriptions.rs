@@ -135,6 +135,65 @@ fn change_meta(notification: &mut ServerNotification) -> Option<&mut Option<Map<
     }
 }
 
+/// The changes that wait for a slow client.
+///
+/// A newer change replaces a queued one of the same thing, so the queue is
+/// bounded.
+#[derive(Default)]
+pub struct ChangeQueue {
+    /// The notifications, in order.
+    waiting: Mutex<VecDeque<ServerNotification>>,
+    /// Wakes the task that sends them.
+    ready: Notify,
+}
+
+impl ChangeQueue {
+    /// Return whether `notification` tells of a change, and can wait here.
+    pub fn takes(notification: &ServerNotification) -> bool {
+        replaces(notification, notification)
+    }
+
+    /// Queue `notification`. Past [`MAX_RESOURCE_UPDATES`], an update of a
+    /// resource names the URI that `followed` returns for it.
+    pub fn push(
+        &self,
+        mut notification: ServerNotification,
+        followed: impl FnOnce(&str) -> Option<String>,
+    ) {
+        let mut waiting = self.waiting.lock().expect("change queue lock");
+        if let ServerNotification::ResourceUpdated { uri, .. } = &mut notification
+            && waiting.len() >= MAX_RESOURCE_UPDATES
+            && let Some(followed) = followed(uri)
+        {
+            *uri = followed;
+        }
+        match waiting
+            .iter_mut()
+            .find(|queued| replaces(&notification, queued))
+        {
+            Some(queued) => *queued = notification,
+            None => waiting.push_back(notification),
+        }
+        drop(waiting);
+        self.ready.notify_one();
+    }
+
+    /// Take the next notification, if one waits.
+    pub fn pop(&self) -> Option<ServerNotification> {
+        self.waiting.lock().expect("change queue lock").pop_front()
+    }
+
+    /// Wait for the next notification.
+    pub async fn next(&self) -> ServerNotification {
+        loop {
+            if let Some(notification) = self.pop() {
+                return notification;
+            }
+            self.ready.notified().await;
+        }
+    }
+}
+
 /// One open subscription.
 pub struct Entry {
     /// The ID of the listen request, which tags each notification.
@@ -142,9 +201,7 @@ pub struct Entry {
     /// The notification types that the server agreed to send.
     filter: SubscriptionFilter,
     /// The notifications that wait for the client.
-    queue: Mutex<VecDeque<ServerNotification>>,
-    /// Wakes the listen request.
-    ready: Notify,
+    queue: ChangeQueue,
 }
 
 impl Entry {
@@ -158,37 +215,8 @@ impl Entry {
             meta.get_or_insert_with(Map::new)
                 .extend(subscription_meta(&self.id));
         }
-        let mut queue = self.queue.lock().expect("subscription queue lock");
-        if let ServerNotification::ResourceUpdated { uri, .. } = &mut notification
-            && queue.len() >= MAX_RESOURCE_UPDATES
-            && let Some(followed) = followed_uri(&self.filter, uri)
-        {
-            uri.clone_from(followed);
-        }
-        match queue
-            .iter_mut()
-            .find(|queued| replaces(&notification, queued))
-        {
-            Some(queued) => *queued = notification,
-            None => queue.push_back(notification),
-        }
-        drop(queue);
-        self.ready.notify_one();
-    }
-
-    /// Wait for the next notification.
-    async fn next(&self) -> ServerNotification {
-        loop {
-            let next = self
-                .queue
-                .lock()
-                .expect("subscription queue lock")
-                .pop_front();
-            if let Some(notification) = next {
-                return notification;
-            }
-            self.ready.notified().await;
-        }
+        self.queue
+            .push(notification, |uri| followed_uri(&self.filter, uri).cloned());
     }
 }
 
@@ -211,9 +239,9 @@ impl SubscriptionHub {
         let entry = Arc::new(Entry {
             id,
             filter,
-            queue: Mutex::new(VecDeque::from([acknowledgment])),
-            ready: Notify::new(),
+            queue: ChangeQueue::default(),
         });
+        entry.queue.push(acknowledgment, |_| None);
         let mut entries = self.entries.lock().expect("subscription hub lock");
         entries.0 += 1;
         let key = entries.0;
@@ -318,7 +346,7 @@ pub async fn listen<H: ServerHandler + ?Sized>(
     let outlet = &ctx.scope.outlet;
     let sent = async {
         loop {
-            outlet.send(subscription.entry.next().await).await?;
+            outlet.send(subscription.entry.queue.next().await).await?;
         }
     };
     let ended = tokio::select! {
@@ -397,14 +425,15 @@ mod tests {
         hub.publish(&change);
         hub.publish(&ServerNotification::prompt_list_changed());
         assert!(matches!(
-            subscription.entry.next().await,
+            subscription.entry.queue.next().await,
             ServerNotification::SubscriptionsAcknowledged { .. }
         ));
-        let ServerNotification::ToolListChanged { _meta } = subscription.entry.next().await else {
+        let ServerNotification::ToolListChanged { _meta } = subscription.entry.queue.next().await
+        else {
             panic!("not a list change")
         };
         assert_eq!(_meta, Some(subscription_meta(&RequestId::Number(4))));
-        assert!(subscription.entry.queue.lock().unwrap().is_empty());
+        assert!(subscription.entry.queue.pop().is_none());
     }
 
     #[test]
@@ -419,7 +448,7 @@ mod tests {
                 "file:///dir/{number}"
             )));
         }
-        let queue = subscription.entry.queue.lock().unwrap();
+        let queue = subscription.entry.queue.waiting.lock().unwrap();
         assert_eq!(queue.len(), MAX_RESOURCE_UPDATES + 1);
         assert!(matches!(
             queue.back(),

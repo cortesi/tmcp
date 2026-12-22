@@ -61,7 +61,9 @@ mod tests {
         }
 
         async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
-            Ok(ServerDescription::new("lifecycle_test_server").with_version("1.0.0"))
+            Ok(ServerDescription::new("lifecycle_test_server")
+                .with_version("1.0.0")
+                .with_tools())
         }
     }
 

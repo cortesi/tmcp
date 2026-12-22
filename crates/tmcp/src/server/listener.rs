@@ -6,7 +6,13 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
-use std::{future::Future, io, net::SocketAddr};
+use std::{
+    future::Future,
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
@@ -14,23 +20,64 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream, ToSocketAddrs},
     task::JoinHandle,
+    time::sleep,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
-use super::Server;
-use crate::{Error, Result, transport::StreamTransport};
+use super::{Server, connection::Connection, dispatch::Shared};
+use crate::{Error, Result, schema::ServerNotification, transport::StreamTransport};
+
+/// How long a listener waits after a failure to accept, such as too many open
+/// files, which the next attempt would meet again.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+/// The open connections of a listener.
+#[derive(Clone, Default)]
+struct Connections(Arc<Mutex<Vec<Weak<Shared>>>>);
+
+impl Connections {
+    /// Return the state of each open connection, and forget the others.
+    fn open(&self) -> Vec<Arc<Shared>> {
+        let mut open = Vec::new();
+        self.0
+            .lock()
+            .expect("listener connections lock")
+            .retain(|connection| {
+                let shared = connection.upgrade();
+                let shared = shared.filter(|shared| !shared.closed.is_cancelled());
+                let is_open = shared.is_some();
+                open.extend(shared);
+                is_open
+            });
+        open
+    }
+
+    /// Add a connection, and forget those that have ended.
+    fn add(&self, shared: &Arc<Shared>) {
+        self.open();
+        let mut connections = self.0.lock().expect("listener connections lock");
+        connections.push(Arc::downgrade(shared));
+    }
+}
 
 /// A handle on a listener that serves each connection that it accepts, from
 /// [`Server::serve_tcp`] or `Server::serve_unix`.
 ///
 /// `A` is the address of the listener: a socket address, or the path of a
-/// socket file. The listener goes on when the handle drops.
+/// socket file.
+///
+/// Dropping the handle detaches the listener, which goes on, and
+/// [`Self::stop`] leaves the open connections. A
+/// [`ServerHandle`](crate::ServerHandle) does the opposite: dropping it stops
+/// the server, and a stop ends its connections.
 pub struct ListenerHandle<A> {
     /// The task that accepts connections.
     task: JoinHandle<()>,
     /// Stops the task.
     stop: CancellationToken,
+    /// The connections that are open.
+    connections: Connections,
     /// The address that the listener is bound to.
     pub bound_addr: A,
 }
@@ -41,6 +88,8 @@ impl<A> ListenerHandle<A> {
     fn start(server: Server, bound_addr: A, listener: impl Accept) -> Self {
         let stop = CancellationToken::new();
         let stopped = stop.clone();
+        let connections = Connections::default();
+        let accepted_connections = connections.clone();
         let task = tokio::spawn(async move {
             loop {
                 let accepted = tokio::select! {
@@ -49,16 +98,34 @@ impl<A> ListenerHandle<A> {
                 };
                 match accepted {
                     Ok((stream, peer)) => {
-                        tokio::spawn(serve_connection(server.clone(), stream, peer));
+                        let connections = accepted_connections.clone();
+                        tokio::spawn(serve_connection(server.clone(), stream, peer, connections));
                     }
-                    Err(error) => error!("Failed to accept connection: {error}"),
+                    Err(error) => {
+                        error!("Failed to accept connection: {error}");
+                        tokio::select! {
+                            () = stopped.cancelled() => return,
+                            () = sleep(ACCEPT_RETRY) => {}
+                        }
+                    }
                 }
             }
         });
         Self {
             task,
             stop,
+            connections,
             bound_addr,
+        }
+    }
+
+    /// Send a server notification to the clients of the open connections.
+    ///
+    /// A legacy client receives the kinds that the server's capabilities
+    /// announce, and a modern client those that its subscriptions ask for.
+    pub fn send_server_notification(&self, notification: &ServerNotification) {
+        for connection in self.connections.open() {
+            connection.broadcast(notification);
         }
     }
 
@@ -79,7 +146,7 @@ trait Accept: Send + Sync + 'static {
     /// The stream of an accepted connection.
     type Stream: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static;
 
-    /// Accept the next connection, and name its peer for the log.
+    /// Accept the next connection, and return the address of its peer.
     fn next(&self) -> impl Future<Output = io::Result<(Self::Stream, String)>> + Send;
 }
 
@@ -123,13 +190,18 @@ impl Drop for SocketFile {
 }
 
 /// Serve one accepted connection.
-async fn serve_connection<S>(server: Server, stream: S, peer: String)
+async fn serve_connection<S>(server: Server, stream: S, peer: String, connections: Connections)
 where
     S: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
 {
     info!("New connection from {peer}");
-    match server.serve(Box::new(StreamTransport::new(stream))).await {
-        Ok(()) => info!("Connection from {peer} closed"),
+    let transport = StreamTransport::new(stream).with_remote_addr(&peer);
+    match Connection::open(&server, Box::new(transport)).await {
+        Ok(connection) => {
+            connections.add(&connection.shared());
+            connection.run(CancellationToken::new()).await;
+            info!("Connection from {peer} closed");
+        }
         Err(error) => error!("Error handling connection from {peer}: {error}"),
     }
 }
@@ -155,4 +227,50 @@ pub async fn serve_unix(server: Server, path: &Path) -> Result<ListenerHandle<Pa
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     info!("MCP server listening on {}", path.display());
     Ok(ListenerHandle::start(server, path.to_path_buf(), file))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::Error as IoError,
+        sync::atomic::{AtomicU32, Ordering},
+    };
+
+    use async_trait::async_trait;
+    use tokio::io::DuplexStream;
+
+    use super::*;
+    use crate::{ServerCtx, ServerHandler, schema::ServerDescription};
+
+    /// A listener that cannot accept a connection, and counts the attempts.
+    struct Exhausted(Arc<AtomicU32>);
+
+    impl Accept for Exhausted {
+        type Stream = DuplexStream;
+
+        async fn next(&self) -> io::Result<(DuplexStream, String)> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(IoError::other("too many open files"))
+        }
+    }
+
+    /// A server without features.
+    struct Bare;
+
+    #[async_trait]
+    impl ServerHandler for Bare {
+        async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("bare"))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listener_waits_after_a_failure_to_accept() {
+        let attempts = Arc::new(AtomicU32::new(0));
+        let listener = Exhausted(Arc::clone(&attempts));
+        let handle = ListenerHandle::start(Server::new(|| Bare), (), listener);
+        sleep(ACCEPT_RETRY * 10).await;
+        handle.stop().await.expect("stop");
+        assert!((9..=11).contains(&attempts.load(Ordering::Relaxed)));
+    }
 }

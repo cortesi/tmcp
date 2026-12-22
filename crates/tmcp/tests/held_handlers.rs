@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests {
     use std::{
+        future::pending,
         sync::{Arc, Mutex},
         time::Duration,
     };
@@ -22,6 +23,7 @@ mod tests {
     };
     use tokio::{
         sync::mpsc,
+        task::yield_now,
         time::{sleep, timeout},
     };
     use tokio_util::sync::CancellationToken;
@@ -101,6 +103,11 @@ mod tests {
                     outcome(ctx.elicit(form()).await)
                 }
                 "ask_forever" => outcome(ctx.elicit_with_timeout(form(), Duration::ZERO).await),
+                "ask_large" => {
+                    let message = "x".repeat(65 * 1024 * 1024);
+                    let form = ElicitRequestParams::form(message, ElicitSchema::new());
+                    outcome(ctx.elicit(form).await)
+                }
                 "ask_long" => outcome(
                     ctx.elicit_with_timeout(form(), Duration::from_secs(50 * 60))
                         .await,
@@ -125,6 +132,10 @@ mod tests {
                             .with_state(&"step")?
                             .into());
                     }
+                },
+                "state_only" => match ctx.input_state::<String>()? {
+                    Some(state) => state,
+                    None => return Err(InputRequiredResult::new().with_state(&"later")?.into()),
                 },
                 "empty" => return Err(InputRequiredResult::new().into()),
                 other => return Err(Error::ToolNotFound(other.to_owned())),
@@ -315,6 +326,112 @@ mod tests {
             .remove("requestState");
         conn.send(&stateless).await;
         assert_eq!(conn.recv().await["result"]["content"][0]["text"], "Accept");
+    }
+
+    #[tokio::test]
+    async fn a_result_with_only_a_state_asks_for_a_retry() {
+        let (server, _events) = Waiting::new();
+        let mut conn = server.connect().await;
+        let later = ask(&mut conn, 1, "state_only").await;
+        assert!(later["result"]["inputRequests"].is_null(), "{later}");
+        conn.send(&retry(2, "state_only", &later, false)).await;
+        assert_eq!(conn.recv().await["result"]["content"][0]["text"], "later");
+    }
+
+    /// Return a legacy call of the tool `name`.
+    fn legacy_call(id: i64, name: &str) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name}})
+    }
+
+    /// Run the legacy handshake.
+    async fn initialize(conn: &mut WireConnection) {
+        conn.send(&json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"elicitation": {}},
+                "clientInfo": {"name": "wire", "version": "1"}
+            }
+        }))
+        .await;
+        assert_eq!(conn.recv().await["id"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_cancellation_ends_a_legacy_ask_without_a_deadline() {
+        let (server, mut events) = Waiting::new();
+        let mut conn = server.connect().await;
+        initialize(&mut conn).await;
+        conn.send(&legacy_call(1, "ask_forever")).await;
+        let asked = conn.recv().await;
+        assert_eq!(asked["method"], "elicitation/create", "{asked}");
+        conn.send(&json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}
+        }))
+        .await;
+        let seen = timeout(STEP, events.recv()).await.expect("the ask ends");
+        assert_eq!(seen.unwrap(), "cancelled");
+        // The client can close its form.
+        let withdrawn = conn.recv().await;
+        assert_eq!(withdrawn["method"], "notifications/cancelled");
+        assert_eq!(withdrawn["params"]["requestId"], asked["id"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_legacy_ask_over_the_frame_limit_fails_at_once() {
+        let (server, _events) = Waiting::new();
+        let mut conn = server.connect().await;
+        initialize(&mut conn).await;
+        conn.send(&legacy_call(1, "ask_large")).await;
+        let done = conn.recv().await;
+        let text = done["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("frame maximum"), "{text}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_legacy_person_has_time_for_an_explicit_form() {
+        let (server, _events) = Waiting::new();
+        let mut conn = server.connect().await;
+        initialize(&mut conn).await;
+        conn.send(&legacy_call(1, "explicit")).await;
+        let asked = conn.recv().await;
+        sleep(Duration::from_secs(50 * 60)).await;
+        conn.send(&json!({
+            "jsonrpc": "2.0", "id": asked["id"], "result": {"action": "accept", "content": {}}
+        }))
+        .await;
+        let done = conn.recv().await;
+        assert_eq!(done["result"]["content"][0]["text"], "Accept", "{done}");
+    }
+
+    /// A client whose person never answers.
+    struct Absent;
+
+    #[async_trait]
+    impl ClientHandler for Absent {
+        async fn elicit(
+            &self,
+            _ctx: &ClientCtx,
+            _params: ElicitRequestParams,
+        ) -> Result<ElicitResult> {
+            pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancellation_ends_an_in_process_ask() {
+        let host = ServerCtx::in_process(mpsc::channel(8).0, Absent);
+        let cancel = CancellationToken::new();
+        let ctx = host.for_request(RequestId::Number(1), cancel.clone());
+        let (answer, ()) = timeout(STEP, async {
+            tokio::join!(ctx.elicit_with_timeout(form(), Duration::ZERO), async {
+                yield_now().await;
+                cancel.cancel();
+            })
+        })
+        .await
+        .expect("the ask ends");
+        assert_eq!(outcome(answer), "cancelled");
     }
 
     /// A client that accepts each elicitation.

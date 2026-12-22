@@ -25,7 +25,7 @@ use super::{
     rounds,
     scope::{Outlet, Scope},
     state::StateBinding,
-    subscriptions::{self, SubscriptionHub},
+    subscriptions::{self, ChangeQueue, SubscriptionHub},
 };
 use crate::{
     Error, Result, ServerCtx, ServerHandler,
@@ -33,7 +33,7 @@ use crate::{
     custom,
     era::{RequestContext, accepts_input_required},
     jsonrpc::{jsonrpc_response_in, params_object, parse_typed_request, result_object},
-    legacy::session::{self, LegacyState},
+    legacy::session::{self, LegacySession, LegacyState},
     request_handler::{RequestHandler, request_body},
     schema::{legacy::project_legacy_result, *},
     tasks::missing_tasks_extension,
@@ -54,8 +54,25 @@ pub enum Audience {
 struct Described {
     /// The server software, for the `_meta` of the results.
     server_info: Option<Implementation>,
-    /// Whether the server declares the `logging` capability.
-    logging: bool,
+    /// The capabilities of the server, unless it cannot describe itself.
+    capabilities: Option<ServerCapabilities>,
+}
+
+/// Return whether `capabilities` advertise the feature that `method` belongs
+/// to. A method outside the features needs none.
+fn advertises(capabilities: &ServerCapabilities, method: &str) -> bool {
+    match method {
+        "tools/list" | "tools/call" => capabilities.tools.is_some(),
+        "prompts/list" | "prompts/get" => capabilities.prompts.is_some(),
+        "resources/list" | "resources/templates/list" | "resources/read" => {
+            capabilities.resources.is_some()
+        }
+        "completion/complete" => capabilities.completions.is_some(),
+        "tasks/get" | "tasks/update" | "tasks/cancel" => {
+            capabilities.supports_extension(TASKS_EXTENSION)
+        }
+        _ => true,
+    }
 }
 
 /// The state that the requests of one connection, endpoint, or host share.
@@ -149,15 +166,33 @@ impl Shared {
                 .expect("the header parameter cache is not poisoned")
                 .clear();
         }
-        match &self.audience {
-            Audience::Host(outlet) => return outlet.try_send(notification.clone()),
-            Audience::Connection(outlet) if self.legacy.admits(notification) => {
-                outlet.try_send(notification.clone())?;
-            }
-            Audience::Connection(_) | Audience::Endpoint => {}
-        }
         self.hub.publish(notification);
-        Ok(())
+        self.notify_legacy(notification)
+    }
+
+    /// Send a notification that concerns the whole server, and log a failure.
+    pub fn broadcast(&self, notification: &ServerNotification) {
+        if let Err(error) = self.announce(notification) {
+            error!("Failed to send server notification: {error}");
+        }
+    }
+
+    /// Send a notification to a host, or to a legacy client that admits it.
+    pub fn notify_legacy(&self, notification: &ServerNotification) -> Result<()> {
+        match &self.audience {
+            Audience::Host(outlet) => outlet.try_send(notification.clone()),
+            Audience::Connection(outlet) if self.legacy.admits(notification) => {
+                match outlet.try_send(notification.clone()) {
+                    // The queue is full. A change must not get lost in it.
+                    Err(Error::Transport(_)) if ChangeQueue::takes(notification) => {
+                        self.legacy.defer(notification.clone());
+                        Ok(())
+                    }
+                    sent => sent,
+                }
+            }
+            Audience::Connection(_) | Audience::Endpoint => Ok(()),
+        }
     }
 
     /// Return whether the client receives a log message of `level` for the
@@ -204,13 +239,13 @@ impl Shared {
         /// The description of a server that cannot describe itself.
         static UNKNOWN: Described = Described {
             server_info: None,
-            logging: false,
+            capabilities: None,
         };
         self.described
             .get_or_try_init(|| async {
                 let description = describe(handler, ctx).await?;
                 Ok::<_, Error>(Described {
-                    logging: description.capabilities.logging.is_some(),
+                    capabilities: Some(description.capabilities),
                     server_info: description.server_info,
                 })
             })
@@ -262,8 +297,18 @@ pub async fn dispatch<H: ServerHandler + ?Sized>(
     // A host adds the server software itself, and receives every log message.
     let server_info = if era == Era::Modern && !shared.is_host() {
         let described = shared.described(handler, &ctx).await;
-        if !described.logging {
+        let capabilities = described.capabilities.as_ref();
+        if !capabilities.is_some_and(|known| known.logging.is_some()) {
             ctx.without_logs();
+        }
+        // The capabilities can change, so only the current ones can refuse a
+        // request.
+        if !capabilities.is_some_and(|known| advertises(known, &method))
+            && describe(handler, &ctx)
+                .await
+                .is_ok_and(|current| !advertises(&current.capabilities, &method))
+        {
+            return Err(Error::MethodNotFound(method));
         }
         described.server_info.as_ref()
     } else {
@@ -321,16 +366,12 @@ async fn framework_request<H: ServerHandler + ?Sized>(
             ..
         } => {
             let versions = &shared.versions;
-            session::initialize(
-                handler,
-                ctx,
-                versions,
-                &protocol_version,
-                *capabilities,
-                client_info,
-            )
-            .await
-            .and_then(|(result, _)| Ok(serde_json::to_value(result)?))
+            let mut session =
+                LegacySession::negotiate(versions, &protocol_version, *capabilities, client_info)?;
+            let ctx = ctx.with_request_context(session.request_context());
+            Ok(serde_json::to_value(
+                session.describe(handler, &ctx).await?,
+            )?)
         }
         ClientRequest::Subscribe { uri, .. } => {
             session::follow(handler, ctx, shared, uri, true).await?;
@@ -433,16 +474,17 @@ fn check_leaving_input(ctx: &ServerCtx, input: &InputRequiredResult) -> Result<(
     ctx.require_client_capability(&input.required_capabilities())
 }
 
-/// Check that an input-required result asks for something.
+/// Check that an input-required result asks for something, or has a state. A
+/// result with only a state asks the client to try again later.
 ///
 /// # Errors
 ///
-/// Returns an internal error for a result without a request: no retry could
-/// bring the handler further.
+/// Returns an internal error for an empty result: no retry could bring the
+/// handler further.
 pub fn check_input_requests(input: &InputRequiredResult) -> Result<()> {
-    if input.input_requests.is_empty() {
+    if input.input_requests.is_empty() && input.request_state.is_none() {
         return Err(Error::InternalError(
-            "an input-required result asks for no input".to_owned(),
+            "an input-required result has no input request and no state".to_owned(),
         ));
     }
     Ok(())

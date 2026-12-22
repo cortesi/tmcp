@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests {
     use std::{
+        future::pending,
         sync::{Arc, Mutex},
         time::Duration,
     };
@@ -13,7 +14,7 @@ mod tests {
     use tmcp::{
         Arguments, Error, Result, Server, ServerCtx, ServerHandle, ServerHandler,
         schema::{
-            CallToolResponse, CallToolResult, ClientNotification, Era, LoggingLevel,
+            CallToolResponse, CallToolResult, ClientNotification, Era, LoggingLevel, ProgressToken,
             ServerDescription, ServerNotification,
         },
         testutils::WireConnection,
@@ -41,6 +42,8 @@ mod tests {
         logging: bool,
         /// Whether `on_connect` and `notification` ask for the roots.
         asks: bool,
+        /// The context of `on_connect`.
+        connected: Arc<Mutex<Option<ServerCtx>>>,
         /// The events that the callbacks report.
         events: mpsc::UnboundedSender<String>,
     }
@@ -56,6 +59,7 @@ mod tests {
                 refuses: false,
                 logging: true,
                 asks: false,
+                connected: Arc::default(),
                 events,
             };
             (probe, received)
@@ -85,7 +89,10 @@ mod tests {
     #[async_trait]
     impl ServerHandler for Probe {
         async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
-            let description = ServerDescription::new("probe").with_tools();
+            let connected = self.connected.lock().unwrap().is_some();
+            let description = ServerDescription::new("probe")
+                .with_tools_list_changed()
+                .with_instructions(format!("connected: {connected}"));
             Ok(if self.logging {
                 description.with_logging()
             } else {
@@ -101,6 +108,7 @@ mod tests {
                 ctx.client_capabilities()
                     .is_some_and(|capabilities| capabilities.roots.is_some()),
             )));
+            *self.connected.lock().unwrap() = Some(ctx.clone());
             self.ask("connect", ctx).await;
             if self.refuses {
                 return Err(Error::InternalError("go away".to_owned()));
@@ -130,8 +138,10 @@ mod tests {
             name: String,
             _arguments: Option<Arguments>,
         ) -> Result<CallToolResponse> {
-            if name == "until_cancelled" {
-                ctx.cancelled().await;
+            match name.as_str() {
+                "until_cancelled" => ctx.cancelled().await,
+                "endless" => pending().await,
+                _ => {}
             }
             let text = (self.tool)(ctx.clone(), name)?;
             Ok(CallToolResult::new().with_text_content(text).into())
@@ -302,6 +312,183 @@ mod tests {
             format!("connect: {:?} legacy=true roots=true", Era::Legacy)
         );
         assert_eq!(events.recv().await.unwrap(), "connect: 1 roots");
+    }
+
+    #[tokio::test]
+    async fn on_connect_runs_before_describe_in_both_eras() {
+        let mut discover = modern_call(0, "a", &json!({}));
+        discover["method"] = json!("server/discover");
+        for request in [initialize(), discover] {
+            let (probe, _events) = Probe::new(|_, name| Ok(name));
+            let mut conn = probe.connect().await;
+            conn.send(&request).await;
+            let described = conn.recv().await;
+            assert_eq!(
+                described["result"]["instructions"], "connected: true",
+                "{described}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_context_of_on_connect_outlives_its_request() {
+        let report = |ctx: &ServerCtx| {
+            let token = ProgressToken::String("p".to_owned());
+            let progress = ServerNotification::progress(token, 1.0, None, None);
+            ctx.send_log(LoggingLevel::Error, "late").unwrap();
+            ctx.notify(progress.clone()).ok();
+            if let Some(legacy) = ctx.legacy() {
+                let log = json!("outside a request");
+                let log = ServerNotification::logging_message(LoggingLevel::Error, None, log);
+                legacy.notify(&log).unwrap();
+                legacy.notify(&progress).unwrap();
+            }
+        };
+        let level = json!({"io.modelcontextprotocol/logLevel": "debug"});
+        for (first, second, sent) in [
+            (modern_call(0, "a", &level), modern_call(1, "a", &level), 0),
+            (initialize(), legacy_call(1, "a"), 2),
+        ] {
+            let (probe, _events) = Probe::new(|_, name| Ok(name));
+            let mut conn = probe.connect().await;
+            conn.send(&first).await;
+            assert_eq!(conn.recv().await["id"], 0);
+            report(probe.connected.lock().unwrap().as_ref().unwrap());
+            conn.send(&second).await;
+            let mut messages = Vec::new();
+            loop {
+                let message = conn.recv().await;
+                if message["id"] == 1 {
+                    break;
+                }
+                messages.push(message);
+            }
+            assert_eq!(messages.len(), sent, "{messages:?}");
+            if let [log, progress] = messages.as_slice() {
+                assert_eq!(log["params"]["data"], "outside a request");
+                assert_eq!(progress["params"]["progressToken"], "p");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_aborts_the_handlers_that_go_on() {
+        for legacy in [false, true] {
+            let (probe, mut events) = Probe::new(|_, name| Ok(name));
+            let mut conn = probe.connect().await;
+            drop(probe);
+            let call = if legacy {
+                conn.send(&initialize()).await;
+                conn.recv().await;
+                legacy_call(1, "endless")
+            } else {
+                modern_call(1, "endless", &json!({}))
+            };
+            conn.send(&call).await;
+            assert!(events.recv().await.unwrap().starts_with("connect"));
+            conn.server.stop().await.expect("stop");
+            assert_eq!(events.recv().await.unwrap(), "shutdown");
+            // The end of the events shows that nothing holds the handler.
+            let end = timeout(STEP, events.recv()).await.expect("the end");
+            assert_eq!(end, None, "legacy: {legacy}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_over_the_frame_limit_fails_alone() {
+        let (probe, _events) = Probe::new(|_, name| {
+            let length = if name == "large" { 65 * 1024 * 1024 } else { 1 };
+            Ok("x".repeat(length))
+        });
+        let mut conn = probe.connect().await;
+        conn.send(&modern_call(1, "large", &json!({}))).await;
+        let refused = conn.recv().await;
+        assert_eq!(refused["id"], 1);
+        assert_eq!(refused["error"]["code"], -32603, "{refused}");
+        conn.send(&modern_call(2, "small", &json!({}))).await;
+        assert_eq!(conn.recv().await["result"]["content"][0]["text"], "x");
+    }
+
+    #[tokio::test]
+    async fn a_list_change_survives_a_burst_of_logs() {
+        let (probe, _events) = Probe::new(|ctx, name| {
+            // The tool does not yield, so the queue of the writer fills.
+            let full = (0..1000).any(|number| ctx.send_log(LoggingLevel::Error, number).is_err());
+            assert!(full);
+            for _ in 0..2 {
+                ctx.notify(ServerNotification::tool_list_changed())?;
+            }
+            Ok(name)
+        });
+        let mut conn = probe.connect().await;
+        conn.send(&initialize()).await;
+        conn.recv().await;
+        conn.send(&legacy_call(1, "burst")).await;
+        let mut changes = 0;
+        loop {
+            let message = conn.recv().await;
+            match message["method"].as_str() {
+                Some("notifications/tools/list_changed") => changes += 1,
+                Some("notifications/message") => {}
+                _ => break,
+            }
+        }
+        assert_eq!(changes, 1);
+    }
+
+    #[tokio::test]
+    async fn raw_progress_needs_the_token_of_the_request_and_rises() {
+        let (probe, _events) = Probe::new(|ctx, _| {
+            let progress = |token: &str, value| {
+                let token = ProgressToken::String(token.to_owned());
+                let sent = ctx.notify(ServerNotification::progress(token, value, None, None));
+                sent.is_ok()
+            };
+            let mut sent = vec![
+                progress("p", 0.0),
+                progress("other", 1.0),
+                progress("p", 2.5),
+                progress("p", 2.5),
+            ];
+            ctx.send_progress("counted");
+            sent.push(progress("p", 3.0));
+            Ok(format!("{sent:?}"))
+        });
+        let mut conn = probe.connect().await;
+        conn.send(&modern_call(1, "a", &json!({"progressToken": "p"})))
+            .await;
+        for value in [0.0, 2.5, 3.5] {
+            let progress = conn.recv().await;
+            assert_eq!(progress["params"]["progress"], value, "{progress}");
+        }
+        let done = conn.recv().await;
+        assert_eq!(
+            done["result"]["content"][0]["text"], "[true, false, true, false, false]",
+            "{done}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_modern_server_serves_only_what_it_advertises() {
+        let (probe, _events) = Probe::new(|_, name| Ok(name));
+        let mut conn = probe.connect().await;
+        for (method, served) in [
+            ("tools/list", true),
+            ("prompts/list", false),
+            ("prompts/get", false),
+            ("resources/list", false),
+            ("resources/templates/list", false),
+            ("resources/read", false),
+            ("completion/complete", false),
+            ("tasks/get", false),
+        ] {
+            let mut request = modern_call(1, "a", &json!({}));
+            request["method"] = json!(method);
+            conn.send(&request).await;
+            let response = conn.recv().await;
+            let refused = response["error"]["code"] == -32601;
+            assert_eq!(refused, !served, "{method}: {response}");
+        }
     }
 
     #[tokio::test]

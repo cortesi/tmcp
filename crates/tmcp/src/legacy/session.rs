@@ -14,7 +14,10 @@ use crate::{
         ClientCapabilities, Era, Implementation, LoggingLevel, ProtocolVersion, ServerCapabilities,
         ServerNotification, SupportedProtocolVersions, legacy::InitializeResult,
     },
-    server::{dispatch::Shared, subscriptions::follows},
+    server::{
+        dispatch::Shared,
+        subscriptions::{ChangeQueue, follows},
+    },
 };
 
 /// The legacy state of a server connection.
@@ -24,6 +27,9 @@ pub struct LegacyState {
     pub session: OnceLock<LegacySession>,
     /// The resource URIs that the client subscribed to.
     followed: Mutex<BTreeSet<String>>,
+    /// The changes that found no room in the queue of the writer, which sends
+    /// them later.
+    pub deferred: ChangeQueue,
 }
 
 impl LegacyState {
@@ -31,6 +37,14 @@ impl LegacyState {
     pub fn followed(&self) -> Vec<String> {
         let followed = self.followed.lock().expect("legacy resources lock");
         followed.iter().cloned().collect()
+    }
+
+    /// Keep a change that found no room in the queue of the writer.
+    pub fn defer(&self, notification: ServerNotification) {
+        self.deferred.push(notification, |uri| {
+            let followed = self.followed.lock().expect("legacy resources lock");
+            followed.iter().find(|above| follows(above, uri)).cloned()
+        });
     }
 
     /// Return whether the client receives `notification`, which concerns the
@@ -90,6 +104,57 @@ pub struct LegacySession {
 }
 
 impl LegacySession {
+    /// Start the session of an `initialize` request.
+    ///
+    /// The session has the requested version when the server supports it, and
+    /// else the newest legacy version of the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns an unsupported-version error when the server has no legacy
+    /// version.
+    pub fn negotiate(
+        versions: &SupportedProtocolVersions,
+        requested: &ProtocolVersion,
+        client_capabilities: ClientCapabilities,
+        client_info: Implementation,
+    ) -> Result<Self> {
+        let Some(legacy) = versions.of_era(Era::Legacy) else {
+            return Err(unsupported_version(versions, requested.as_str()));
+        };
+        let protocol_version = if legacy.contains(requested) {
+            requested
+        } else {
+            legacy.preferred()
+        };
+        Ok(Self {
+            protocol_version: protocol_version.clone(),
+            client_capabilities,
+            client_info,
+            server_capabilities: ServerCapabilities::default(),
+            log_level: Mutex::default(),
+        })
+    }
+
+    /// Record what `handler` says about the server in the context `ctx` of
+    /// the session, and return the result of the `initialize` request.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`ServerHandler::describe`].
+    pub async fn describe<H: ServerHandler + ?Sized>(
+        &mut self,
+        handler: &H,
+        ctx: &ServerCtx,
+    ) -> Result<InitializeResult> {
+        let description = describe(handler, ctx).await?;
+        self.server_capabilities = description.capabilities.clone();
+        Ok(InitializeResult::new(
+            description,
+            self.protocol_version.clone(),
+        ))
+    }
+
     /// Return the request context of a request in this session.
     pub fn request_context(&self) -> RequestContext {
         RequestContext {
@@ -115,45 +180,6 @@ impl LegacySession {
                 .expect("legacy log level lock")
                 .is_none_or(|minimum| level >= minimum)
     }
-}
-
-/// Answer an `initialize` request, and return the session that it starts.
-///
-/// The session has the requested version when the server supports it, and else
-/// the newest legacy version of the server.
-///
-/// # Errors
-///
-/// Returns an unsupported-version error when the server has no legacy
-/// version, and the error of [`ServerHandler::describe`].
-pub async fn initialize<H: ServerHandler + ?Sized>(
-    handler: &H,
-    ctx: &ServerCtx,
-    versions: &SupportedProtocolVersions,
-    requested: &ProtocolVersion,
-    client_capabilities: ClientCapabilities,
-    client_info: Implementation,
-) -> Result<(InitializeResult, LegacySession)> {
-    let Some(legacy) = versions.of_era(Era::Legacy) else {
-        return Err(unsupported_version(versions, requested.as_str()));
-    };
-    let protocol_version = if legacy.contains(requested) {
-        requested
-    } else {
-        legacy.preferred()
-    }
-    .clone();
-    let mut session = LegacySession {
-        protocol_version: protocol_version.clone(),
-        client_capabilities,
-        client_info,
-        server_capabilities: ServerCapabilities::default(),
-        log_level: Mutex::default(),
-    };
-    let ctx = ctx.with_request_context(session.request_context());
-    let result = InitializeResult::new(describe(handler, &ctx).await?, protocol_version);
-    session.server_capabilities = result.capabilities.clone();
-    Ok((result, session))
 }
 
 /// Add `uri` to the followed resources of the client, or remove it, and tell

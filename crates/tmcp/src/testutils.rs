@@ -1,18 +1,4 @@
-//! Test utilities for `tmcp`.
-//!
-//! This module aggregates the helper types and functions that are useful when
-//! writing unit and integration tests against this crate. Everything is kept
-//! behind the `testutils` module so that the public API surface of the crate
-//! remains clean while still making the helpers available to *external* test
-//! crates via `use tmcp::testutils::*`.
-//!
-//! The intent is **not** to provide a full-blown test framework but rather to
-//! centralise the small bits of boiler-plate that were previously copied into
-//! each individual test file (creation of in-emory duplex streams, sending
-//! and receiving newline-delimited JSON-RPC messages, spinning up an in-process
-//! server, …). Centralising this logic makes the tests shorter, avoids subtle
-//! divergences, and gives downstream users example code they can re-use in
-//! their own test suites.
+//! Helpers to test handlers and servers in memory.
 
 use serde_json::Value;
 use tokio::{
@@ -33,33 +19,37 @@ const TEST_NOTIFICATION_BUFFER: usize = 16;
 /// failing the test.
 const WIRE_RECV_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Conveniently create **two** independent in-memory duplex pipes that together
-/// form a bidirectional channel suitable for wiring up a test client and
-/// server.
-///
-/// The return value is laid out so that the first two elements can be given to
-/// the server (`reader`, `writer`) and the remaining pair to the client. The
-/// exact concrete stream types are hidden behind `impl Trait` so that callers
-/// don't have to rely on the *exact* type (`tokio::io::DuplexStream`).
+/// Create the in-memory streams of a client and a server: the reader and the
+/// writer of the server, and then those of the client.
 pub fn make_duplex_pair() -> (
     impl AsyncRead + Send + Sync + Unpin + 'static,
     impl AsyncWrite + Send + Sync + Unpin + 'static,
     impl AsyncRead + Send + Sync + Unpin + 'static,
     impl AsyncWrite + Send + Sync + Unpin + 'static,
 ) {
-    // 8 KiB buffer on each side – more than enough for the very small test
-    // messages we send around.
     let (server_reader, client_writer) = io::duplex(8 * 1024);
     let (client_reader, server_writer) = io::duplex(8 * 1024);
     (server_reader, server_writer, client_reader, client_writer)
 }
 
-/// Spin up an in-memory server using the supplied handler factory
-/// and establish a connected [`Client`] without running initialization.
+/// Connect `client` to `server` in memory, without the handshake of
+/// [`Client::init`].
 ///
-/// The helper takes care of wiring up the in-memory transport and saves the
-/// caller from having to remember the exact incantations required to start the
-/// server in the background.
+/// Configure both sides before, for example with their protocol versions.
+pub async fn connect<C>(server: Server, mut client: Client<C>) -> Result<(Client<C>, ServerHandle)>
+where
+    C: ClientHandler + 'static,
+{
+    let (server_reader, server_writer, client_reader, client_writer) = make_duplex_pair();
+    let server = ServerHandle::from_stream(server, server_reader, server_writer).await?;
+    client
+        .connect_stream_raw(client_reader, client_writer)
+        .await?;
+    Ok((client, server))
+}
+
+/// Connect a default client to a server with `handler_factory`, as
+/// [`connect`] does.
 pub async fn connected_client_and_server<H, F>(
     handler_factory: F,
 ) -> Result<(Client<()>, ServerHandle)>
@@ -67,28 +57,11 @@ where
     H: ServerHandler + 'static,
     F: Fn() -> H + Send + Sync + 'static,
 {
-    // Build server.
-    let server = Server::new(handler_factory);
-
-    // Two in-memory pipes to serve as the transport.
-    let (server_reader, server_writer, client_reader, client_writer) = make_duplex_pair();
-
-    // Start server.
-    let server_handle = ServerHandle::from_stream(server, server_reader, server_writer).await?;
-
-    // Build client instance.
-    let mut client = Client::new("test-client", "1.0.0");
-
-    // Connect the client to its side of the in-memory transport.
-    client
-        .connect_stream_raw(client_reader, client_writer)
-        .await?;
-
-    Ok((client, server_handle))
+    connected_client_and_server_with_conn(handler_factory, ()).await
 }
 
-/// Helper function to create a connected client and server with a custom client
-/// handler. The client transport is connected but not initialized.
+/// Connect a client with `client_handler` to a server with `handler_factory`,
+/// as [`connect`] does.
 pub async fn connected_client_and_server_with_conn<H, F, C>(
     handler_factory: F,
     client_handler: C,
@@ -98,38 +71,16 @@ where
     F: Fn() -> H + Send + Sync + 'static,
     C: ClientHandler + 'static,
 {
-    // Build server.
-    let server = Server::new(handler_factory);
-
-    // Two in-memory pipes to serve as the transport.
-    let (server_reader, server_writer, client_reader, client_writer) = make_duplex_pair();
-
-    // Start server.
-    let server_handle = ServerHandle::from_stream(server, server_reader, server_writer).await?;
-
-    // Build client instance.
-    let mut client = Client::new("test-client", "1.0.0").with_handler(client_handler);
-
-    // Connect the client to its side of the in-memory transport.
-    client
-        .connect_stream_raw(client_reader, client_writer)
-        .await?;
-
-    Ok((client, server_handle))
+    let client = Client::new("test-client", "1.0.0").with_handler(client_handler);
+    connect(Server::new(handler_factory), client).await
 }
 
-/// Gracefully shut down a client–server pair previously created with
-/// [`connected_client_and_server`]. The helper first drops the client so that
-/// the underlying transport is closed and then waits (with a short timeout) for
-/// the server task to notice the closed connection and terminate.
+/// Drop `client`, which closes the transport, and stop `server` with a short
+/// limit.
 pub async fn shutdown_client_and_server<C>(client: Client<C>, server: ServerHandle)
 where
     C: ClientHandler + 'static,
 {
-    use tokio::time::{Duration, timeout};
-
-    // Explicitly drop so that the transport is closed *before* we await the
-    // server shutdown.
     drop(client);
 
     timeout(Duration::from_millis(10), server.stop()).await.ok();
@@ -142,8 +93,7 @@ where
 /// JSON, which lets tests assert the exact wire-level protocol a server
 /// produces.
 pub struct WireConnection {
-    /// Handle to the running server, exposed so tests can stop it or inspect
-    /// captured capabilities.
+    /// The running server.
     pub server: ServerHandle,
     /// Write half of the client side of the transport.
     writer: io::DuplexStream,
@@ -195,8 +145,10 @@ impl WireConnection {
 
     /// Receive the next message sent by the server.
     ///
-    /// Panics if the connection closes or no message arrives within
-    /// [`WIRE_RECV_TIMEOUT`].
+    /// # Panics
+    ///
+    /// Panics if the connection closes, or if no message arrives within five
+    /// seconds.
     pub async fn recv(&mut self) -> Value {
         let line = timeout(WIRE_RECV_TIMEOUT, self.lines.next_line())
             .await
@@ -236,16 +188,9 @@ where
     }
 }
 
-/// Create a ServerCtx for testing purposes.
-/// This creates a ServerCtx with only notification capability (no
-/// request/response).
-pub fn test_server_ctx(notification_tx: mpsc::Sender<ServerNotification>) -> ServerCtx {
-    ServerCtx::notification_only(notification_tx)
-}
-
-/// Create a ClientCtx for testing purposes.
-/// This creates a ClientCtx with only notification capability (no
-/// request/response).
+/// Create the context of a [`ClientHandler`] call, whose notifications go to
+/// `notification_tx`. The matching server context is
+/// [`ServerCtx::notification_only`].
 pub fn test_client_ctx(notification_tx: mpsc::Sender<ClientNotification>) -> ClientCtx {
     ClientCtx::new(notification_tx)
 }
@@ -264,7 +209,7 @@ impl TestServerContext {
     /// Create a new test server context with notification channels
     pub fn new() -> Self {
         let (notification_tx, notification_rx) = mpsc::channel(TEST_NOTIFICATION_BUFFER);
-        let ctx = test_server_ctx(notification_tx);
+        let ctx = ServerCtx::notification_only(notification_tx);
         Self {
             ctx,
             notification_rx,
@@ -279,7 +224,6 @@ impl TestServerContext {
     /// Try to receive a notification, returning None if no notification is
     /// available
     pub async fn try_recv_notification(&mut self) -> Option<ServerNotification> {
-        use tokio::time::{Duration, timeout};
         timeout(Duration::from_millis(10), self.notification_rx.recv())
             .await
             .ok()
@@ -322,7 +266,6 @@ impl TestClientContext {
     /// Try to receive a notification, returning None if no notification is
     /// available
     pub async fn try_recv_notification(&mut self) -> Option<ClientNotification> {
-        use tokio::time::{Duration, timeout};
         timeout(Duration::from_millis(10), self.notification_rx.recv())
             .await
             .ok()

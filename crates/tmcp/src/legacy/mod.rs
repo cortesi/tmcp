@@ -15,7 +15,7 @@ pub(crate) mod stream;
 
 use serde::de::DeserializeOwned;
 
-use crate::{Result, context::ServerCtx, custom::CustomRequest};
+use crate::{Result, context::ServerCtx, custom::CustomRequest, schema::ServerNotification};
 
 /// The legacy-only operations of a server context, from
 /// [`ServerCtx::legacy`].
@@ -61,6 +61,28 @@ impl<'a> LegacyCtx<'a> {
         T: DeserializeOwned,
     {
         self.ctx.send_custom_request(request).await
+    }
+
+    /// Send a notification to the client that belongs to no request of it.
+    ///
+    /// [`ServerCtx::notify`] drops the progress and the log messages of a
+    /// request that has ended. This method sends them as long as the
+    /// connection lives, also from a context that outlives its request, such
+    /// as the one of
+    /// [`ServerHandler::on_connect`](crate::ServerHandler::on_connect). A
+    /// console or a background task of the server uses it.
+    ///
+    /// The capabilities of the server and the log level of the client gate
+    /// the notification as usual, so nothing goes out before the `initialize`
+    /// handshake is over. Send progress only for a token of a request that
+    /// still runs, with rising values.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the notification queue is full or closed. A
+    /// notification that the client does not receive is not an error.
+    pub fn notify(&self, notification: &ServerNotification) -> Result<()> {
+        self.ctx.shared.notify_legacy(notification)
     }
 
     /// Send a ping request to the client and wait for the response.

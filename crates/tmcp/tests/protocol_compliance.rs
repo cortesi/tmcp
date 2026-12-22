@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use serde_json::json;
-use tmcp::{Arguments, Error, Result, ServerCtx, ServerHandler, schema::*, testutils};
+use tmcp::{Arguments, Error, Result, ServerCtx, ServerHandler, schema::*};
 
 /// Test connection implementation with echo and add tools
 struct TestConnection {
@@ -140,7 +140,7 @@ mod tests {
 
     fn create_test_context() -> ServerCtx {
         let (notification_tx, _) = mpsc::channel(4);
-        testutils::test_server_ctx(notification_tx)
+        ServerCtx::notification_only(notification_tx)
     }
 
     #[tokio::test]

@@ -378,7 +378,13 @@ impl ServerCtx {
     /// when the server declares the `logging` capability and the client asked
     /// for its level: with the log level of a modern request, or with
     /// `logging/setLevel` in the legacy era, where no level admits every
-    /// message.
+    /// message. [`LegacyCtx::notify`] sends them to a legacy client outside a
+    /// request.
+    ///
+    /// Progress carries the token of the current request, from
+    /// [`Self::progress_token`], and a higher value each time. A relay passes
+    /// the values of its own server on in this way;
+    /// [`Self::send_progress`] counts by itself.
     ///
     /// Any other notification, such as a list change or a task status,
     /// concerns the whole server. It reaches the modern subscriptions that ask
@@ -387,8 +393,10 @@ impl ServerCtx {
     ///
     /// # Errors
     ///
-    /// Returns an error when the notification queue is full or closed. A
-    /// notification that the client does not receive is not an error.
+    /// Returns an error when the notification queue is full or closed, and
+    /// [`Error::InvalidRequest`] for progress with another token or a value
+    /// that does not rise. A notification that the client does not receive is
+    /// not an error.
     pub fn notify(&self, notification: schema::ServerNotification) -> Result<()> {
         if !matches!(
             notification,
@@ -769,9 +777,8 @@ impl ServerCtx {
     }
 
     /// Send a request to the client and wait for its response, with
-    /// `timeout` as its deadline, or the default deadline of the connection
-    /// for `None`.
-    async fn request_with_timeout<T>(
+    /// `timeout` as its deadline, or the default deadline for `None`.
+    pub(crate) async fn request_with_timeout<T>(
         &self,
         request: schema::ServerRequest,
         timeout: Option<Duration>,
@@ -781,19 +788,24 @@ impl ServerCtx {
     {
         if self.era() == schema::Era::Modern {
             let input = input_request(&request)?;
-            let ClientPeer::InProcess(client) = &self.peer else {
+            if matches!(self.peer, ClientPeer::Remote { .. }) {
                 return self.ask(input, timeout).await;
-            };
-            self.require_client_capability(&input.required_capabilities())?;
-            let response = client.dispatch(request_body(&request)?, timeout).await?;
-            return RequestHandler::decode_response(request.method(), false, response);
-        }
-        match &self.peer {
-            ClientPeer::Remote { requests } => requests.request(&request, timeout).await,
-            ClientPeer::InProcess(client) => {
-                let response = client.dispatch(request_body(&request)?, timeout).await?;
-                RequestHandler::decode_response(request.method(), false, response)
             }
+            self.require_client_capability(&input.required_capabilities())?;
+        }
+        let answer = async {
+            match &self.peer {
+                ClientPeer::Remote { requests } => requests.request(&request, timeout).await,
+                ClientPeer::InProcess(client) => {
+                    let response = client.dispatch(request_body(&request)?, timeout).await?;
+                    RequestHandler::decode_response(request.method(), false, response)
+                }
+            }
+        };
+        tokio::select! {
+            answer = answer => answer,
+            // The dropped request tells the client that nobody waits for it.
+            () = self.cancelled() => Err(self.cancelled_error()),
         }
     }
 
@@ -892,6 +904,20 @@ impl ServerCtx {
             .await
     }
 
+    /// Ask the client to create a message with its model, with `timeout` as
+    /// the deadline of the request in place of the default of 30 seconds.
+    ///
+    /// A slow model, or a person who approves the request, can need more time.
+    /// [`Self::elicit_with_timeout`] says what a zero duration means.
+    pub async fn create_message_with_timeout(
+        &self,
+        params: schema::CreateMessageParams,
+        timeout: Duration,
+    ) -> Result<schema::CreateMessageResult> {
+        self.request_with_timeout(schema::ServerRequest::create_message(params), Some(timeout))
+            .await
+    }
+
     /// Ask the client for its filesystem roots.
     ///
     /// [`Self::elicit`] says where a handler can ask, and how the wait ends.
@@ -906,6 +932,15 @@ impl ServerCtx {
     /// a retry of its request. The handler waits meanwhile in this process, so
     /// the retry must reach it. From the retry on, the progress, the log
     /// messages, and the cancellation of this context are those of the retry.
+    ///
+    /// The deadline is 30 seconds. [`Self::elicit_with_timeout`] sets another
+    /// one, which a person needs for most forms.
+    ///
+    /// A server keeps at most 256 handlers that wait for one principal. All
+    /// clients of an HTTP server without authentication count as one, so one of
+    /// them can take every place, and an ask then fails. Such a server returns
+    /// an [`InputRequiredResult`](schema::InputRequiredResult) instead, as
+    /// [`Self::input`] describes: no handler waits for its answer.
     ///
     /// # Errors
     ///
@@ -923,7 +958,7 @@ impl ServerCtx {
     }
 
     /// Ask the client for user input, with `timeout` as the deadline of the
-    /// request in place of the default deadline of the connection.
+    /// request in place of the default of 30 seconds.
     ///
     /// A person answers an elicitation, so a server can wait longer than for
     /// a machine. A zero duration disables the deadline: cancellation and the

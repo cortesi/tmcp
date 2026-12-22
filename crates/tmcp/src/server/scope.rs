@@ -3,10 +3,7 @@
 
 use std::{
     future::pending,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 use tokio::sync::mpsc::{self, error::TrySendError};
@@ -76,7 +73,29 @@ struct Progress {
     /// The token that the client gave for it.
     token: ProgressToken,
     /// The value of the last notification.
-    value: AtomicU64,
+    value: Mutex<Option<f64>>,
+}
+
+impl Progress {
+    /// Record `value` for `token`, or refuse a token of another request and a
+    /// value that does not rise.
+    fn advance(&self, token: &ProgressToken, value: f64) -> Result<()> {
+        if *token != self.token {
+            return Err(Error::InvalidRequest(
+                "progress needs the token of the current request".to_owned(),
+            ));
+        }
+        let mut last = self.value.lock().expect("progress lock");
+        if let Some(last) = *last
+            && value <= last
+        {
+            return Err(Error::InvalidRequest(format!(
+                "progress must rise with each notification, but {value} came after {last}"
+            )));
+        }
+        *last = Some(value);
+        Ok(())
+    }
 }
 
 /// The request that a handler answers now.
@@ -130,7 +149,7 @@ impl Scope {
     pub fn set_progress_token(&mut self, token: ProgressToken) {
         self.progress = Some(Arc::new(Progress {
             token,
-            value: AtomicU64::new(0),
+            value: Mutex::default(),
         }));
     }
 
@@ -173,11 +192,28 @@ impl Scope {
     }
 
     /// Send a progress or log message of the request. A request that was
-    /// answered or cancelled drops it.
+    /// answered or cancelled drops it, and one whose client did not ask for
+    /// progress drops that.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidRequest`] for progress with the token of
+    /// another request, or with a value that does not rise.
     pub fn send(&self, notification: ServerNotification) -> Result<()> {
         let open = self.open.lock().expect("request scope lock");
         if !self.is_live(*open) {
             return Ok(());
+        }
+        if let ServerNotification::Progress {
+            progress_token,
+            progress: value,
+            ..
+        } = &notification
+        {
+            let Some(progress) = &self.progress else {
+                return Ok(());
+            };
+            progress.advance(progress_token, *value)?;
         }
         self.outlet.try_send(notification)
     }
@@ -194,10 +230,14 @@ impl Scope {
         if !self.is_live(*open) {
             return Ok(());
         }
-        let value = progress.value.fetch_add(1, Ordering::Relaxed) + 1;
+        let value = {
+            let mut last = progress.value.lock().expect("progress lock");
+            let next = last.unwrap_or_default() + 1.0;
+            *last.insert(next)
+        };
         self.outlet.try_send(ServerNotification::progress(
             progress.token.clone(),
-            value as f64,
+            value,
             total,
             message.map(str::to_owned),
         ))
