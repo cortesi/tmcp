@@ -86,9 +86,11 @@ impl Progress {
             ));
         }
         let mut last = self.value.lock().expect("progress lock");
-        if last.is_some_and(|last| value <= last) {
+        if let Some(last) = *last
+            && value <= last
+        {
             return Err(Error::InvalidRequest(format!(
-                "progress must rise with each notification, but {value} came after {last:?}"
+                "progress must rise with each notification, but {value} came after {last}"
             )));
         }
         *last = Some(value);
