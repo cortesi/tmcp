@@ -121,7 +121,7 @@
 //! Example usage:
 //!
 //! ```ignore
-//! use tmcp::{ToolResult, mcp_server, schema, tool, tool_params};
+//! use tmcp::{ToolResult, mcp_server, schema, tool_params};
 //!
 //! #[tool_params]
 //! struct EchoParams {

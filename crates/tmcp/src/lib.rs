@@ -10,7 +10,7 @@
 //! macro writes this implementation from the methods with `#[tool]`:
 //!
 //! ```ignore
-//! use tmcp::{Result, Server, ToolResult, mcp_server, schema::CallToolResult, tool, tool_params};
+//! use tmcp::{Result, Server, ToolResult, mcp_server, schema::CallToolResult, tool_params};
 //!
 //! struct Greeter;
 //!
