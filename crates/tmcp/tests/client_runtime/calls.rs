@@ -231,6 +231,37 @@ async fn the_deadline_of_a_call_covers_its_rounds() {
 }
 
 #[tokio::test]
+async fn a_client_refuses_an_input_request_that_it_did_not_declare() {
+    let (client, count) = asked(Answer::AcceptAfter(Duration::ZERO));
+    let (client, mut peer) = connect(client, Era::Modern, 64 * 1024).await;
+    for (method, params) in [
+        (
+            "elicitation/create",
+            json!({"mode": "url", "message": "m", "url": "https://example.com"}),
+        ),
+        (
+            "sampling/createMessage",
+            json!({"messages": [], "maxTokens": 5}),
+        ),
+    ] {
+        let input = json!({
+            "resultType": "input_required",
+            "inputRequests": {"ask": {"method": method, "params": params}}
+        });
+        let (result, _) = join!(
+            client.call_tool("ask", ()).into_future(),
+            peer.serve("tools/call", input)
+        );
+        let error = result.expect_err("the client did not declare it");
+        assert!(
+            matches!(error, Error::MissingClientCapability(_)),
+            "{method}: {error:?}"
+        );
+    }
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn many_rounds_run_up_to_the_limit_and_no_answer_is_lost() {
     let (client, count) = asked(Answer::AcceptAfter(Duration::ZERO));
     let (client, mut peer) = connect(client, Era::Modern, 64 * 1024).await;
