@@ -102,6 +102,8 @@
 
 #![warn(missing_docs)]
 
+#[doc(hidden)]
+pub mod __private;
 /// Client implementation and transport orchestration.
 mod client;
 /// JSON-RPC codec for stream framing.
@@ -190,18 +192,4 @@ pub trait ToolGroup {
         name: &str,
         arguments: Option<Arguments>,
     ) -> ToolCallFuture<'a>;
-}
-#[doc(hidden)]
-pub use toolset::{GroupDispatch, GroupRegistration};
-
-/// Crates re-exported for use by tmcp's generated macro code.
-///
-/// This module is an implementation detail of the tmcp macros and carries no
-/// stability guarantees; do not use it directly.
-#[doc(hidden)]
-pub mod __private {
-    pub use async_trait;
-    pub use schemars;
-    pub use serde;
-    pub use serde_json;
 }

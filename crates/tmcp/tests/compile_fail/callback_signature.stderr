@@ -1,0 +1,5 @@
+error: read_resource_fn requires `async fn read(&self, context: &ServerCtx, uri: String) -> Result<ReadResourceResult>`
+ --> tests/compile_fail/callback_signature.rs:9:44
+  |
+9 |     async fn read(&self, _ctx: &ServerCtx, _uri: &str) -> Result<ReadResourceResult> {
+  |                                            ^^^^

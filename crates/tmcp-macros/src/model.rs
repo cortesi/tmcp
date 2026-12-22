@@ -4,11 +4,12 @@
 //! impl block or attribute argument list, and everything code generation needs
 //! to emit the expansion.
 
-use std::ptr;
+use syn::parse::Parse;
 
-use syn::{parse::Parse, spanned::Spanned};
-
-use crate::parse::parse_ident_from_expr;
+use crate::{
+    handler::{Callback, CallbackCap},
+    parse::{parse_arguments, parse_ident_from_expr, parse_paths},
+};
 
 #[derive(Debug)]
 /// Description of an impl method tagged as a tool.
@@ -23,8 +24,10 @@ pub struct ToolMethod {
     pub has_ctx: bool,
     /// Parameter type metadata for the tool method.
     pub params_kind: ParamsKind,
-    /// Tool return type kind for call routing.
-    pub return_kind: ToolReturnKind,
+    /// Declared return type.
+    pub return_ty: syn::Type,
+    /// The `T` of a declared `ToolResult<T>`, which gives the output schema.
+    pub output: Option<syn::Type>,
     /// Parsed tool attribute metadata.
     pub attrs: ToolAttrs,
 }
@@ -36,8 +39,6 @@ pub struct FreeToolInfo {
     pub tool: ToolMethod,
     /// State type accepted by the function's first parameter.
     pub state_ty: syn::Type,
-    /// Visibility of the free function and its generated descriptor.
-    pub visibility: syn::Visibility,
 }
 
 #[derive(Debug)]
@@ -45,8 +46,8 @@ pub struct FreeToolInfo {
 pub struct GroupMethod {
     /// Method identifier for constructing the group.
     pub ident: syn::Ident,
-    /// Optional segment override for this group edge.
-    pub segment_override: Option<String>,
+    /// Optional path segment in place of the name of the group.
+    pub segment: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,23 +72,6 @@ pub enum ParamsKind {
     Typed(Box<syn::Type>),
     /// Tool takes flat parameters expanded from the signature.
     Flat(Vec<FlatParam>),
-}
-
-#[derive(Debug, Clone)]
-/// Return type shape for a tool method.
-pub enum ToolReturnKind {
-    /// Tool returns `Result<CallToolResult>` (tmcp::Result).
-    CallResult,
-    /// Tool returns `Result<CreateTaskResult>` (tmcp::Result): it always
-    /// answers with a task, and needs a client that accepts tasks.
-    TaskResult,
-    /// Tool returns `Result<CallToolResponse>` (tmcp::Result).
-    CallResponse,
-    /// Tool returns `ToolResult`.
-    ToolResult {
-        /// Optional output type for `ToolResult<T>`.
-        output: Box<Option<syn::Type>>,
-    },
 }
 
 #[derive(Debug, Default, Clone)]
@@ -154,120 +138,6 @@ pub struct ServerInfo {
     pub groups: Vec<GroupMethod>,
 }
 
-/// Parameter shape accepted by a forwarder callback after `&self`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForwarderParam {
-    /// A `&ServerCtx` context reference, passed through as `context`.
-    Ctx,
-    /// A `String` payload such as a resource URI or task id.
-    Str(&'static str),
-    /// An `Option<Cursor>` pagination cursor.
-    Cursor,
-    /// The `InputResponses` of a `tasks/update`.
-    InputResponses,
-}
-
-/// Capability advertisement implied by configuring a forwarder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForwarderCap {
-    /// The forwarder implies no capability change.
-    None,
-    /// The forwarder implies the resources capability.
-    Resources {
-        /// Whether the forwarder also implies resource list-change
-        /// notifications.
-        list_changed: bool,
-    },
-    /// The forwarder implies the Tasks extension.
-    Tasks,
-}
-
-/// Specification of one `*_fn` forwarder argument of `#[mcp_server]`.
-///
-/// A single table of these specs drives argument parsing, callback signature
-/// validation, and trait method generation for all forwarders.
-#[derive(Debug)]
-pub struct ForwarderSpec {
-    /// Keyword argument name accepted by `#[mcp_server(...)]`.
-    pub arg: &'static str,
-    /// `ServerHandler` trait method the forwarder implements.
-    pub trait_method: &'static str,
-    /// Parameter shapes after the `&self` receiver.
-    pub params: &'static [ForwarderParam],
-    /// `Result<T>` payload type in `tmcp::schema`, or `None` for `Result<()>`.
-    pub payload: Option<&'static str>,
-    /// Capability advertisement implied by configuring the forwarder.
-    pub cap: ForwarderCap,
-}
-
-/// All `*_fn` forwarder arguments accepted by `#[mcp_server]`.
-pub const FORWARDERS: &[ForwarderSpec] = &[
-    ForwarderSpec {
-        arg: "shutdown_fn",
-        trait_method: "on_shutdown",
-        params: &[],
-        payload: None,
-        cap: ForwarderCap::None,
-    },
-    ForwarderSpec {
-        arg: "resources_fn",
-        trait_method: "list_resources",
-        params: &[ForwarderParam::Ctx, ForwarderParam::Cursor],
-        payload: Some("ListResourcesResult"),
-        cap: ForwarderCap::Resources { list_changed: true },
-    },
-    ForwarderSpec {
-        arg: "read_resource_fn",
-        trait_method: "read_resource",
-        params: &[ForwarderParam::Ctx, ForwarderParam::Str("uri")],
-        payload: Some("ReadResourceResult"),
-        cap: ForwarderCap::Resources {
-            list_changed: false,
-        },
-    },
-    ForwarderSpec {
-        arg: "resource_templates_fn",
-        trait_method: "list_resource_templates",
-        params: &[ForwarderParam::Ctx, ForwarderParam::Cursor],
-        payload: Some("ListResourceTemplatesResult"),
-        cap: ForwarderCap::Resources { list_changed: true },
-    },
-    ForwarderSpec {
-        arg: "get_task_fn",
-        trait_method: "get_task",
-        params: &[ForwarderParam::Ctx, ForwarderParam::Str("task_id")],
-        payload: Some("DetailedTask"),
-        cap: ForwarderCap::Tasks,
-    },
-    ForwarderSpec {
-        arg: "update_task_fn",
-        trait_method: "update_task",
-        params: &[
-            ForwarderParam::Ctx,
-            ForwarderParam::Str("task_id"),
-            ForwarderParam::InputResponses,
-        ],
-        payload: None,
-        cap: ForwarderCap::Tasks,
-    },
-    ForwarderSpec {
-        arg: "cancel_task_fn",
-        trait_method: "cancel_task",
-        params: &[ForwarderParam::Ctx, ForwarderParam::Str("task_id")],
-        payload: None,
-        cap: ForwarderCap::Tasks,
-    },
-];
-
-/// A forwarder argument bound to a callback method name.
-#[derive(Debug)]
-pub struct ForwarderBinding {
-    /// The spec entry for the forwarder argument.
-    pub spec: &'static ForwarderSpec,
-    /// The callback method named in the macro arguments.
-    pub fn_name: syn::Ident,
-}
-
 /// One raw argument that resolves delegated tool state.
 #[derive(Debug)]
 pub struct ToolStateParam {
@@ -302,10 +172,8 @@ impl Parse for ToolStateParam {
 #[derive(Debug, Default)]
 /// Parsed macro arguments for #[mcp_server].
 pub struct ServerMacroArgs {
-    /// Optional custom describe function name.
-    pub describe_fn: Option<syn::Ident>,
-    /// Configured `*_fn` forwarder callbacks in declaration order.
-    pub forwarders: Vec<ForwarderBinding>,
+    /// Configured `*_fn` callbacks in declaration order.
+    pub callbacks: Vec<Callback>,
     /// Optional server name override.
     pub name: Option<syn::Expr>,
     /// Optional server version override.
@@ -327,133 +195,40 @@ pub struct ServerMacroArgs {
 impl Parse for ServerMacroArgs {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
         let mut args = Self::default();
-
-        while !input.is_empty() {
-            let ident: syn::Ident = input.parse()?;
-            input.parse::<syn::Token![=]>()?;
-
-            if let Some(spec) = FORWARDERS.iter().find(|spec| ident == spec.arg) {
-                if args
-                    .forwarders
-                    .iter()
-                    .any(|binding| ptr::eq::<ForwarderSpec>(binding.spec, spec))
-                {
-                    return Err(syn::Error::new(
-                        ident.span(),
-                        format!("duplicate argument: {ident}"),
-                    ));
+        parse_arguments(input, |name| {
+            match name.to_string().as_str() {
+                _ if Callback::is_argument(name) => {
+                    args.callbacks.push(Callback::new(name, input.parse()?));
                 }
-                let fn_name: syn::Ident = input.parse()?;
-                args.forwarders.push(ForwarderBinding { spec, fn_name });
-            } else if ident == "describe_fn" {
-                let fn_name: syn::Ident = input.parse()?;
-                args.describe_fn = Some(fn_name);
-            } else if ident == "name" {
-                let expr: syn::Expr = input.parse()?;
-                args.name = Some(expr);
-            } else if ident == "version" {
-                let expr: syn::Expr = input.parse()?;
-                args.version = Some(expr);
-            } else if ident == "instructions" {
-                let expr: syn::Expr = input.parse()?;
-                args.instructions = Some(expr);
-            } else if ident == "toolset" {
-                let expr: syn::Expr = input.parse()?;
-                args.toolset = Some(parse_ident_from_expr(&expr)?);
-            } else if ident == "tools" {
-                if !args.tools.is_empty() {
-                    return Err(syn::Error::new(ident.span(), "duplicate argument: tools"));
-                }
-                let array: syn::ExprArray = input.parse()?;
-                for element in array.elems {
-                    let syn::Expr::Path(path) = element else {
-                        return Err(syn::Error::new(
-                            element.span(),
-                            "tools entries must be function paths",
-                        ));
-                    };
-                    args.tools.push(path.path);
-                }
-                if args.tools.is_empty() {
-                    return Err(syn::Error::new(ident.span(), "tools must not be empty"));
-                }
-            } else if ident == "tool_groups" {
-                if !args.tool_groups.is_empty() {
-                    return Err(syn::Error::new(
-                        ident.span(),
-                        "duplicate argument: tool_groups",
-                    ));
-                }
-                let array: syn::ExprArray = input.parse()?;
-                for element in array.elems {
-                    let syn::Expr::Path(path) = element else {
-                        return Err(syn::Error::new(
-                            element.span(),
-                            "tool_groups entries must be type paths",
-                        ));
-                    };
-                    args.tool_groups.push(path.path);
-                }
-                if args.tool_groups.is_empty() {
-                    return Err(syn::Error::new(
-                        ident.span(),
-                        "tool_groups must not be empty",
-                    ));
-                }
-            } else if ident == "tool_state_fn" {
-                if args.tool_state_fn.is_some() {
-                    return Err(syn::Error::new(
-                        ident.span(),
-                        "duplicate argument: tool_state_fn",
-                    ));
-                }
-                args.tool_state_fn = Some(input.parse()?);
-            } else if ident == "tool_state_param" {
-                if args.tool_state_param.is_some() {
-                    return Err(syn::Error::new(
-                        ident.span(),
-                        "duplicate argument: tool_state_param",
-                    ));
-                }
-                args.tool_state_param = Some(input.parse()?);
-            } else {
-                return Err(syn::Error::new(
-                    ident.span(),
-                    format!("Unknown argument: {ident}"),
-                ));
+                "name" => args.name = Some(input.parse()?),
+                "version" => args.version = Some(input.parse()?),
+                "instructions" => args.instructions = Some(input.parse()?),
+                "toolset" => args.toolset = Some(parse_ident_from_expr(&input.parse()?)?),
+                "tools" => args.tools = parse_paths(name, input)?,
+                "tool_groups" => args.tool_groups = parse_paths(name, input)?,
+                "tool_state_fn" => args.tool_state_fn = Some(input.parse()?),
+                "tool_state_param" => args.tool_state_param = Some(input.parse()?),
+                _ => return Ok(false),
             }
-
-            if !input.is_empty() {
-                input.parse::<syn::Token![,]>()?;
-            }
-        }
-
+            Ok(true)
+        })?;
         Ok(args)
     }
 }
 
 impl ServerMacroArgs {
-    /// Return true if any resource protocol method should be generated.
-    pub fn has_resource_callbacks(&self) -> bool {
-        self.forwarders
-            .iter()
-            .any(|binding| matches!(binding.spec.cap, ForwarderCap::Resources { .. }))
+    /// Return whether a callback implies the capability `cap`.
+    pub fn has_cap(&self, cap: CallbackCap) -> bool {
+        self.callbacks.iter().any(|callback| callback.cap == cap)
     }
 
-    /// Return true if resource listing capability should report list changes.
-    pub fn resources_list_changed(&self) -> bool {
-        self.forwarders.iter().any(|binding| {
-            matches!(
-                binding.spec.cap,
-                ForwarderCap::Resources { list_changed: true }
-            )
-        })
-    }
-
-    /// Return true if the Tasks extension should be declared.
-    pub fn tasks(&self) -> bool {
-        self.forwarders
-            .iter()
-            .any(|binding| binding.spec.cap == ForwarderCap::Tasks)
+    /// Return whether the resource callbacks imply list-change
+    /// notifications, or `None` without resource callbacks.
+    pub fn resources(&self) -> Option<bool> {
+        let lists = self.has_cap(CallbackCap::Resources { list_changed: true });
+        let reads = self.has_cap(CallbackCap::Resources {
+            list_changed: false,
+        });
+        (lists || reads).then_some(lists)
     }
 }

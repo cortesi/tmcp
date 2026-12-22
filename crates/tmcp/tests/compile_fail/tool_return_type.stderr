@@ -1,0 +1,5 @@
+error: a tool must return ToolResult<T>, or a Result of schema::CallToolResult, schema::CreateTaskResult, or schema::CallToolResponse
+  --> tests/compile_fail/tool_return_type.rs:10:36
+   |
+10 |     async fn echo(&self) -> Result<String> {
+   |                                    ^^^^^^

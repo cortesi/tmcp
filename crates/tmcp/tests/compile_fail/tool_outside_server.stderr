@@ -1,0 +1,5 @@
+error: a #[tool] method must be in an impl block with #[mcp_server] or #[group]
+ --> tests/compile_fail/tool_outside_server.rs:8:14
+  |
+8 |     async fn echo(&self) -> Result<CallToolResult> {
+  |              ^^^^

@@ -133,10 +133,7 @@ pub fn expand_derive_tool_response(input: &syn::DeriveInput) -> TokenStream {
     quote! {
         impl #impl_generics ::tmcp::ToolResponse for #ident #ty_generics #where_clause {
             fn into_call_tool_result(self) -> ::tmcp::schema::CallToolResult {
-                match ::tmcp::schema::CallToolResult::structured(self) {
-                    Ok(result) => result,
-                    Err(err) => ::tmcp::schema::CallToolResult::error("INTERNAL", err.to_string()),
-                }
+                ::tmcp::__private::structured_result(self)
             }
         }
     }

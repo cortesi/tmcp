@@ -167,11 +167,6 @@ mod tests {
 
     #[async_trait]
     impl ClientHandler for Answerer {
-        async fn pong(&self, _context: &ClientCtx) -> Result<()> {
-            self.event("pong".to_owned());
-            Ok(())
-        }
-
         async fn list_roots(&self, _context: &ClientCtx) -> Result<ListRootsResult> {
             Ok(ListRootsResult {
                 roots: vec![Root {
@@ -492,12 +487,11 @@ mod tests {
     #[tokio::test]
     async fn standard_requests_reach_the_client_beside_custom_requests() {
         for route in ROUTES {
-            let (answerer, mut events) = Answerer::new();
+            let (answerer, _events) = Answerer::new();
             let host = Host::start(route, Relay, answerer).await;
 
             let ping = host.call("ping", json!({})).await;
-            relayed(&ping);
-            assert_eq!(next_event(&mut events).await, "pong");
+            assert_eq!(relayed(&ping), &json!({}), "{route:?}");
 
             let roots = host.call("roots", json!({})).await;
             assert_eq!(

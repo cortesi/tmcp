@@ -1,4 +1,4 @@
-error: Unknown #[tool] flag: frobnicate
+error: Unknown #[tool] argument: frobnicate
  --> tests/compile_fail/unknown_tool_key.rs:9:12
   |
 9 |     #[tool(frobnicate)]

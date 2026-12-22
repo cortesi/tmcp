@@ -28,21 +28,12 @@ impl ClientHandler for MyClientHandler {
         Ok(())
     }
 
-    async fn pong(&self, _context: &ClientCtx) -> Result<()> {
-        println!("Server pinged us!");
-        Ok(())
-    }
-
     async fn create_message(
         &self,
         _context: &ClientCtx,
-        method: &str,
         params: schema::CreateMessageParams,
     ) -> Result<schema::CreateMessageResult> {
-        println!(
-            "Server requested message creation via {}: {:?}",
-            method, params
-        );
+        println!("Server requested message creation: {params:?}");
 
         // Extract the last message text using iter() on OneOrMany
         let last_message_text = params

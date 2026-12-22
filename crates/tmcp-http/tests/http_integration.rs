@@ -17,7 +17,7 @@ mod tests {
     use serde_json::json;
     use tmcp::{
         Arguments, Client, ClientCtx, ClientHandler, Result, Server, ServerCtx, ServerHandler,
-        ToolError,
+        TOOL_ERROR_INVALID_INPUT,
         schema::{self, *},
     };
     use tmcp_http::{ClientHttpExt, ServerHttpExt};
@@ -72,14 +72,16 @@ mod tests {
             match name.as_str() {
                 "echo" => {
                     let Some(args) = arguments else {
-                        let result: CallToolResult =
-                            ToolError::invalid_input("Missing args").into();
-                        return Ok(CallToolResponse::result(result));
+                        return Ok(
+                            CallToolResult::error(TOOL_ERROR_INVALID_INPUT, "Missing args").into(),
+                        );
                     };
                     let Some(message) = args.get::<String>("message") else {
-                        let result: CallToolResult =
-                            ToolError::invalid_input("Missing message").into();
-                        return Ok(CallToolResponse::result(result));
+                        return Ok(CallToolResult::error(
+                            TOOL_ERROR_INVALID_INPUT,
+                            "Missing message",
+                        )
+                        .into());
                     };
                     Ok(CallToolResponse::result(
                         CallToolResult::new().with_text_content(message),

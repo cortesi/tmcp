@@ -48,30 +48,6 @@ pub fn expand_meta(mut input: syn::DeriveInput, open: bool) -> TokenStream {
     let struct_name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
-    let extra_impl = if open {
-        quote! {
-            /// Set the preserved extra-field map.
-            ///
-            /// Only use this for MCP objects whose schema inherits `Result` or is otherwise
-            /// explicitly open to top-level extension fields.
-            pub fn with_extra(mut self, extra: serde_json::Map<String, serde_json::Value>) -> Self {
-                self._extra = extra;
-                self
-            }
-
-            /// Add a single preserved extra-field entry.
-            ///
-            /// Only use this for MCP objects whose schema inherits `Result` or is otherwise
-            /// explicitly open to top-level extension fields.
-            pub fn with_extra_entry(mut self, key: impl Into<String>, value: serde_json::Value) -> Self {
-                self._extra.insert(key.into(), value);
-                self
-            }
-        }
-    } else {
-        quote! {}
-    };
-
     quote! {
         #input
 
@@ -95,8 +71,6 @@ pub fn expand_meta(mut input: syn::DeriveInput, open: bool) -> TokenStream {
                     .insert(key.into(), value);
                 self
             }
-
-            #extra_impl
         }
     }
 }
