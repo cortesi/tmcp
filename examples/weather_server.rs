@@ -21,7 +21,7 @@ struct Weather {
     conditions: String,
 }
 
-/// The server. Each connection gets one of its own.
+/// The server. The factory in `main` makes one for each connection.
 #[derive(Default)]
 struct WeatherServer;
 
