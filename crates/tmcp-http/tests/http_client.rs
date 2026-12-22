@@ -67,7 +67,7 @@ mod tests {
     }
 
     /// A JSON-RPC result that answers `body`.
-    fn result(body: &Value, result: Value) -> Reply {
+    fn result(body: &Value, result: &Value) -> Reply {
         Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result})).into()
     }
 
@@ -76,7 +76,7 @@ mod tests {
         match body["method"].as_str() {
             Some("server/discover") => result(
                 body,
-                json!({
+                &json!({
                     "resultType": "complete",
                     "supportedVersions": ["2026-07-28"],
                     "capabilities": {"tools": {"listChanged": true}},
@@ -84,7 +84,7 @@ mod tests {
             ),
             Some("initialize") => result(
                 body,
-                json!({
+                &json!({
                     "protocolVersion": "2025-11-25",
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "stub", "version": "1"},
@@ -275,7 +275,7 @@ mod tests {
                 body["id"].clone(),
             )
             .into(),
-            Some("tools/list") => result(body, json!({"resultType": "complete", "tools": []})),
+            Some("tools/list") => result(body, &json!({"resultType": "complete", "tools": []})),
             _ => handshake(body),
         })
         .await;
@@ -407,8 +407,8 @@ mod tests {
         let error = client
             .listen(filter())
             .await
-            .err()
-            .expect("the server lost the stream");
+            .map(drop)
+            .expect_err("the server lost the stream");
         assert!(matches!(error, Error::Transport(_)), "got {error:?}");
     }
 

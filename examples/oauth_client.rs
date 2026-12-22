@@ -1,4 +1,4 @@
-//! OAuth-enabled client example for MCP over HTTP.
+//! MCP client with a pre-registered OAuth client ID.
 
 use std::{error::Error, sync::Arc};
 
@@ -6,7 +6,7 @@ use clap::Parser;
 use tmcp::Client;
 use tmcp_http::{
     ClientHttpExt,
-    auth::{OAuth2CallbackServer, OAuth2Client, OAuth2Config},
+    auth::{OAuth2CallbackServer, OAuth2Client, OAuth2Config, ProtectedResource},
 };
 use tracing::{Level, info, subscriber};
 use tracing_subscriber::FmtSubscriber;
@@ -19,7 +19,8 @@ struct Args {
     #[arg(short, long)]
     endpoint: String,
 
-    /// OAuth client ID
+    /// OAuth client ID, registered with the redirect URL
+    /// `http://localhost:PORT/callback`
     #[arg(short, long)]
     client_id: String,
 
@@ -27,25 +28,9 @@ struct Args {
     #[arg(short = 's', long)]
     client_secret: Option<String>,
 
-    /// OAuth authorization URL
-    #[arg(short, long)]
-    auth_url: String,
-
-    /// OAuth token URL
-    #[arg(short, long)]
-    token_url: String,
-
-    /// OAuth redirect URL (default: http://localhost:8080/callback)
-    #[arg(short, long, default_value = "http://localhost:8080/callback")]
-    redirect_url: String,
-
-    /// OAuth scopes (comma-separated)
-    #[arg(long, default_value = "")]
-    scopes: String,
-
-    /// Resource identifier for the MCP server
-    #[arg(short = 'r', long)]
-    resource: String,
+    /// OAuth scopes (default: those of the server)
+    #[arg(long, value_delimiter = ',')]
+    scopes: Vec<String>,
 
     /// Callback server port
     #[arg(short = 'p', long, default_value = "8080")]
@@ -54,101 +39,57 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    // Set up logging
     let subscriber = FmtSubscriber::builder()
         .with_max_level(Level::INFO)
         .finish();
     subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
-
     let args = Args::parse();
 
-    // Parse scopes
-    let scopes: Vec<String> = if args.scopes.is_empty() {
-        vec![]
+    // Find the authorization server of the MCP server
+    let resource = ProtectedResource::discover(&args.endpoint, None).await?;
+    let server = resource.authorization_server(None).await?;
+    info!("The authorization server is {}", server.issuer);
+
+    let scopes = if args.scopes.is_empty() {
+        resource.scopes()
     } else {
         args.scopes
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .collect()
     };
-
-    // Create OAuth configuration
-    let oauth_config = OAuth2Config {
-        client_id: args.client_id,
-        client_secret: args.client_secret,
-        auth_url: args.auth_url,
-        token_url: args.token_url,
-        redirect_url: args.redirect_url,
-        resource: args.resource,
-        scopes,
-        issuer: None,
-        iss_parameter_supported: false,
-    };
-
-    // Create OAuth client and bind the callback server before opening the
-    // browser
-    let oauth_client = OAuth2Client::new(oauth_config)?;
-    let callback_server = OAuth2CallbackServer::new(args.port).await?;
-
-    // Begin the authorization flow
-    let flow = oauth_client.begin_authorization();
-    let auth_url = flow.auth_url().clone();
-
-    info!("Opening browser for authorization...");
-    info!("If the browser doesn't open, visit: {}", auth_url);
-
-    // Try to open the browser
-    if let Err(e) = webbrowser::open(auth_url.as_str()) {
-        eprintln!("Failed to open browser: {e}");
-        eprintln!("Please visit the URL manually: {auth_url}");
+    let redirect_url = format!("http://localhost:{}/callback", args.port);
+    let mut config = OAuth2Config::new(
+        &server,
+        args.client_id,
+        redirect_url,
+        &resource.metadata.resource,
+    )?
+    .with_scopes(scopes);
+    if let Some(secret) = args.client_secret {
+        config = config.with_client_secret(secret);
     }
+    let oauth = Arc::new(OAuth2Client::new(config)?);
 
-    info!("Waiting for OAuth callback on port {}...", args.port);
-    let callback = callback_server.wait_for_callback().await?;
+    // Direct the user to the authorization server, and wait for the redirect
+    let callback_server = OAuth2CallbackServer::new(args.port).await?;
+    let flow = oauth.begin_authorization();
+    info!("Opening the browser at {}", flow.auth_url());
+    if let Err(e) = webbrowser::open(flow.auth_url().as_str()) {
+        eprintln!("Failed to open the browser: {e}. Visit the URL yourself.");
+    }
+    let callback = callback_server.wait_for_callback(&flow).await?;
+    oauth.exchange_code(flow, callback).await?;
 
-    info!("Received authorization code, exchanging for token...");
-
-    // Exchange code for token
-    let _token = oauth_client.exchange_code(flow, callback).await?;
-    info!("Successfully obtained access token");
-
-    // Create MCP client with OAuth
-    let oauth_client_arc = Arc::new(oauth_client);
+    // Connect with the token
     let mut client = Client::new("oauth-example", "1.0.0");
-
-    info!(
-        "Connecting to MCP server at {} with OAuth...",
-        args.endpoint
-    );
-    let init_result = client
-        .connect_http_with_oauth(&args.endpoint, oauth_client_arc)
+    let server = client
+        .connect_http_with_oauth(&args.endpoint, oauth)
         .await?;
-
-    info!("Connected successfully!");
-    info!("Server capabilities: {:?}", init_result.capabilities);
-    info!("Server info: {:?}", init_result.server_info);
-
-    // Example: List available tools
-    let tools = client.list_tools(None).await?;
-    info!("Available tools:");
-    for tool in tools.tools {
+    info!("Connected: {:?}", server.server_info);
+    for tool in client.list_tools(None).await?.tools {
         info!(
             "  - {}: {}",
             tool.name,
             tool.description.unwrap_or_default()
         );
     }
-
-    // Example: List available resources
-    let resources = client.list_resources(None).await?;
-    info!("Available resources:");
-    for resource in resources.resources {
-        info!(
-            "  - {}: {}",
-            resource.uri,
-            resource.description.unwrap_or_default()
-        );
-    }
-
     Ok(())
 }

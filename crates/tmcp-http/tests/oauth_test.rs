@@ -9,11 +9,10 @@ mod tests {
 
     use async_trait::async_trait;
     use tmcp_http::auth::{
-        ClientMetadata, DynamicRegistrationConfig, OAuth2CallbackServer, OAuth2Client,
-        OAuth2Config, OAuth2Token, TokenStore, TokenStoreGuard,
+        AuthorizationFlow, OAuth2CallbackServer, OAuth2Client, OAuth2Config, OAuth2Token,
+        TokenStore, TokenStoreGuard,
     };
     use tokio::{
-        net::TcpStream,
         sync::Mutex as TokioMutex,
         time::{Duration, timeout},
     };
@@ -28,8 +27,7 @@ mod tests {
             redirect_url: "http://localhost:8080/callback".to_string(),
             resource: "http://localhost:9090/api".to_string(),
             scopes: vec!["read".to_string(), "write".to_string()],
-            issuer: None,
-            iss_parameter_supported: false,
+            ..OAuth2Config::default()
         };
 
         let oauth_client = OAuth2Client::new(config).unwrap();
@@ -47,8 +45,7 @@ mod tests {
             redirect_url: "http://localhost:8080/callback".to_string(),
             resource: "http://localhost:9090/api".to_string(),
             scopes: vec!["read".to_string()],
-            issuer: None,
-            iss_parameter_supported: false,
+            ..OAuth2Config::default()
         };
 
         let oauth_client = OAuth2Client::new(config).unwrap();
@@ -66,157 +63,90 @@ mod tests {
         assert!(url_str.contains("scope=read"));
     }
 
+    /// Begin a flow at a server with the issuer `https://auth.example.com`,
+    /// and return the flow with its client and its state.
+    fn begin_flow() -> (OAuth2Client, AuthorizationFlow, String) {
+        let client = OAuth2Client::new(OAuth2Config {
+            client_id: "client".to_string(),
+            auth_url: "http://localhost:9090/authorize".to_string(),
+            token_url: "http://localhost:9090/token".to_string(),
+            redirect_url: "http://localhost:8080/callback".to_string(),
+            issuer: Some("https://auth.example.com".to_string()),
+            ..OAuth2Config::default()
+        })
+        .unwrap();
+        let flow = client.begin_authorization();
+        let state = flow
+            .auth_url()
+            .query_pairs()
+            .find(|(name, _)| name == "state")
+            .map(|(_, state)| state.into_owned())
+            .expect("the URL has a state");
+        (client, flow, state)
+    }
+
     #[tokio::test]
-    async fn test_callback_server() {
+    async fn the_callback_server_waits_for_the_response_of_its_flow() {
+        let (_client, flow, state) = begin_flow();
         let server = OAuth2CallbackServer::bind_loopback()
             .await
             .expect("callback server");
         assert_ne!(server.port(), 0);
-        let redirect_url = server.redirect_url();
-
-        // The listener is bound eagerly, so the client can connect immediately.
-        let client_task = tokio::spawn(async move {
-            let client = reqwest::Client::new();
-            let _response = client
-                .get(format!("{redirect_url}?code=test_code&state=test_state"))
-                .send()
-                .await
-                .expect("callback request failed");
-        });
-
-        let result = timeout(Duration::from_secs(5), server.wait_for_callback()).await;
-
-        match result {
-            Ok(Ok(callback)) => {
-                assert_eq!(callback.code, "test_code");
-                assert_eq!(callback.state, "test_state");
-                assert_eq!(callback.iss, None);
-            }
-            Ok(Err(e)) => panic!("Callback server error: {e}"),
-            Err(_) => panic!("Callback server timed out"),
-        }
-
-        client_task.await.expect("callback client task failed");
-    }
-
-    #[tokio::test]
-    async fn test_callback_server_ignores_other_paths() {
-        let server = OAuth2CallbackServer::bind_loopback()
-            .await
-            .expect("callback server");
         let base_url = format!("http://127.0.0.1:{}", server.port());
-
-        let client_task = tokio::spawn(async move {
-            let client = reqwest::Client::new();
-
-            // A stray request (e.g. a favicon probe) receives 404 and the
-            // server keeps waiting for the real callback.
-            let favicon = client
-                .get(format!("{base_url}/favicon.ico"))
-                .send()
+        let get = async |target: String| {
+            let response = reqwest::get(format!("{base_url}{target}"))
                 .await
-                .expect("favicon request failed");
-            assert_eq!(favicon.status(), reqwest::StatusCode::NOT_FOUND);
+                .expect("callback request");
+            (response.status().as_u16(), response.text().await.unwrap())
+        };
 
-            let callback = client
-                .get(format!(
-                    "{base_url}/callback?code=test_code&state=test_state"
-                ))
-                .send()
-                .await
-                .expect("callback request failed");
-            assert_eq!(callback.status(), reqwest::StatusCode::OK);
-        });
+        // The listener is bound eagerly, so the browser can come first. No
+        // stray request ends the wait.
+        assert_eq!(get("/favicon.ico".to_owned()).await.0, 404);
+        assert_eq!(get("/callback".to_owned()).await.0, 400);
+        assert_eq!(get("/callback?code=no_state".to_owned()).await.0, 400);
+        get("/callback?code=other&state=other".to_owned()).await;
+        let (status, page) =
+            get("/callback?error=access_denied&error_description=EVIL&state=x".to_owned()).await;
+        assert_eq!(status, 200);
+        assert!(!page.contains("EVIL"));
+        get(format!("/callback?code=test_code&state={state}")).await;
 
-        let callback = timeout(Duration::from_secs(5), server.wait_for_callback())
+        let callback = timeout(Duration::from_secs(5), server.wait_for_callback(&flow))
             .await
-            .expect("callback server timed out")
-            .expect("callback failed");
-        assert_eq!(callback.code, "test_code");
-        assert_eq!(callback.state, "test_state");
-
-        client_task.await.expect("callback client task failed");
+            .expect("the callback arrived")
+            .expect("callback");
+        assert_eq!(
+            callback,
+            format!("code=test_code&state={state}").parse().unwrap()
+        );
     }
 
     #[tokio::test]
-    async fn test_callback_server_surfaces_oauth_errors() {
-        let server = OAuth2CallbackServer::bind_loopback()
-            .await
-            .expect("callback server");
-        let redirect_url = server.redirect_url();
-
-        let client_task = tokio::spawn(async move {
-            let client = reqwest::Client::new();
-            let response = client
-                .get(format!(
-                    "{redirect_url}?error=access_denied&error_description=User%20cancelled"
-                ))
-                .send()
+    async fn an_error_redirect_counts_only_from_the_issuer_of_its_flow() {
+        for (iss, reported) in [
+            ("https://other.example.com", false),
+            ("https://auth.example.com", true),
+        ] {
+            let (client, flow, state) = begin_flow();
+            let server = OAuth2CallbackServer::bind_loopback()
                 .await
-                .expect("error redirect failed");
-            assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
-        });
-
-        let err = timeout(Duration::from_secs(5), server.wait_for_callback())
+                .expect("callback server");
+            let page = reqwest::get(format!(
+                "{}?error=access_denied&error_description=TEXT&state={state}&iss={iss}",
+                server.redirect_url()
+            ))
             .await
-            .expect("callback server timed out")
-            .expect_err("expected OAuth error");
-        let message = err.to_string();
-        assert!(message.contains("access_denied"), "got: {message}");
-        assert!(message.contains("User cancelled"), "got: {message}");
-
-        client_task.await.expect("error redirect task failed");
-    }
-
-    #[tokio::test]
-    async fn test_callback_server_oversized_request() {
-        use tokio::io::AsyncWriteExt;
-
-        let server = OAuth2CallbackServer::bind_loopback()
+            .expect("callback request")
+            .text()
             .await
-            .expect("callback server");
-        let addr = format!("127.0.0.1:{}", server.port());
+            .unwrap();
+            assert!(!page.contains("TEXT"));
 
-        let client_task = tokio::spawn(async move {
-            let mut stream = TcpStream::connect(&addr).await.expect("connect");
-            let big_query = "a".repeat(3000);
-            let request = format!(
-                "GET /callback?code={big_query}&state=test HTTP/1.1\r\nHost: localhost\r\n\r\n"
-            );
-            stream
-                .write_all(request.as_bytes())
-                .await
-                .expect("failed to send oversized request");
-        });
-
-        let result = server.wait_for_callback().await;
-        assert!(result.is_err());
-
-        client_task.await.expect("oversized request task failed");
-    }
-
-    #[tokio::test]
-    async fn test_callback_server_malformed_request() {
-        use tokio::io::AsyncWriteExt;
-
-        let server = OAuth2CallbackServer::bind_loopback()
-            .await
-            .expect("callback server");
-        let addr = format!("127.0.0.1:{}", server.port());
-
-        let client_task = tokio::spawn(async move {
-            let mut stream = TcpStream::connect(&addr).await.expect("connect");
-            let request = "GET /callback?code=test_code HTTP/1.1\r\nHost: localhost\r\n\r\n";
-            stream
-                .write_all(request.as_bytes())
-                .await
-                .expect("failed to send malformed request");
-        });
-
-        let result = server.wait_for_callback().await;
-        assert!(result.is_err());
-
-        client_task.await.expect("malformed request task failed");
+            let callback = server.wait_for_callback(&flow).await.expect("callback");
+            let error = client.exchange_code(flow, callback).await.unwrap_err();
+            assert_eq!(error.to_string().contains("TEXT"), reported, "{error}");
+        }
     }
 
     #[tokio::test]
@@ -231,8 +161,7 @@ mod tests {
             redirect_url: "http://localhost:8080/callback".to_string(),
             resource: "http://localhost:9090/api".to_string(),
             scopes: vec!["read".to_string()],
-            issuer: None,
-            iss_parameter_supported: false,
+            ..OAuth2Config::default()
         };
 
         let oauth_client = OAuth2Client::new(config).unwrap();
@@ -258,83 +187,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_register_dynamic_with_caller_metadata() {
-        use axum::{Json, Router, extract::State, routing::post};
-        use serde_json::Value;
-        use tokio::{net::TcpListener, sync::oneshot};
-
-        #[derive(Clone)]
-        struct Ctx {
-            captured: Arc<StdMutex<Option<Value>>>,
-        }
-
-        async fn registration_handler(
-            State(ctx): State<Ctx>,
-            Json(body): Json<Value>,
-        ) -> Json<Value> {
-            *ctx.captured.lock().expect("captured registration body") = Some(body.clone());
-
-            let mut response = body.as_object().cloned().unwrap_or_default();
-            response.insert(
-                "client_id".to_string(),
-                Value::String("registered".to_string()),
-            );
-            Json(Value::Object(response))
-        }
-
-        let captured = Arc::new(StdMutex::new(None));
-        let router = Router::new()
-            .route("/register", post(registration_handler))
-            .with_state(Ctx {
-                captured: captured.clone(),
-            });
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = oneshot::channel();
-        tokio::spawn(async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async {
-                    rx.await.ok();
-                })
-                .await
-                .unwrap();
-        });
-
-        let mut metadata = ClientMetadata::new("Custom", "http://localhost/callback")
-            .with_resource("http://localhost/resource")
-            .with_token_endpoint_auth_method("none");
-        metadata.additional.insert(
-            "software_statement".to_string(),
-            Value::String("signed-statement".to_string()),
-        );
-
-        let oauth_client = OAuth2Client::register_dynamic(DynamicRegistrationConfig {
-            auth_url: format!("http://{addr}/authorize"),
-            token_url: format!("http://{addr}/token"),
-            resource: "http://localhost/resource".to_string(),
-            registration_endpoint: Some(format!("http://{addr}/register")),
-            metadata,
-            issuer: None,
-            iss_parameter_supported: false,
-        })
-        .await
-        .unwrap();
-
-        let registered = captured
-            .lock()
-            .expect("captured registration body")
-            .take()
-            .unwrap();
-        assert_eq!(registered["client_name"], "Custom");
-        assert_eq!(registered["software_statement"], "signed-statement");
-        assert_eq!(registered["token_endpoint_auth_method"], "none");
-
-        drop(oauth_client);
-        tx.send(()).ok();
-    }
-
-    #[tokio::test]
     async fn test_token_refresh() {
         let config = OAuth2Config {
             client_id: "test_client_id".to_string(),
@@ -344,8 +196,7 @@ mod tests {
             redirect_url: "http://localhost:8080/callback".to_string(),
             resource: "http://localhost:9090/api".to_string(),
             scopes: vec!["read".to_string()],
-            issuer: None,
-            iss_parameter_supported: false,
+            ..OAuth2Config::default()
         };
 
         let oauth_client = OAuth2Client::new(config).unwrap();
@@ -424,9 +275,7 @@ mod tests {
             token_url: format!("http://{addr}/token"),
             redirect_url: "http://localhost:1/callback".to_string(),
             resource: "http://resource".to_string(),
-            scopes: vec![],
-            issuer: None,
-            iss_parameter_supported: false,
+            ..OAuth2Config::default()
         };
 
         let oauth_client = OAuth2Client::new(config).unwrap();
@@ -508,9 +357,7 @@ mod tests {
             token_url: format!("http://{addr}/token"),
             redirect_url: "http://localhost:1/callback".to_string(),
             resource: "http://resource".to_string(),
-            scopes: vec![],
-            issuer: None,
-            iss_parameter_supported: false,
+            ..OAuth2Config::default()
         };
 
         let oauth_client = OAuth2Client::new(config).unwrap();
@@ -659,9 +506,7 @@ mod tests {
             token_url: format!("http://{addr}/token"),
             redirect_url: "http://localhost:1/callback".to_string(),
             resource: "http://resource".to_string(),
-            scopes: vec![],
-            issuer: None,
-            iss_parameter_supported: false,
+            ..OAuth2Config::default()
         };
 
         let store_token = OAuth2Token {
@@ -733,9 +578,7 @@ mod tests {
             token_url: format!("http://{addr}/token"),
             redirect_url: "http://localhost:1/callback".to_string(),
             resource: "http://resource".to_string(),
-            scopes: vec![],
-            issuer: None,
-            iss_parameter_supported: false,
+            ..OAuth2Config::default()
         };
 
         let initial = OAuth2Token {
@@ -814,9 +657,7 @@ mod tests {
             token_url: format!("http://{addr}/token"),
             redirect_url: "http://localhost:1/callback".to_string(),
             resource: "http://resource".to_string(),
-            scopes: vec![],
-            issuer: None,
-            iss_parameter_supported: false,
+            ..OAuth2Config::default()
         };
 
         let store = MemoryTokenStore::new(None);
@@ -890,9 +731,7 @@ mod tests {
             token_url: format!("http://{addr}/token"),
             redirect_url: "http://localhost:1/callback".to_string(),
             resource: "http://resource".to_string(),
-            scopes: vec![],
-            issuer: None,
-            iss_parameter_supported: false,
+            ..OAuth2Config::default()
         };
 
         let store_token = OAuth2Token {
@@ -952,14 +791,12 @@ mod tests {
             token_url: format!("http://{addr}/token"),
             redirect_url: "http://localhost:1/callback".to_string(),
             resource: "http://resource".to_string(),
-            scopes: vec![],
-            issuer: None,
-            iss_parameter_supported: false,
+            ..OAuth2Config::default()
         };
 
         let oauth_client = OAuth2Client::new(config)
             .unwrap()
-            .with_refresh_timeout(Duration::from_millis(200));
+            .with_request_timeout(Duration::from_millis(200));
         oauth_client
             .set_token(OAuth2Token {
                 access_token: "expired".to_string(),

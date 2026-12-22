@@ -142,6 +142,7 @@ fn initialize_param(message: &JSONRPCMessage) -> Option<&Value> {
 }
 
 /// Why a GET stream ended.
+#[derive(Debug)]
 enum StreamEnd {
     /// The server has no GET stream.
     Unsupported,
@@ -158,13 +159,10 @@ pub async fn run_event_stream(connection: &Connection) {
     let mut backoff = RECONNECT_MIN;
     loop {
         let connected_at = Instant::now();
-        match read_event_stream(connection).await {
-            Ok(StreamEnd::Unsupported) => {
-                debug!("The server has no GET stream");
-                return;
-            }
-            Ok(StreamEnd::Closed) => debug!("The GET stream closed"),
-            Err(error) => debug!("The GET stream failed: {error}"),
+        let end = read_event_stream(connection).await;
+        debug!("The GET stream ended: {end:?}");
+        if matches!(end, Ok(StreamEnd::Unsupported)) {
+            return;
         }
         // A stream that stayed up for a while resets the backoff.
         if connected_at.elapsed() >= RECONNECT_MAX {

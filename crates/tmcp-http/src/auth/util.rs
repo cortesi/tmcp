@@ -1,6 +1,7 @@
-//! Shared URL and header helpers used across the OAuth client and server code.
+//! Shared URL, header, and HTTP helpers used across the OAuth client and
+//! server code.
 
-use reqwest::header::HeaderValue;
+use reqwest::{ClientBuilder, header::HeaderValue, redirect::Policy};
 use tmcp::Error;
 use url::Url;
 
@@ -20,6 +21,18 @@ pub fn require_https_or_loopback(url: &str, context: &str) -> Result<(), Error> 
         scheme => Err(Error::InvalidConfiguration(format!(
             "Invalid {context}: unsupported scheme '{scheme}'"
         ))),
+    }
+}
+
+/// Return the builder of an HTTP client for the OAuth endpoint `url`. It
+/// follows no redirect, because the body of a repeated request would carry
+/// credentials to another place, and uses no proxy for a loopback host.
+pub fn http_client_builder(url: &str) -> ClientBuilder {
+    let builder = reqwest::Client::builder().redirect(Policy::none());
+    if is_loopback_http_url(url) {
+        builder.no_proxy()
+    } else {
+        builder
     }
 }
 
