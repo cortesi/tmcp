@@ -28,14 +28,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for AuthenticatedConnection {
-        async fn initialize(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("oauth-server")
+        async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("oauth-server")
                 .with_version("0.1.0")
                 .with_capabilities(ServerCapabilities::default().with_tools(None)))
         }
@@ -55,7 +49,6 @@ mod tests {
             context: &ServerCtx,
             name: String,
             _arguments: Option<Arguments>,
-            _task: Option<TaskMetadata>,
         ) -> Result<CallToolResponse> {
             if name != "whoami" {
                 return Err(tmcp::Error::ToolNotFound(name));

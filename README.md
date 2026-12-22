@@ -26,9 +26,10 @@ both client and server roles with async/await APIs.
 
 ## Features
 
-- **Full MCP Protocol Support**: Implements the latest MCP specification (2025-11-25)
+- **Two Protocol Eras**: Implements MCP 2026-07-28 and the legacy revisions 2025-11-25 and
+  2025-06-18, on clients and servers. See [docs/protocol-eras.md](docs/protocol-eras.md)
 - **Client & Server**: Build both MCP clients and servers with ergonomic APIs
-- **Multiple Transports**: TCP/IP and stdio transport layers
+- **Multiple Transports**: TCP/IP, Unix sockets, stdio, and Streamable HTTP
 - **OAuth 2.0 Authentication**: Complete OAuth 2.0 support including:
   - Authorization Code Flow with PKCE
   - Dynamic client registration (RFC7591)
@@ -135,8 +136,8 @@ From `./examples/weather_server.rs`
 use serde_json::json;
 use tmcp::{
     Result, Server, ServerCtx, ToolError, ToolResult, mcp_server,
-    schema::{ClientCapabilities, Implementation, InitializeResult, LoggingLevel, ServerNotification},
-    tool, tool_params, tool_result,
+    schema::{LoggingLevel, ServerDescription, ServerNotification},
+    tool_params, tool_result,
 };
 
 /// Example server.
@@ -188,33 +189,24 @@ struct LogResponse {
     logged: bool,
 }
 
-// The `mcp_server` macro generates the necessary boilerplate to expose methods as MCP tools.
-#[mcp_server(initialize_fn = initialize)]
+// The `mcp_server` macro generates the necessary boilerplate to expose methods
+// as MCP tools.
+#[mcp_server(describe_fn = describe)]
 impl WeatherServer {
-    /// Customize initialize to advertise logging support.
-    async fn initialize(
-        &self,
-        _ctx: &ServerCtx,
-        protocol_version: schema::ProtocolVersion,
-        _capabilities: ClientCapabilities,
-        _client_info: Implementation,
-    ) -> Result<InitializeResult> {
-        let init = InitializeResult::new("weather_server")
+    /// Customize the description to advertise logging support.
+    async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
+        let init = ServerDescription::new("weather_server")
             .with_version(env!("CARGO_PKG_VERSION"))
             .with_tools(Some(true))
             .with_logging()
-            .with_instructions("Minimal weather server example")
-            .with_mcp_version(protocol_version);
+            .with_instructions("Minimal weather server example");
         Ok(init)
     }
 
     // The doc comment becomes the tool's description in the MCP schema.
     #[tool]
     /// Get current weather for a city
-    async fn get_weather(
-        &self,
-        params: WeatherParams,
-    ) -> ToolResult<WeatherResponse> {
+    async fn get_weather(&self, params: WeatherParams) -> ToolResult<WeatherResponse> {
         // Simulate weather API call
         let temperature = 22.5;
         let conditions = "Partly cloudy";
@@ -264,14 +256,15 @@ tracing/logging subscriber that writes human-readable logs to `stdout`, and do n
 
 `Client` and `Server` use the same ordered protocol-version configuration. The first client value
 is its preferred version. The first server value is its latest version. Each value must be a valid
-MCP release date.
+MCP release date. A set with 2026-07-28 and a legacy version serves and reaches peers of both eras;
+[docs/protocol-eras.md](docs/protocol-eras.md) explains how each side finds the era.
 
 ```rust
 use tmcp::schema::{ProtocolVersion, SupportedProtocolVersions};
 
 let versions = SupportedProtocolVersions::new([
-    "2025-11-25".parse::<ProtocolVersion>().unwrap(),
-    "2025-06-18".parse::<ProtocolVersion>().unwrap(),
+    ProtocolVersion::V2026_07_28,
+    ProtocolVersion::V2025_11_25,
 ]).unwrap();
 
 let client = tmcp::Client::new("example-client", "1.0.0")
@@ -280,8 +273,10 @@ let server = tmcp::Server::new(WeatherServer::default)
     .with_protocol_versions(versions);
 ```
 
-The server returns the requested version when it supports that version. Otherwise, it returns its
-latest version. The client disconnects if the returned version is not in its configured set.
+In a legacy session, the server returns the requested version when it supports that version.
+Otherwise, it returns its latest legacy version. The client disconnects if the returned version is
+not in its configured set. A modern request names its version, and a server that does not support
+it answers `-32022` with the versions that it supports.
 
 `PreparedToolResultContract` compiles an output schema once.
 It also selects the extraction mode for each call. `Text` and `Content` modes do not validate the

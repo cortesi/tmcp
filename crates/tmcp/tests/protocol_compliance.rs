@@ -67,14 +67,8 @@ impl TestConnection {
 
 #[async_trait]
 impl ServerHandler for TestConnection {
-    async fn initialize(
-        &self,
-        _context: &ServerCtx,
-        _protocol_version: ProtocolVersion,
-        _capabilities: ClientCapabilities,
-        _client_info: Implementation,
-    ) -> Result<InitializeResult> {
-        Ok(InitializeResult::new("test-server")
+    async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+        Ok(ServerDescription::new("test-server")
             .with_version("1.0.0")
             .with_tools(Some(true)))
     }
@@ -96,7 +90,6 @@ impl ServerHandler for TestConnection {
         _context: &ServerCtx,
         name: String,
         arguments: Option<Arguments>,
-        _task: Option<TaskMetadata>,
     ) -> Result<CallToolResponse> {
         match name.as_str() {
             "echo" => {
@@ -177,7 +170,7 @@ mod tests {
         let mut args = HashMap::new();
         args.insert("message".to_string(), json!("Hello, World!"));
         let result = conn
-            .call_tool(&context, "echo".to_string(), Some(args.into()), None)
+            .call_tool(&context, "echo".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -191,7 +184,7 @@ mod tests {
         // Test error on missing arguments
         let context = create_test_context();
         let error = conn
-            .call_tool(&context, "echo".to_string(), None, None)
+            .call_tool(&context, "echo".to_string(), None)
             .await
             .unwrap()
             .into_result()
@@ -203,7 +196,7 @@ mod tests {
         let mut args = HashMap::new();
         args.insert("wrong_field".to_string(), json!("value"));
         let error = conn
-            .call_tool(&context, "echo".to_string(), Some(args.into()), None)
+            .call_tool(&context, "echo".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -228,7 +221,7 @@ mod tests {
         args.insert("a".to_string(), json!(5));
         args.insert("b".to_string(), json!(3));
         let result = conn
-            .call_tool(&context, "add".to_string(), Some(args.into()), None)
+            .call_tool(&context, "add".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -245,7 +238,7 @@ mod tests {
         args.insert("a".to_string(), json!(1.5));
         args.insert("b".to_string(), json!(2.5));
         let result = conn
-            .call_tool(&context, "add".to_string(), Some(args.into()), None)
+            .call_tool(&context, "add".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -262,7 +255,7 @@ mod tests {
         args.insert("a".to_string(), json!(-5));
         args.insert("b".to_string(), json!(3));
         let result = conn
-            .call_tool(&context, "add".to_string(), Some(args.into()), None)
+            .call_tool(&context, "add".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -276,7 +269,7 @@ mod tests {
         // Test error on missing arguments
         let context = create_test_context();
         let error = conn
-            .call_tool(&context, "add".to_string(), None, None)
+            .call_tool(&context, "add".to_string(), None)
             .await
             .unwrap()
             .into_result()
@@ -288,7 +281,7 @@ mod tests {
         let mut args = HashMap::new();
         args.insert("b".to_string(), json!(5));
         let error = conn
-            .call_tool(&context, "add".to_string(), Some(args.into()), None)
+            .call_tool(&context, "add".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -300,7 +293,7 @@ mod tests {
         let mut args = HashMap::new();
         args.insert("a".to_string(), json!(5));
         let error = conn
-            .call_tool(&context, "add".to_string(), Some(args.into()), None)
+            .call_tool(&context, "add".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()

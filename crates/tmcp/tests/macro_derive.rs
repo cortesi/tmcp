@@ -38,7 +38,6 @@ mod tests {
     async fn delegated_echo(
         state: &DelegatedState,
         _ctx: &ServerCtx,
-        _task: Option<TaskMetadata>,
         params: EchoParams,
     ) -> ToolResult<PingResponse> {
         Ok(PingResponse {
@@ -158,22 +157,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delegated_tools_preserve_schema_tasks_and_dispatch() {
+    async fn delegated_tools_preserve_schema_and_dispatch() {
         let server = DelegatingServer {
             prefix: "state:".to_string(),
         };
         let ctx = TestServerContext::new();
-
-        let init = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
-        assert!(init.capabilities.tasks.is_some());
 
         let tools = server.list_tools(ctx.ctx(), None).await.unwrap();
         assert_eq!(tools.tools.len(), 1);
@@ -188,19 +176,12 @@ mod tests {
             serde_json::json!(["message"])
         );
         assert!(tool.output_schema.is_some());
-        assert!(matches!(
-            tool.execution
-                .as_ref()
-                .and_then(|execution| execution.task_support.as_ref()),
-            Some(ToolTaskSupport::Optional)
-        ));
 
         let result = server
             .call_tool(
                 ctx.ctx(),
                 "delegated_echo".to_string(),
                 Some(tmcp::Arguments::new().insert("message", "hello")),
-                None,
             )
             .await
             .unwrap()
@@ -216,7 +197,6 @@ mod tests {
                 ctx.ctx(),
                 "delegated_echo".to_string(),
                 Some(tmcp::Arguments::new().insert("message", "blocked")),
-                None,
             )
             .await
             .unwrap()
@@ -236,16 +216,6 @@ mod tests {
             <DelegatedTools as ToolGroup>::NAMES,
             ["delegated_echo", "delegated_upper"]
         );
-        let init = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
-        assert!(init.capabilities.tasks.is_some());
         let tools = server.list_tools(ctx.ctx(), None).await.unwrap();
         assert_eq!(tools.tools.len(), 2);
         assert!(tools.tools.iter().all(|tool| {
@@ -270,7 +240,6 @@ mod tests {
                         .insert("message", "hello")
                         .insert("tenant_id", "acme"),
                 ),
-                None,
             )
             .await
             .unwrap()
@@ -320,7 +289,6 @@ mod tests {
                         .insert("message", "hello")
                         .insert("tenant_id", "acme"),
                 ),
-                None,
             )
             .await
             .unwrap()
@@ -382,16 +350,8 @@ mod tests {
     async fn delegated_handler_forwards_omitted_methods_and_keeps_overrides() {
         let server = DelegatingHandler { inner: TestServer };
         let ctx = TestServerContext::new();
-        let init = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(init.server_info.name, "test_server");
+        let init = server.describe(ctx.ctx()).await.unwrap();
+        assert_eq!(init.server_info.as_ref().unwrap().name, "test_server");
         assert!(
             server
                 .list_tools(ctx.ctx(), None)
@@ -414,19 +374,11 @@ mod tests {
         let server = TestServer;
         let ctx = TestServerContext::new();
 
-        let result = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
+        let result = server.describe(ctx.ctx()).await.unwrap();
 
         assert_eq!(TestServer::NAMES, ["echo", "add", "multiply", "ping"]);
 
-        assert_eq!(result.server_info.name, "test_server");
+        assert_eq!(result.server_info.as_ref().unwrap().name, "test_server");
         assert_eq!(
             result.instructions,
             Some("Test server with echo and add tools".to_string())
@@ -477,7 +429,7 @@ mod tests {
         args.insert("message".to_string(), serde_json::json!("hello"));
 
         let result = server
-            .call_tool(ctx.ctx(), "echo".to_string(), Some(args.into()), None)
+            .call_tool(ctx.ctx(), "echo".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -493,7 +445,7 @@ mod tests {
         args.insert("b".to_string(), serde_json::json!(2.5));
 
         let result = server
-            .call_tool(ctx.ctx(), "add".to_string(), Some(args.into()), None)
+            .call_tool(ctx.ctx(), "add".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -509,7 +461,7 @@ mod tests {
         args.insert("b".to_string(), serde_json::json!(4.0));
 
         let result = server
-            .call_tool(ctx.ctx(), "multiply".to_string(), Some(args.into()), None)
+            .call_tool(ctx.ctx(), "multiply".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -520,7 +472,7 @@ mod tests {
         }
 
         let result = server
-            .call_tool(ctx.ctx(), "ping".to_string(), None, None)
+            .call_tool(ctx.ctx(), "ping".to_string(), None)
             .await
             .unwrap()
             .into_result()
@@ -538,14 +490,14 @@ mod tests {
 
         // Unknown tool
         let err = server
-            .call_tool(ctx.ctx(), "unknown".to_string(), None, None)
+            .call_tool(ctx.ctx(), "unknown".to_string(), None)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::ToolNotFound(_)));
 
         // Missing arguments
         let result = server
-            .call_tool(ctx.ctx(), "echo".to_string(), None, None)
+            .call_tool(ctx.ctx(), "echo".to_string(), None)
             .await
             .unwrap()
             .into_result()
@@ -558,7 +510,7 @@ mod tests {
         args.insert("b".to_string(), serde_json::json!(2.0));
 
         let result = server
-            .call_tool(ctx.ctx(), "add".to_string(), Some(args.into()), None)
+            .call_tool(ctx.ctx(), "add".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -570,17 +522,11 @@ mod tests {
     #[derive(Debug, Default)]
     struct CustomInitServer;
 
-    #[mcp_server(initialize_fn = custom_init)]
+    #[mcp_server(describe_fn = custom_init)]
     /// Server with custom initialization
     impl CustomInitServer {
-        async fn custom_init(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("custom_init_server")
+        async fn custom_init(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("custom_init_server")
                 .with_version("2.0.0")
                 .with_tools(Some(true))
                 .with_instructions("Custom initialized server"))
@@ -598,20 +544,14 @@ mod tests {
         let server = CustomInitServer;
         let ctx = TestServerContext::new();
 
-        let result = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
+        let result = server.describe(ctx.ctx()).await.unwrap();
 
         // Verify custom initialization was used
-        assert_eq!(result.server_info.name, "custom_init_server");
-        assert_eq!(result.server_info.version, "2.0.0");
-        assert_eq!(result.protocol_version.as_str(), "2025-11-25");
+        assert_eq!(
+            result.server_info.as_ref().unwrap().name,
+            "custom_init_server"
+        );
+        assert_eq!(result.server_info.as_ref().unwrap().version, "2.0.0");
         assert_eq!(
             result.instructions,
             Some("Custom initialized server".to_string())
@@ -637,7 +577,7 @@ mod tests {
         args.insert("message".to_string(), serde_json::json!("test"));
 
         let result = server
-            .call_tool(ctx.ctx(), "test_tool".to_string(), Some(args.into()), None)
+            .call_tool(ctx.ctx(), "test_tool".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -714,15 +654,7 @@ mod tests {
         let server = DynamicResourceServer::default();
         let ctx = TestServerContext::new();
 
-        let init = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
+        let init = server.describe(ctx.ctx()).await.unwrap();
 
         assert!(init.capabilities.tools.is_none());
         let resources_cap = init.capabilities.resources.unwrap();
@@ -796,6 +728,70 @@ mod tests {
         );
     }
 
+    /// Parameters with a field mirrored into a header.
+    #[tmcp::tool_params]
+    struct TenantQuery {
+        /// The tenant that owns the data.
+        #[mcp(header = "Tenant")]
+        tenant: String,
+        /// The query to run.
+        query: String,
+    }
+
+    #[derive(Debug, Default)]
+    struct HeaderServer;
+
+    #[mcp_server]
+    /// Server whose tools mirror parameters into headers
+    impl HeaderServer {
+        #[tool]
+        /// Run a query in a region
+        async fn regional(
+            &self,
+            /// The region to run in
+            #[mcp(header = "Region")]
+            region: String,
+            limit: i64,
+        ) -> Result<CallToolResult> {
+            Ok(CallToolResult::new().with_text_content(format!("{region}:{limit}")))
+        }
+
+        #[tool]
+        /// Run a query for a tenant
+        async fn tenant_query(&self, params: TenantQuery) -> Result<CallToolResult> {
+            Ok(CallToolResult::new()
+                .with_text_content(format!("{}:{}", params.tenant, params.query)))
+        }
+    }
+
+    #[tokio::test]
+    async fn header_attributes_reach_the_schema() {
+        let server = HeaderServer;
+        let ctx = TestServerContext::new();
+        let tools = server.list_tools(ctx.ctx(), None).await.unwrap();
+        let names: Vec<_> = tools.tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(names, ["regional", "tenant_query"]);
+        let headers = |name: &str| -> Vec<String> {
+            let tool = tools.tools.iter().find(|tool| tool.name == name).unwrap();
+            tool.header_params()
+                .unwrap()
+                .iter()
+                .map(HeaderParam::header_name)
+                .collect()
+        };
+        assert_eq!(headers("regional"), ["Mcp-Param-Region"]);
+        assert_eq!(headers("tenant_query"), ["Mcp-Param-Tenant"]);
+        let regional = tools
+            .tools
+            .iter()
+            .find(|tool| tool.name == "regional")
+            .unwrap();
+        assert_eq!(
+            regional.input_schema.0["properties"]["region"]["description"],
+            serde_json::json!("The region to run in")
+        );
+    }
+
     #[tokio::test]
     async fn test_flat_param_serde_default() {
         let server = FlatAttrServer;
@@ -805,7 +801,7 @@ mod tests {
         args.insert("text".to_string(), serde_json::json!("x"));
 
         let result = server
-            .call_tool(ctx.ctx(), "label".to_string(), Some(args.into()), None)
+            .call_tool(ctx.ctx(), "label".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -814,24 +810,6 @@ mod tests {
             ContentBlock::Text(text) => assert_eq!(text.text, "x:0"),
             _ => panic!("Expected text content"),
         }
-    }
-
-    #[tokio::test]
-    async fn test_task_rejected_for_non_task_tool() {
-        let server = TestServer;
-        let ctx = TestServerContext::new();
-
-        let err = server
-            .call_tool(
-                ctx.ctx(),
-                "ping".to_string(),
-                None,
-                Some(TaskMetadata { ttl: None }),
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::InvalidParams(_)));
-        assert!(err.to_string().contains("task-augmented"));
     }
 
     mod inner {
@@ -861,23 +839,15 @@ mod tests {
         let server = inner::PathServer;
         let ctx = TestServerContext::new();
 
-        let init = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(init.server_info.name, "path_server");
+        let init = server.describe(ctx.ctx()).await.unwrap();
+        assert_eq!(init.server_info.as_ref().unwrap().name, "path_server");
 
         let tools = server.list_tools(ctx.ctx(), None).await.unwrap();
         assert!(tools.tools.iter().any(|t| t.name == "hello"));
         assert!(tools.tools.iter().any(|t| t.name == "move"));
 
         let result = server
-            .call_tool(ctx.ctx(), "move".to_string(), None, None)
+            .call_tool(ctx.ctx(), "move".to_string(), None)
             .await
             .unwrap()
             .into_result()
@@ -904,15 +874,7 @@ mod tests {
         let server = UndocumentedServer;
         let ctx = TestServerContext::new();
 
-        let init = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
+        let init = server.describe(ctx.ctx()).await.unwrap();
         assert_eq!(init.instructions, None);
     }
 
@@ -938,15 +900,7 @@ mod tests {
         let server = ParagraphServer;
         let ctx = TestServerContext::new();
 
-        let init = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
+        let init = server.describe(ctx.ctx()).await.unwrap();
         assert_eq!(
             init.instructions,
             Some("First paragraph.\n\nSecond paragraph.".to_string())
@@ -979,22 +933,14 @@ mod tests {
         let server = GenericServer::<u8>::default();
         let ctx = TestServerContext::new();
 
-        let init = server
-            .initialize(
-                ctx.ctx(),
-                "2025-11-25".parse().unwrap(),
-                ClientCapabilities::default(),
-                Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(init.server_info.name, "generic_server");
+        let init = server.describe(ctx.ctx()).await.unwrap();
+        assert_eq!(init.server_info.as_ref().unwrap().name, "generic_server");
 
         let mut args = HashMap::new();
         args.insert("message".to_string(), serde_json::json!("hi"));
 
         let result = server
-            .call_tool(ctx.ctx(), "echo".to_string(), Some(args.into()), None)
+            .call_tool(ctx.ctx(), "echo".to_string(), Some(args.into()))
             .await
             .unwrap()
             .into_result()
@@ -1088,7 +1034,6 @@ mod tests {
                 ctx.ctx(),
                 "external_echo".to_string(),
                 Some(tmcp::Arguments::new().insert("message", "hello")),
-                None,
             )
             .await
             .unwrap()

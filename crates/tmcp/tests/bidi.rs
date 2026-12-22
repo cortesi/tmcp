@@ -120,14 +120,8 @@ mod tests {
             Ok(())
         }
 
-        async fn initialize(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("test-server").with_version("1.0.0"))
+        async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("test-server").with_version("1.0.0"))
         }
 
         async fn call_tool(
@@ -135,14 +129,16 @@ mod tests {
             context: &ServerCtx,
             name: String,
             _arguments: Option<Arguments>,
-            _task: Option<TaskMetadata>,
         ) -> Result<CallToolResponse> {
             self.track_call(&format!("tool_{name}"));
 
             match name.as_str() {
                 "ping_client" => {
                     let ctx = context.clone();
-                    ctx.ping().await?;
+                    ctx.legacy()
+                        .ok_or_else(|| tmcp::Error::RequiresLegacy("ping".to_owned()))?
+                        .ping()
+                        .await?;
                     Ok(CallToolResponse::result(
                         CallToolResult::new().with_text_content("Client pinged"),
                     ))

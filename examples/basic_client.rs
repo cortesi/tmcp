@@ -76,7 +76,13 @@ async fn main() -> Result<()> {
         }
     };
 
-    info!("Connected to server: {}", server_info.server_info.name);
+    info!(
+        "Connected to server: {}",
+        server_info
+            .server_info
+            .as_ref()
+            .map_or("unknown", |info| info.name.as_str())
+    );
 
     // List available tools
     let tools = client.list_tools(None).await?;

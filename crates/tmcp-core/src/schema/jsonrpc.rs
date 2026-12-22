@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashSet,
     fmt::{self, Display, Formatter},
     str::FromStr,
@@ -8,20 +9,42 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+use super::{ClientCapabilities, Era, Implementation, LoggingLevel};
 use crate::macros::with_meta;
 
 /// JSON-RPC protocol version string.
 pub const JSONRPC_VERSION: &str = "2.0";
 
 /// A released MCP protocol version in `YYYY-MM-DD` form.
+///
+/// Versions order by date, so a later revision compares greater.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
-pub struct ProtocolVersion(String);
+pub struct ProtocolVersion(Cow<'static, str>);
 
 impl ProtocolVersion {
+    /// MCP revision 2026-07-28, the first of the modern era.
+    pub const V2026_07_28: Self = Self(Cow::Borrowed("2026-07-28"));
+    /// MCP revision 2025-11-25, the last of the legacy era.
+    pub const V2025_11_25: Self = Self(Cow::Borrowed("2025-11-25"));
+    /// MCP revision 2025-06-18, a legacy revision.
+    pub const V2025_06_18: Self = Self(Cow::Borrowed("2025-06-18"));
+    /// MCP revision 2025-03-26, a legacy revision.
+    pub const V2025_03_26: Self = Self(Cow::Borrowed("2025-03-26"));
+
     /// Return the protocol version string.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Return the era of this version: modern from 2026-07-28 on, and legacy
+    /// before.
+    pub fn era(&self) -> Era {
+        if *self >= Self::V2026_07_28 {
+            Era::Modern
+        } else {
+            Era::Legacy
+        }
     }
 }
 
@@ -36,7 +59,7 @@ impl FromStr for ProtocolVersion {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         if valid_release_date(value) {
-            Ok(Self(value.to_owned()))
+            Ok(Self(Cow::Owned(value.to_owned())))
         } else {
             Err(ProtocolVersionError {
                 value: value.to_owned(),
@@ -115,15 +138,54 @@ impl SupportedProtocolVersions {
     pub fn contains(&self, version: &ProtocolVersion) -> bool {
         self.versions.contains(version)
     }
+
+    /// Return the versions in preference order.
+    pub fn as_slice(&self) -> &[ProtocolVersion] {
+        &self.versions
+    }
+
+    /// Return the versions of `era`, in preference order, or `None` when the
+    /// set has none.
+    pub fn of_era(&self, era: Era) -> Option<Self> {
+        let versions: Vec<_> = self
+            .versions
+            .iter()
+            .filter(|version| version.era() == era)
+            .cloned()
+            .collect();
+        (!versions.is_empty()).then_some(Self { versions })
+    }
+
+    /// Return whether the set has a version of `era`.
+    pub fn supports_era(&self, era: Era) -> bool {
+        self.versions.iter().any(|version| version.era() == era)
+    }
+
+    /// The modern versions only: a client or server that never speaks a
+    /// legacy revision. It rehearses the removal of the legacy era.
+    pub fn modern_only() -> Self {
+        Self {
+            versions: vec![ProtocolVersion::V2026_07_28],
+        }
+    }
+
+    /// The legacy versions only: a client or server that keeps the
+    /// `initialize` handshake and never speaks a modern revision.
+    pub fn legacy_only() -> Self {
+        Self {
+            versions: vec![ProtocolVersion::V2025_11_25, ProtocolVersion::V2025_06_18],
+        }
+    }
 }
 
 impl Default for SupportedProtocolVersions {
     fn default() -> Self {
         Self {
-            versions: ["2025-11-25", "2025-06-18", "2025-03-26"]
-                .into_iter()
-                .map(|version| version.parse().expect("default MCP version must be valid"))
-                .collect(),
+            versions: vec![
+                ProtocolVersion::V2025_11_25,
+                ProtocolVersion::V2025_06_18,
+                ProtocolVersion::V2025_03_26,
+            ],
         }
     }
 }
@@ -314,9 +376,75 @@ pub struct RequestMeta {
     /// not obligated to provide these notifications.
     #[serde(rename = "progressToken", skip_serializing_if = "Option::is_none")]
     pub progress_token: Option<ProgressToken>,
+    /// The protocol version of a modern request. Its presence marks the
+    /// request as modern.
+    #[serde(
+        rename = "io.modelcontextprotocol/protocolVersion",
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub protocol_version: Option<ProtocolVersion>,
+    /// The client capabilities of a modern request. Required on a modern
+    /// request.
+    #[serde(
+        rename = "io.modelcontextprotocol/clientCapabilities",
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub client_capabilities: Option<Box<ClientCapabilities>>,
+    /// The client software of a modern request, self-reported.
+    #[serde(
+        rename = "io.modelcontextprotocol/clientInfo",
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub client_info: Option<Box<Implementation>>,
+    /// The lowest log level that the server may emit for a modern request.
+    /// Without it, the server sends no log messages for the request.
+    #[serde(
+        rename = "io.modelcontextprotocol/logLevel",
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub log_level: Option<LoggingLevel>,
     /// Additional metadata fields preserved from the wire.
     #[serde(flatten)]
     pub other: Map<String, Value>,
+}
+
+/// Decode an optional `_meta` field, and treat a malformed value as absent.
+///
+/// A malformed protocol field must not fail the decoding of the whole
+/// message: the server then answers the request with invalid params, as for a
+/// missing field.
+fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: de::DeserializeOwned,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+}
+
+impl RequestMeta {
+    /// Return the W3C `traceparent` of the request, if present.
+    pub fn traceparent(&self) -> Option<&str> {
+        self.other.get("traceparent").and_then(Value::as_str)
+    }
+
+    /// Return the W3C `tracestate` of the request, if present.
+    pub fn tracestate(&self) -> Option<&str> {
+        self.other.get("tracestate").and_then(Value::as_str)
+    }
+
+    /// Return the W3C `baggage` of the request, if present.
+    pub fn baggage(&self) -> Option<&str> {
+        self.other.get("baggage").and_then(Value::as_str)
+    }
 }
 
 /// The method and params of a JSON-RPC request, without the envelope.
@@ -447,15 +575,44 @@ pub const INVALID_PARAMS: i32 = -32602;
 /// JSON-RPC internal error code.
 pub const INTERNAL_ERROR: i32 = -32603;
 
-/// MCP-specific JSON-RPC error code indicating a requested resource was not
-/// found.
+/// Legacy MCP error code for a resource that does not exist. Modern servers
+/// use [`INVALID_PARAMS`] with the URI in `data`; clients accept both.
 pub const RESOURCE_NOT_FOUND: i32 = -32002;
 
-/// Implementation-specific JSON-RPC error code indicating URL elicitation is
-/// required.
+/// Legacy MCP error code (2025-11-25 only) for a request that needs a URL
+/// elicitation. Modern servers ask through an input-required result.
 pub const URL_ELICITATION_REQUIRED: i32 = -32042;
-/// Implementation-specific JSON-RPC error code indicating authorization failed.
-pub const AUTHORIZATION_FAILED: i32 = -32041;
+/// Implementation-defined JSON-RPC error code indicating authorization failed.
+/// A client makes it for an HTTP 401; it lies in the range that the
+/// specification leaves to implementations (`-32000` to `-32019`).
+pub const AUTHORIZATION_FAILED: i32 = -32010;
+
+/// MCP error code: the HTTP headers of a request do not match its body, or a
+/// required header is missing or malformed.
+pub const HEADER_MISMATCH: i32 = -32020;
+/// MCP error code: the request needs a client capability that it did not
+/// declare.
+pub const MISSING_REQUIRED_CLIENT_CAPABILITY: i32 = -32021;
+/// MCP error code: the server does not support the protocol version of the
+/// request.
+pub const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
+
+/// The `data` of an unsupported-protocol-version error.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnsupportedProtocolVersionData {
+    /// The versions that the server supports.
+    pub supported: Vec<String>,
+    /// The version that the request named.
+    pub requested: String,
+}
+
+/// The `data` of a missing-required-client-capability error.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissingClientCapabilityData {
+    /// The capabilities that the request needs.
+    #[serde(rename = "requiredCapabilities")]
+    pub required_capabilities: ClientCapabilities,
+}
 
 /// The error payload of a JSON-RPC error response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -499,6 +656,67 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn versions_belong_to_eras_by_date() {
+        assert_eq!(ProtocolVersion::V2026_07_28.era(), Era::Modern);
+        assert_eq!(ProtocolVersion::V2025_11_25.era(), Era::Legacy);
+        let later: ProtocolVersion = "2027-01-01".parse().unwrap();
+        assert_eq!(later.era(), Era::Modern);
+        assert!(later > ProtocolVersion::V2026_07_28);
+
+        let dual = SupportedProtocolVersions::new([
+            ProtocolVersion::V2026_07_28,
+            ProtocolVersion::V2025_11_25,
+        ])
+        .unwrap();
+        assert!(dual.supports_era(Era::Modern) && dual.supports_era(Era::Legacy));
+        assert_eq!(
+            dual.of_era(Era::Legacy).unwrap().as_slice(),
+            &[ProtocolVersion::V2025_11_25]
+        );
+        assert!(
+            SupportedProtocolVersions::modern_only()
+                .of_era(Era::Legacy)
+                .is_none()
+        );
+        assert!(!SupportedProtocolVersions::legacy_only().supports_era(Era::Modern));
+    }
+
+    #[test]
+    fn request_meta_reads_modern_fields() {
+        let meta: RequestMeta = serde_json::from_value(serde_json::json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}},
+            "io.modelcontextprotocol/clientInfo": {"name": "c", "version": "1"},
+            "io.modelcontextprotocol/logLevel": "info",
+            "traceparent": "00-abc-def-01",
+            "vendor/key": 1
+        }))
+        .unwrap();
+        assert_eq!(meta.protocol_version, Some(ProtocolVersion::V2026_07_28));
+        assert!(meta.client_capabilities.unwrap().elicitation.is_some());
+        assert_eq!(meta.client_info.unwrap().name, "c");
+        assert_eq!(meta.log_level, Some(LoggingLevel::Info));
+        assert_eq!(meta.other.get("vendor/key"), Some(&serde_json::json!(1)));
+        assert_eq!(
+            meta.other.get("traceparent").and_then(Value::as_str),
+            Some("00-abc-def-01")
+        );
+    }
+
+    #[test]
+    fn malformed_protocol_fields_read_as_absent() {
+        let meta: RequestMeta = serde_json::from_value(serde_json::json!({
+            "io.modelcontextprotocol/protocolVersion": "not-a-date",
+            "io.modelcontextprotocol/clientCapabilities": 7,
+            "io.modelcontextprotocol/logLevel": "loud"
+        }))
+        .unwrap();
+        assert!(meta.protocol_version.is_none());
+        assert!(meta.client_capabilities.is_none());
+        assert!(meta.log_level.is_none());
     }
 
     #[test]

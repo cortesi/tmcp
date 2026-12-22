@@ -3,10 +3,7 @@
 use serde_json::json;
 use tmcp::{
     Result, Server, ServerCtx, ToolError, ToolResult, mcp_server,
-    schema::{
-        ClientCapabilities, Implementation, InitializeResult, LoggingLevel, ProtocolVersion,
-        ServerNotification,
-    },
+    schema::{LoggingLevel, ServerDescription, ServerNotification},
     tool_params, tool_result,
 };
 
@@ -61,22 +58,15 @@ struct LogResponse {
 
 // The `mcp_server` macro generates the necessary boilerplate to expose methods
 // as MCP tools.
-#[mcp_server(initialize_fn = initialize)]
+#[mcp_server(describe_fn = describe)]
 impl WeatherServer {
-    /// Customize initialize to advertise logging support.
-    async fn initialize(
-        &self,
-        _ctx: &ServerCtx,
-        protocol_version: ProtocolVersion,
-        _capabilities: ClientCapabilities,
-        _client_info: Implementation,
-    ) -> Result<InitializeResult> {
-        let init = InitializeResult::new("weather_server")
+    /// Customize the description to advertise logging support.
+    async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
+        let init = ServerDescription::new("weather_server")
             .with_version(env!("CARGO_PKG_VERSION"))
             .with_tools(Some(true))
             .with_logging()
-            .with_instructions("Minimal weather server example")
-            .with_mcp_version(protocol_version);
+            .with_instructions("Minimal weather server example");
         Ok(init)
     }
 

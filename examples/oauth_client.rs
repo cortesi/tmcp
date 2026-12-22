@@ -81,6 +81,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         redirect_url: args.redirect_url,
         resource: args.resource,
         scopes,
+        issuer: None,
+        iss_parameter_supported: false,
     };
 
     // Create OAuth client and bind the callback server before opening the
@@ -102,12 +104,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     info!("Waiting for OAuth callback on port {}...", args.port);
-    let (code, state) = callback_server.wait_for_callback().await?;
+    let callback = callback_server.wait_for_callback().await?;
 
     info!("Received authorization code, exchanging for token...");
 
     // Exchange code for token
-    let _token = oauth_client.exchange_code(flow, code, state).await?;
+    let _token = oauth_client.exchange_code(flow, callback).await?;
     info!("Successfully obtained access token");
 
     // Create MCP client with OAuth

@@ -10,8 +10,8 @@ use syn::{
 };
 
 use crate::model::{
-    FlatParam, FreeToolInfo, GroupMeta, GroupMethod, ParamsKind, ServerInfo, TaskParamKind,
-    ToolAttrs, ToolMethod, ToolReturnKind, ToolTaskSupport,
+    FlatParam, FreeToolInfo, GroupMeta, GroupMethod, ParamsKind, ServerInfo, ToolAttrs, ToolMethod,
+    ToolReturnKind,
 };
 
 /// Collect doc comment strings from attributes, preserving paragraph breaks.
@@ -78,16 +78,6 @@ fn is_call_tool_response_type(ty: &syn::Type) -> bool {
     type_path_ends_with(ty, "CallToolResponse")
 }
 
-/// Check whether a type is `schema::TaskMetadata`.
-fn is_task_metadata_type(ty: &syn::Type) -> bool {
-    type_path_ends_with(ty, "TaskMetadata")
-}
-
-/// Check whether a type is `Option<schema::TaskMetadata>`.
-fn is_option_task_metadata_type(ty: &syn::Type) -> bool {
-    is_option_of(ty, is_task_metadata_type)
-}
-
 /// Return the final path segment identifier for a type.
 fn type_path_last_ident(ty: &syn::Type) -> Option<&syn::Ident> {
     match ty {
@@ -138,16 +128,67 @@ pub fn is_option_cursor_type(ty: &syn::Type) -> bool {
 /// Whether a parameter attribute is harvested onto generated flat-argument
 /// structs.
 fn is_flat_param_attr(attr: &syn::Attribute) -> bool {
-    attr.path().is_ident("serde") || attr.path().is_ident("schemars") || attr.path().is_ident("doc")
+    ["serde", "schemars", "doc", "mcp"]
+        .iter()
+        .any(|name| attr.path().is_ident(name))
 }
 
-/// Filter parameter attributes to those relevant for serde/schemars/docs.
-fn filter_flat_param_attrs(attrs: &[syn::Attribute]) -> Vec<syn::Attribute> {
-    attrs
+/// Return the attributes of a flat parameter for its generated field: the
+/// serde, schemars, and doc attributes, with each `#[mcp(...)]` lowered.
+fn filter_flat_param_attrs(attrs: &[syn::Attribute]) -> Result<Vec<syn::Attribute>> {
+    let attrs: Vec<_> = attrs
         .iter()
         .filter(|attr| is_flat_param_attr(attr))
         .cloned()
-        .collect()
+        .collect();
+    lower_mcp_attrs(&attrs)
+}
+
+/// Lower each `#[mcp(header = "Name")]` in `attrs` to the schemars
+/// `x-mcp-header` extension, and keep the other attributes.
+///
+/// The name must be a non-empty HTTP token: the modern HTTP transport sends
+/// the argument in the header `Mcp-Param-Name`.
+pub fn lower_mcp_attrs(attrs: &[syn::Attribute]) -> Result<Vec<syn::Attribute>> {
+    let mut lowered = Vec::with_capacity(attrs.len());
+    for attr in attrs {
+        if !attr.path().is_ident("mcp") {
+            lowered.push(attr.clone());
+            continue;
+        }
+        attr.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("header") {
+                return Err(meta.error("unknown mcp attribute; expected `header = \"Name\"`"));
+            }
+            let name: syn::LitStr = meta.value()?.parse()?;
+            let value = name.value();
+            let token =
+                |byte: u8| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte);
+            if value.is_empty() || !value.bytes().all(token) {
+                return Err(syn::Error::new(
+                    name.span(),
+                    "a header name must be a non-empty HTTP token, such as \"Region\"",
+                ));
+            }
+            lowered.push(syn::parse_quote! { #[schemars(extend("x-mcp-header" = #name))] });
+            Ok(())
+        })?;
+    }
+    Ok(lowered)
+}
+
+/// Remove the harvested attributes from the parameters of a tool
+/// signature, which may not carry them.
+fn strip_param_attrs(signature: &mut syn::Signature) {
+    for input in &mut signature.inputs {
+        let syn::FnArg::Typed(pat_type) = input else {
+            continue;
+        };
+        if is_server_ctx_type(&pat_type.ty) {
+            continue;
+        }
+        pat_type.attrs.retain(|attr| !is_flat_param_attr(attr));
+    }
 }
 
 /// Remove harvested parameter attributes from `#[tool]` methods in an impl
@@ -163,15 +204,7 @@ fn strip_tool_param_attrs(impl_block: &mut ItemImpl) {
             continue;
         }
         method.attrs.retain(|attr| !attr.path().is_ident("tool"));
-        for input in &mut method.sig.inputs {
-            let syn::FnArg::Typed(pat_type) = input else {
-                continue;
-            };
-            if is_server_ctx_type(&pat_type.ty) {
-                continue;
-            }
-            pat_type.attrs.retain(|attr| !is_flat_param_attr(attr));
-        }
+        strip_param_attrs(&mut method.sig);
     }
 }
 
@@ -190,7 +223,7 @@ fn parse_flat_param(param: &syn::PatType) -> Result<FlatParam> {
     Ok(FlatParam {
         ident,
         ty: (*param.ty).clone(),
-        attrs: filter_flat_param_attrs(&param.attrs),
+        attrs: filter_flat_param_attrs(&param.attrs)?,
     })
 }
 
@@ -234,36 +267,6 @@ pub fn parse_ident_from_expr(expr: &Expr) -> Result<syn::Ident> {
         _ => Err(syn::Error::new(
             expr.span(),
             "expected a string literal or identifier",
-        )),
-    }
-}
-
-/// Parse task support value from a string literal or identifier.
-fn parse_tool_task_support(expr: &Expr) -> Result<ToolTaskSupport> {
-    let value = match expr {
-        Expr::Lit(ExprLit {
-            lit: Lit::Str(s), ..
-        }) => s.value(),
-        Expr::Path(path) => path
-            .path
-            .segments
-            .last()
-            .map(|segment| segment.ident.to_string())
-            .unwrap_or_default(),
-        _ => {
-            return Err(syn::Error::new(
-                expr.span(),
-                "expected a string literal or identifier for task_support",
-            ));
-        }
-    };
-    match value.to_lowercase().as_str() {
-        "forbidden" => Ok(ToolTaskSupport::Forbidden),
-        "optional" => Ok(ToolTaskSupport::Optional),
-        "required" => Ok(ToolTaskSupport::Required),
-        _ => Err(syn::Error::new(
-            expr.span(),
-            "task_support must be \"forbidden\", \"optional\", or \"required\"",
         )),
     }
 }
@@ -349,7 +352,12 @@ fn parse_tool_attrs(attrs: &[syn::Attribute]) -> Result<Option<ToolAttrs>> {
                             tool_attrs.open_world = Some(parse_bool_lit(&meta.value)?);
                         }
                         "task_support" => {
-                            tool_attrs.task_support = Some(parse_tool_task_support(&meta.value)?);
+                            return Err(syn::Error::new(
+                                meta.path.span(),
+                                "task_support was removed: a tool answers with a task by \
+                                 returning CreateTaskResult or CallToolResponse::Task when \
+                                 ServerCtx::accepts_tasks holds",
+                            ));
                         }
                         "output_schema" => {
                             tool_attrs.output_schema = Some(parse_output_schema_type(&meta.value)?);
@@ -554,52 +562,13 @@ fn parse_tool_return(output: &syn::ReturnType) -> Result<ToolReturnKind> {
     }
 }
 
-/// Normalize task-support metadata implied by a task parameter.
-fn normalize_task_support(
-    signature: &syn::Signature,
-    task_param: TaskParamKind,
-    task_support: Option<ToolTaskSupport>,
-) -> Result<Option<ToolTaskSupport>> {
-    let implied = match task_param {
-        TaskParamKind::None => {
-            return match task_support {
-                Some(ToolTaskSupport::Optional | ToolTaskSupport::Required) => {
-                    Err(syn::Error::new(
-                        signature.span(),
-                        "task_support = \"optional\" or \"required\" requires a TaskMetadata or \
-                         Option<TaskMetadata> parameter",
-                    ))
-                }
-                declared => Ok(declared),
-            };
-        }
-        TaskParamKind::Required => ToolTaskSupport::Required,
-        TaskParamKind::Optional => ToolTaskSupport::Optional,
-    };
-
-    match task_support {
-        None => Ok(Some(implied)),
-        Some(declared) if declared == implied => Ok(Some(implied)),
-        Some(_) => {
-            let (param, requirement) = match implied {
-                ToolTaskSupport::Required => ("TaskMetadata", "required"),
-                _ => ("Option<TaskMetadata>", "optional"),
-            };
-            Err(syn::Error::new(
-                signature.span(),
-                format!("{param} parameters require task_support = \"{requirement}\""),
-            ))
-        }
-    }
-}
-
-/// Parse the context, task, and ordinary parameters after a receiver or state
+/// Parse the context and ordinary parameters after a receiver or state
 /// argument.
 fn parse_tool_tail(
     signature: &syn::Signature,
     params: &[&syn::FnArg],
-    mut attrs: ToolAttrs,
-) -> Result<(bool, TaskParamKind, ParamsKind, ToolReturnKind, ToolAttrs)> {
+    attrs: &ToolAttrs,
+) -> Result<(bool, ParamsKind, ToolReturnKind)> {
     let mut has_ctx = false;
     let mut start_index = 0;
     if let Some(syn::FnArg::Typed(pat_type)) = params.first()
@@ -608,22 +577,6 @@ fn parse_tool_tail(
         has_ctx = true;
         start_index = 1;
     }
-
-    let mut task_param = TaskParamKind::None;
-    if params.len() > start_index
-        && let syn::FnArg::Typed(pat_type) = params[start_index]
-    {
-        let ty = pat_type.ty.as_ref();
-        if is_task_metadata_type(ty) {
-            task_param = TaskParamKind::Required;
-            start_index += 1;
-        } else if is_option_task_metadata_type(ty) {
-            task_param = TaskParamKind::Optional;
-            start_index += 1;
-        }
-    }
-
-    attrs.task_support = normalize_task_support(signature, task_param, attrs.task_support)?;
 
     let remaining = &params[start_index..];
     let params_kind = if remaining.is_empty() {
@@ -689,7 +642,7 @@ fn parse_tool_tail(
     };
 
     let return_kind = parse_tool_return(&signature.output)?;
-    Ok((has_ctx, task_param, params_kind, return_kind, attrs))
+    Ok((has_ctx, params_kind, return_kind))
 }
 
 /// Validate that the receiver of a dispatched method is `&self`.
@@ -739,19 +692,25 @@ pub fn parse_tool_method(method: &syn::ImplItemFn) -> Result<Option<ToolMethod>>
     // Validate the receiver: generated dispatch calls tools through &self.
     validate_self_receiver(&params, "tool")?;
 
-    let (has_ctx, task_param, params_kind, return_kind, attrs) =
-        parse_tool_tail(&method.sig, &params[1..], attrs)?;
+    let (has_ctx, params_kind, return_kind) = parse_tool_tail(&method.sig, &params[1..], &attrs)?;
 
     Ok(Some(ToolMethod {
         ident,
         name,
         docs,
         has_ctx,
-        task_param,
         params_kind,
         return_kind,
         attrs,
     }))
+}
+
+/// Return a free tool function without the harvested attributes of its
+/// parameters, for re-emission.
+pub fn strip_free_tool_function(function: &syn::ItemFn) -> syn::ItemFn {
+    let mut function = function.clone();
+    strip_param_attrs(&mut function.sig);
+    function
 }
 
 /// Parse a free function tagged as a delegated tool.
@@ -796,8 +755,7 @@ pub fn parse_free_tool_function(
             "delegated tool state must be a shared reference",
         ));
     }
-    let (has_ctx, task_param, params_kind, return_kind, attrs) =
-        parse_tool_tail(&function.sig, &params[1..], attrs)?;
+    let (has_ctx, params_kind, return_kind) = parse_tool_tail(&function.sig, &params[1..], &attrs)?;
     let ident = function.sig.ident.clone();
     Ok(FreeToolInfo {
         tool: ToolMethod {
@@ -805,7 +763,6 @@ pub fn parse_free_tool_function(
             ident,
             docs: extract_doc_comment(&function.attrs),
             has_ctx,
-            task_param,
             params_kind,
             return_kind,
             attrs,
@@ -1009,6 +966,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mcp_header_attributes_lower_to_the_schema_extension() {
+        let attrs = vec![
+            syn::parse_quote! { #[doc = " The region."] },
+            syn::parse_quote! { #[mcp(header = "Region")] },
+        ];
+        let lowered = lower_mcp_attrs(&attrs).unwrap();
+        let expected: syn::Attribute =
+            syn::parse_quote! { #[schemars(extend("x-mcp-header" = "Region"))] };
+        assert_eq!(lowered[1], expected);
+
+        for bad in [
+            syn::parse_quote! { #[mcp(header = "Bad Name")] },
+            syn::parse_quote! { #[mcp(header = "")] },
+            syn::parse_quote! { #[mcp(other = "x")] },
+        ] {
+            assert!(lower_mcp_attrs(&[bad]).is_err());
+        }
+    }
+
+    #[test]
     fn test_doc_extraction() {
         let attrs = vec![
             syn::parse_quote! { #[doc = " First line"] },
@@ -1170,40 +1147,15 @@ mod tests {
     }
 
     #[test]
-    fn test_task_support_requires_task_param() {
+    fn task_support_is_refused_with_a_pointer() {
         let method: syn::ImplItemFn = syn::parse_quote! {
             #[tool(task_support = "optional")]
             async fn test_tool(&self, params: TestParams) -> Result<schema::CallToolResult> {
                 Ok(schema::CallToolResult::new())
             }
         };
-
         let err = parse_tool_method(&method).unwrap_err();
-        assert!(err.to_string().contains("requires a TaskMetadata"));
-    }
-
-    #[test]
-    fn test_task_param_implies_task_support() {
-        let method: syn::ImplItemFn = syn::parse_quote! {
-            #[tool]
-            async fn test_tool(&self, task: schema::TaskMetadata, params: TestParams) -> Result<schema::CreateTaskResult> {
-                unimplemented!()
-            }
-        };
-        let tool = parse_tool_method(&method).unwrap().unwrap();
-        assert_eq!(tool.attrs.task_support, Some(ToolTaskSupport::Required));
-
-        let method: syn::ImplItemFn = syn::parse_quote! {
-            #[tool(task_support = "required")]
-            async fn test_tool(&self, task: Option<schema::TaskMetadata>, params: TestParams) -> Result<schema::CallToolResponse> {
-                unimplemented!()
-            }
-        };
-        let err = parse_tool_method(&method).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("Option<TaskMetadata> parameters require task_support = \"optional\"")
-        );
+        assert!(err.to_string().contains("task_support was removed"));
     }
 
     #[test]

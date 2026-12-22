@@ -92,14 +92,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for TestServerHandler {
-        async fn initialize(
-            &self,
-            _ctx: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("test-server").with_version("1.0.0"))
+        async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("test-server").with_version("1.0.0"))
         }
 
         async fn pong(&self, _ctx: &ServerCtx) -> Result<()> {
@@ -116,28 +110,22 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for NegotiatingServer {
-        async fn initialize(
-            &self,
-            _ctx: &ServerCtx,
-            protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            self.received.lock().unwrap().push(protocol_version);
-            Ok(InitializeResult::new("negotiating-server"))
+        async fn describe(&self, ctx: &ServerCtx) -> Result<ServerDescription> {
+            let request = ctx
+                .request_context()
+                .expect("initialize has a request context");
+            self.received
+                .lock()
+                .unwrap()
+                .push(request.protocol_version.clone());
+            Ok(ServerDescription::new("negotiating-server"))
         }
     }
 
     #[async_trait]
     impl ServerHandler for RejectingServer {
-        async fn initialize(
-            &self,
-            _ctx: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("rejecting-server"))
+        async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("rejecting-server"))
         }
 
         async fn notification(

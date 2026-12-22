@@ -9,16 +9,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::schema::{
-    ClientCapabilities, Implementation, InitializeResult, Prompt, ProtocolVersion, Resource,
-    ResourceTemplate, ServerNotification, SupportedProtocolVersions, Tool,
+    ClientCapabilities, Implementation, Prompt, ProtocolVersion, Resource, ResourceTemplate,
+    ServerDescription, ServerNotification, SupportedProtocolVersions, Tool,
 };
 
 /// A serializable snapshot of the static MCP API exposed by a server handler.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpApi {
-    /// The server's initialize response for the inspection client.
-    pub initialize: InitializeResult,
+    /// The server's description for the inspection client: its software,
+    /// capabilities, and instructions, at the inspection's protocol version.
+    pub server: ServerDescription,
     /// Tools advertised by `tools/list`.
     pub tools: Vec<Tool>,
     /// Resources advertised by `resources/list`.
@@ -34,7 +35,7 @@ impl McpApi {
     ///
     /// The digest canonicalizes ordering by tool name, resource URI, resource
     /// template URI template, and prompt name before hashing the full
-    /// serialized [`McpApi`], including the initialize response and
+    /// serialized [`McpApi`], including the server description and
     /// advertised schemas. Treat the value as stable for one tmcp release
     /// series; downstream caches should tolerate invalidation when tmcp
     /// changes the protocol model.
@@ -50,7 +51,7 @@ impl McpApi {
         prompts.sort_by(|left, right| left.name.cmp(&right.name));
 
         let surface = McpApiSurface {
-            initialize: &self.initialize,
+            server: &self.server,
             tools,
             resources,
             resource_templates,
@@ -68,8 +69,8 @@ impl McpApi {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct McpApiSurface<'a> {
-    /// The server's initialize response.
-    initialize: &'a InitializeResult,
+    /// The server's description.
+    server: &'a ServerDescription,
     /// Tools sorted by name.
     tools: Vec<&'a Tool>,
     /// Resources sorted by URI.

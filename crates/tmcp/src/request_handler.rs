@@ -27,9 +27,13 @@ use crate::{
     Error, Result,
     jsonrpc::request_params,
     schema::{
-        AUTHORIZATION_FAILED, ClientRequest, INVALID_PARAMS, JSONRPC_VERSION, JSONRPCMessage,
-        JSONRPCNotification, JSONRPCRequest, JSONRPCResponse, METHOD_NOT_FOUND, Notification,
-        NotificationParams, Request, RequestId, ServerRequest,
+        AUTHORIZATION_FAILED, ClientCapabilities, ClientRequest, ErrorObject, HEADER_MISMATCH,
+        INVALID_PARAMS, Implementation, InputRequiredResult, JSONRPC_VERSION, JSONRPCMessage,
+        JSONRPCNotification, JSONRPCRequest, JSONRPCResponse, LoggingLevel, METHOD_NOT_FOUND,
+        MISSING_REQUIRED_CLIENT_CAPABILITY, MissingClientCapabilityData, Notification,
+        NotificationParams, ProtocolVersion, RESOURCE_NOT_FOUND, Request, RequestId, RequestMeta,
+        RequestParams, ResultType, ServerRequest, UNSUPPORTED_PROTOCOL_VERSION,
+        UnsupportedProtocolVersionData,
     },
     transport::TransportStream,
 };
@@ -64,6 +68,36 @@ pub type TransportSink = Arc<TokioMutex<SplitSink<Box<dyn TransportStream>, JSON
 /// unbounded, so a notice never waits for capacity and is never dropped. It
 /// holds at most one notice for each abandoned request.
 pub type CancelSender = mpsc::UnboundedSender<RequestId>;
+
+/// The protocol fields that a modern client puts in the `_meta` of each
+/// request.
+#[derive(Debug, Clone)]
+pub struct ModernMeta {
+    /// The protocol version of the connection.
+    pub(crate) protocol_version: ProtocolVersion,
+    /// The capabilities of the client.
+    pub(crate) client_capabilities: ClientCapabilities,
+    /// The client software, unless the client keeps it to itself.
+    pub(crate) client_info: Option<Implementation>,
+    /// The default log level of each request, from `Client::set_level`.
+    pub(crate) log_level: Option<LoggingLevel>,
+}
+
+impl ModernMeta {
+    /// Add the fields that `meta` does not set itself.
+    fn apply(&self, meta: &mut RequestMeta) {
+        meta.protocol_version
+            .get_or_insert_with(|| self.protocol_version.clone());
+        meta.client_capabilities
+            .get_or_insert_with(|| Box::new(self.client_capabilities.clone()));
+        if meta.client_info.is_none() {
+            meta.client_info = self.client_info.clone().map(Box::new);
+        }
+        if meta.log_level.is_none() {
+            meta.log_level = self.log_level;
+        }
+    }
+}
 
 /// Metadata for a pending request.
 struct PendingRequest {
@@ -256,6 +290,9 @@ struct RequestHandlerInner {
     cancellations: StdMutex<Option<CancelSender>>,
     /// Tracks whether the current transport is shutting down.
     shutting_down: AtomicBool,
+    /// The protocol fields of a modern connection, added to each request.
+    /// `None` on a legacy connection.
+    modern: StdMutex<Option<ModernMeta>>,
 }
 
 impl RequestHandler {
@@ -270,8 +307,42 @@ impl RequestHandler {
                 timeout_ms: AtomicU64::new(DEFAULT_TIMEOUT_MS),
                 cancellations: StdMutex::new(None),
                 shutting_down: AtomicBool::new(false),
+                modern: StdMutex::new(None),
             }),
         }
+    }
+
+    /// Make this a modern connection whose requests carry `meta`, or a legacy
+    /// connection for `None`.
+    pub(crate) fn set_modern(&self, meta: Option<ModernMeta>) {
+        *self.inner.modern.lock().expect("modern meta lock") = meta;
+    }
+
+    /// Return the protocol fields of a modern connection.
+    pub(crate) fn modern(&self) -> Option<ModernMeta> {
+        self.inner.modern.lock().expect("modern meta lock").clone()
+    }
+
+    /// Set the default log level of the requests of a modern connection.
+    /// Returns whether the connection is modern.
+    pub(crate) fn set_modern_log_level(&self, level: LoggingLevel) -> bool {
+        let mut modern = self.inner.modern.lock().expect("modern meta lock");
+        match modern.as_mut() {
+            Some(meta) => {
+                meta.log_level = Some(level);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Add the protocol fields of a modern connection to a request body.
+    fn apply_modern(&self, request: &mut Request) {
+        let Some(modern) = self.modern() else {
+            return;
+        };
+        let params = request.params.get_or_insert_with(RequestParams::default);
+        modern.apply(params._meta.get_or_insert_with(RequestMeta::default));
     }
 
     /// Set the transport sink (used when connecting).
@@ -294,6 +365,14 @@ impl RequestHandler {
     /// Affects every request issued through this handler and its clones.
     pub fn set_timeout(&self, timeout_ms: u64) {
         self.inner.timeout_ms.store(timeout_ms, Ordering::Relaxed);
+    }
+
+    /// Return the default request timeout, or `None` for no deadline.
+    pub(crate) fn timeout(&self) -> Option<Duration> {
+        match self.inner.timeout_ms.load(Ordering::Relaxed) {
+            0 => None,
+            millis => Some(Duration::from_millis(millis)),
+        }
     }
 
     /// Shut down the current transport and wake any pending requests
@@ -364,7 +443,8 @@ impl RequestHandler {
         Req: serde::Serialize + RequestMethod,
         Res: DeserializeOwned + Send + 'static,
     {
-        let request = request_body(&request)?;
+        let mut request = request_body(&request)?;
+        self.apply_modern(&mut request);
         let method = request.method.clone();
         let cancellations = self
             .inner
@@ -376,6 +456,54 @@ impl RequestHandler {
             Self::decode_response(&method, response)
         })
         .await
+    }
+
+    /// Send a request of a client that stays open, without a deadline, and
+    /// call `before_send` with its ID before the send. Dropping the pending
+    /// response cancels the request.
+    pub(crate) async fn request_open<B>(
+        &self,
+        request: &ClientRequest,
+        before_send: B,
+    ) -> Result<(RequestId, Pending<JSONRPCResponse>)>
+    where
+        B: FnOnce(&RequestId),
+    {
+        let mut request = request_body(request)?;
+        self.apply_modern(&mut request);
+        let cancellations = self
+            .inner
+            .cancellations
+            .lock()
+            .ok()
+            .and_then(|sender| sender.clone());
+        self.send_pending_with(
+            request,
+            Some(Duration::ZERO),
+            cancellations,
+            Ok,
+            before_send,
+        )
+        .await
+    }
+
+    /// Send a custom request body of a client, with the protocol fields of a
+    /// modern connection, and return its id plus a future of the raw
+    /// response.
+    pub(crate) async fn request_custom_pending(
+        &self,
+        mut request: Request,
+        timeout_override: Option<Duration>,
+    ) -> Result<(RequestId, Pending<JSONRPCResponse>)> {
+        self.apply_modern(&mut request);
+        let cancellations = self
+            .inner
+            .cancellations
+            .lock()
+            .ok()
+            .and_then(|sender| sender.clone());
+        self.send_pending(request, timeout_override, cancellations, Ok)
+            .await
     }
 
     /// Send a request body, optionally overriding the connection's default
@@ -410,12 +538,33 @@ impl RequestHandler {
         Res: Send + 'static,
         F: FnOnce(JSONRPCResponse) -> Result<Res> + Send + 'static,
     {
+        self.send_pending_with(request, timeout_override, cancel, finish, |_| {})
+            .await
+    }
+
+    /// Send a request body as [`Self::send_pending`] does, and call
+    /// `before_send` with its ID before the send, so that the caller can route
+    /// the messages that answer it.
+    async fn send_pending_with<Res, F, B>(
+        &self,
+        request: Request,
+        timeout_override: Option<Duration>,
+        cancel: Option<CancelSender>,
+        finish: F,
+        before_send: B,
+    ) -> Result<(RequestId, Pending<Res>)>
+    where
+        Res: Send + 'static,
+        F: FnOnce(JSONRPCResponse) -> Result<Res> + Send + 'static,
+        B: FnOnce(&RequestId),
+    {
         let timeout_ms = timeout_override.map_or_else(
             || self.inner.timeout_ms.load(Ordering::Relaxed),
             timeout_millis,
         );
         let (mut outbound, response_rx) = OutboundRequest::start(self, timeout_ms, cancel);
         let id = outbound.id.clone();
+        before_send(&id);
         outbound.send(request).await?;
         let inner = Box::pin(async move { finish(outbound.response(response_rx).await?) });
         Ok((id, Pending { inner }))
@@ -490,22 +639,36 @@ impl RequestHandler {
                 if let Some(meta) = response.result._meta {
                     result_value.insert("_meta".to_string(), serde_json::Value::Object(meta));
                 }
+                // A result without `resultType` is a complete legacy result.
+                let result_type = result_value
+                    .remove("resultType")
+                    .and_then(|value| value.as_str().map(ResultType::from))
+                    .unwrap_or_default();
+                match result_type {
+                    ResultType::Complete | ResultType::Task => {}
+                    ResultType::InputRequired => {
+                        result_value.insert("resultType".to_owned(), "input_required".into());
+                        let input: InputRequiredResult =
+                            serde_json::from_value(serde_json::Value::Object(result_value))
+                                .map_err(|e| {
+                                    Error::Protocol(format!("Invalid input-required result: {e}"))
+                                })?;
+                        return Err(Error::InputRequired(Box::new(input)));
+                    }
+                    ResultType::Other(other) => {
+                        return Err(Error::Protocol(format!(
+                            "unknown resultType `{other}` in the result of {method}"
+                        )));
+                    }
+                }
+                if result_type == ResultType::Task {
+                    result_value.insert("resultType".to_owned(), "task".into());
+                }
 
                 serde_json::from_value(serde_json::Value::Object(result_value))
                     .map_err(|e| Error::Protocol(format!("Failed to deserialize response: {e}")))
             }
-            JSONRPCResponse::Error(error) => match error.error.code {
-                METHOD_NOT_FOUND => Err(Error::MethodNotFound(error.error.message)),
-                INVALID_PARAMS => Err(Error::InvalidParams(format!(
-                    "{}: {}",
-                    method, error.error.message
-                ))),
-                AUTHORIZATION_FAILED => Err(Error::AuthorizationFailed(error.error.message)),
-                _ => Err(Error::Protocol(format!(
-                    "JSON-RPC error {}: {}",
-                    error.error.code, error.error.message
-                ))),
-            },
+            JSONRPCResponse::Error(error) => Err(error_from_response(method, error.error)),
         }
     }
 
@@ -544,6 +707,49 @@ impl RequestHandler {
         } else {
             tracing::warn!("Received response for unknown request ID: {}", id);
         }
+    }
+}
+
+/// Map a JSON-RPC error object from the peer to the crate error type.
+pub fn error_from_response(method: &str, error: ErrorObject) -> Error {
+    let uri = error
+        .data
+        .as_ref()
+        .and_then(|data| data.get("uri"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    match error.code {
+        METHOD_NOT_FOUND => Error::MethodNotFound(error.message),
+        RESOURCE_NOT_FOUND => Error::ResourceNotFound {
+            uri: uri.unwrap_or_default(),
+        },
+        INVALID_PARAMS => match uri {
+            Some(uri) if method == "resources/read" => Error::ResourceNotFound { uri },
+            _ => Error::InvalidParams(format!("{}: {}", method, error.message)),
+        },
+        UNSUPPORTED_PROTOCOL_VERSION => {
+            match error.data.and_then(|data| {
+                serde_json::from_value::<UnsupportedProtocolVersionData>(data).ok()
+            }) {
+                Some(data) => Error::UnsupportedProtocolVersion {
+                    supported: data.supported,
+                    requested: data.requested,
+                },
+                None => {
+                    Error::Protocol(format!("JSON-RPC error {}: {}", error.code, error.message))
+                }
+            }
+        }
+        MISSING_REQUIRED_CLIENT_CAPABILITY => Error::MissingClientCapability(Box::new(
+            error
+                .data
+                .and_then(|data| serde_json::from_value::<MissingClientCapabilityData>(data).ok())
+                .map(|data| data.required_capabilities)
+                .unwrap_or_default(),
+        )),
+        HEADER_MISMATCH => Error::HeaderMismatch(error.message),
+        AUTHORIZATION_FAILED => Error::AuthorizationFailed(error.message),
+        _ => Error::Protocol(format!("JSON-RPC error {}: {}", error.code, error.message)),
     }
 }
 

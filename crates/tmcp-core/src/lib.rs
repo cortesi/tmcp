@@ -21,6 +21,8 @@ mod mcp_api;
 mod mcp_api_render;
 /// Public schema types for MCP messages.
 pub mod schema;
+/// Integrity-protected request state for multi round-trip requests.
+mod state;
 
 pub use arguments::Arguments;
 pub use error::{
@@ -30,6 +32,7 @@ pub use error::{
 pub use mcp_api::{McpApi, McpApiOptions, McpApiRefreshSnapshot, McpApiRefreshState};
 pub use mcp_api_render::{McpApiRenderOptions, render_mcp_api};
 pub use schema::ToolResponse;
+pub use state::{RequestStateCodec, StateBinding, params_digest};
 
 /// Re-exported macros module for internal use.
 mod macros {

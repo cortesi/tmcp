@@ -19,14 +19,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for EchoServer {
-        async fn initialize(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("unix-echo"))
+        async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("unix-echo"))
         }
     }
 
@@ -55,7 +49,7 @@ mod tests {
 
         let mut client = Client::new("unix-test", "0.1.0");
         let initialized = client.connect_unix(&path).await.expect("connect unix");
-        assert_eq!(initialized.server_info.name, "unix-echo");
+        assert_eq!(initialized.server_info.as_ref().unwrap().name, "unix-echo");
         client.ping().await.expect("ping over the socket");
         drop(client);
 

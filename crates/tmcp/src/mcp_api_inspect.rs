@@ -5,11 +5,11 @@ use std::collections::HashSet;
 use tokio::sync::mpsc;
 
 use crate::{
-    Client, ClientHandler, McpApi, McpApiOptions, Result, ServerCtx, ServerHandler,
+    Client, ClientHandler, McpApi, McpApiOptions, RequestContext, Result, ServerCtx, ServerHandler,
     schema::{
-        ClientRequest, Cursor, InitializeResult, ListPromptsResult, ListResourceTemplatesResult,
-        ListResourcesResult, ListToolsResult, Prompt, Resource, ResourceTemplate,
-        ServerNotification, Tool,
+        ClientRequest, Cursor, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
+        ListToolsResult, Prompt, Resource, ResourceTemplate, ServerDescription, ServerNotification,
+        Tool,
     },
 };
 
@@ -41,38 +41,40 @@ pub async fn inspect_server_with(
     // notify during initialize or listing do not fail on a closed channel.
     let (ctx, _notification_rx) = inspection_context();
     let protocol_version = options.protocol_version;
-    let mut initialize = handler
-        .initialize(
-            &ctx,
-            protocol_version.clone(),
-            options.client_capabilities,
-            options.client_info,
-        )
-        .await?;
-    initialize.protocol_version = protocol_version;
-    let tools = if initialize.capabilities.tools.is_some() {
+    let ctx = ctx.with_request_context(RequestContext {
+        protocol_version: protocol_version.clone(),
+        client_capabilities: options.client_capabilities,
+        client_info: Some(options.client_info),
+        log_level: None,
+    });
+    // The snapshot names the inspection's version, not one the framework
+    // would negotiate.
+    let mut server = handler.describe(&ctx).await?;
+    server.supported_versions = vec![protocol_version.clone()];
+    server.protocol_version = protocol_version;
+    let tools = if server.capabilities.tools.is_some() {
         collect_tools(handler, &ctx).await?
     } else {
         Vec::new()
     };
-    let resources = if initialize.capabilities.resources.is_some() {
+    let resources = if server.capabilities.resources.is_some() {
         collect_resources(handler, &ctx).await?
     } else {
         Vec::new()
     };
-    let resource_templates = if initialize.capabilities.resources.is_some() {
+    let resource_templates = if server.capabilities.resources.is_some() {
         collect_resource_templates(handler, &ctx).await?
     } else {
         Vec::new()
     };
-    let prompts = if initialize.capabilities.prompts.is_some() {
+    let prompts = if server.capabilities.prompts.is_some() {
         collect_prompts(handler, &ctx).await?
     } else {
         Vec::new()
     };
 
     Ok(McpApi {
-        initialize,
+        server,
         tools,
         resources,
         resource_templates,
@@ -80,38 +82,40 @@ pub async fn inspect_server_with(
     })
 }
 
-/// Inspect a connected MCP client using an already captured initialize result.
+/// Inspect a connected MCP client, with the server description from its
+/// [`Client::init`].
 ///
 /// # Errors
 ///
 /// Returns any error raised by the remote server's listing methods.
-pub async fn inspect_client<C>(client: &Client<C>, initialize: InitializeResult) -> Result<McpApi>
+pub async fn inspect_client<C>(client: &Client<C>, server: &ServerDescription) -> Result<McpApi>
 where
     C: ClientHandler + Send + 'static,
 {
-    let tools = if initialize.capabilities.tools.is_some() {
+    let server = server.clone();
+    let tools = if server.capabilities.tools.is_some() {
         collect_client_tools(client).await?
     } else {
         Vec::new()
     };
-    let resources = if initialize.capabilities.resources.is_some() {
+    let resources = if server.capabilities.resources.is_some() {
         collect_client_resources(client).await?
     } else {
         Vec::new()
     };
-    let resource_templates = if initialize.capabilities.resources.is_some() {
+    let resource_templates = if server.capabilities.resources.is_some() {
         collect_client_resource_templates(client).await?
     } else {
         Vec::new()
     };
-    let prompts = if initialize.capabilities.prompts.is_some() {
+    let prompts = if server.capabilities.prompts.is_some() {
         collect_client_prompts(client).await?
     } else {
         Vec::new()
     };
 
     Ok(McpApi {
-        initialize,
+        server,
         tools,
         resources,
         resource_templates,

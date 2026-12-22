@@ -4,7 +4,7 @@
 // Publish: crates.io
 // Workspace dependencies: tmcp
 // Workspace dependents: tmcp-examples (dev)
-// Unnameable: crate::auth::server::middleware::BearerAuthMiddleware
+// Unnameable: crate::auth::oauth_client::AuthorizationCallback, crate::auth::server::middleware::BearerAuthMiddleware
 
 //! # tmcp-http
 //!
@@ -30,7 +30,7 @@ use jsonwebtoken::JwkSet;
 use serde_core::{de::Deserialize, ser::Serialize};
 use serde_json::Value;
 use tmcp::{ClientHandler, Server, ServerHandle, transport::Transport};
-use tmcp_core::schema::initialization::InitializeResult;
+use tmcp_core::schema::discovery::ServerDescription;
 use tokio::sync::watch::Receiver;
 use tower_layer::Layer;
 use url::Url;
@@ -45,7 +45,7 @@ pub trait ClientHttpExt {
     fn connect_http(
         &mut self,
         endpoint: impl Into<String> + Send,
-    ) -> impl Future<Output = tmcp::Result<InitializeResult>> + Send;
+    ) -> impl Future<Output = tmcp::Result<ServerDescription>> + Send;
 
     /// Connect via HTTP or HTTPS with static headers and initialize the
     /// connection.
@@ -53,7 +53,7 @@ pub trait ClientHttpExt {
         &mut self,
         endpoint: impl Into<String> + Send,
         headers: HeaderMap,
-    ) -> impl Future<Output = tmcp::Result<InitializeResult>> + Send;
+    ) -> impl Future<Output = tmcp::Result<ServerDescription>> + Send;
 
     /// Connect via HTTP or HTTPS with OAuth authentication and initialize the
     /// connection. The OAuth client holds valid tokens, or is ready to run
@@ -62,7 +62,7 @@ pub trait ClientHttpExt {
         &mut self,
         endpoint: impl Into<String> + Send,
         oauth_client: Arc<OAuth2Client>,
-    ) -> impl Future<Output = tmcp::Result<InitializeResult>> + Send;
+    ) -> impl Future<Output = tmcp::Result<ServerDescription>> + Send;
 
     /// Connect via HTTP or HTTPS with OAuth authentication plus static
     /// headers.
@@ -71,7 +71,7 @@ pub trait ClientHttpExt {
         endpoint: impl Into<String> + Send,
         oauth_client: Arc<OAuth2Client>,
         headers: HeaderMap,
-    ) -> impl Future<Output = tmcp::Result<InitializeResult>> + Send;
+    ) -> impl Future<Output = tmcp::Result<ServerDescription>> + Send;
 }
 
 impl<C> ClientHttpExt for tmcp::Client<C> where C: 'static + ClientHandler + Send {}
@@ -149,6 +149,14 @@ impl HttpBuilder {
     /// Override the public endpoint path where the MCP handlers are mounted.
     pub fn with_endpoint_path(self, endpoint_path: impl Into<String>) -> Self;
 
+    /// Set how often a long-lived modern response stream sends a keep-alive
+    /// comment. The default is 15 seconds.
+    ///
+    /// A server learns that a client closed its stream, which cancels the
+    /// request, when a write fails, so the interval also bounds how long a
+    /// cancelled request runs on.
+    pub fn with_keep_alive(self, interval: Duration) -> Self;
+
     /// Wrap the MCP routes in middleware after state has been attached.
     pub fn with_middleware<G>(self, middleware: G) -> Self
     where
@@ -196,6 +204,10 @@ pub mod auth {
     //!   for Code Exchange)
     //! - Automatic PKCE challenge generation and verification
     //! - CSRF protection via state parameter
+    //! - Issuer validation of the authorization response (RFC 9207): the flow
+    //!   records the issuer from the validated server metadata, and
+    //!   `OAuth2Client::exchange_code` checks the response's `iss` against it, by
+    //!   exact string comparison, before the code leaves the client
     //! - Secure token storage and management
     //!
     //! ### MCP-Specific Requirements
@@ -204,9 +216,20 @@ pub mod auth {
     //! - **Short-lived Tokens**: Support for token refresh to handle short-lived
     //!   access tokens
     //! - **Audience Binding**: Tokens are bound to specific MCP server endpoints
+    //! - **Issuer Binding**: Credentials belong to the authorization server that
+    //!   issued them. Key stored credentials by `OAuth2Config::issuer`, and
+    //!   register again when the authorization server changes: a client refuses a
+    //!   token of another issuer
     //!
     //! ### Dynamic Client Registration (RFC7591)
+    //!
+    //! MCP deprecates dynamic registration in favor of Client ID Metadata
+    //! Documents: a client that can publish one, at an HTTPS URL that is also its
+    //! client ID, uses it when the server metadata sets
+    //! `client_id_metadata_document_supported`, and registers only otherwise.
     //! - Automatic client registration with OAuth providers
+    //! - An `application_type` from the redirect URIs (`native` for loopback, `web`
+    //!   otherwise), for OpenID Connect servers
     //! - OAuth metadata discovery via `.well-known` endpoints
     //! - Support for protected registration endpoints
     //! - Fallback mechanisms for manual registration
@@ -257,6 +280,9 @@ pub mod auth {
     //!         redirect_url: "http://localhost:8080/callback".to_string(),
     //!         resource: "https://mcp.example.com".to_string(),
     //!         scopes: vec!["read".to_string(), "write".to_string()],
+    //!         // From the validated authorization server metadata.
+    //!         issuer: Some("https://auth.example.com".to_string()),
+    //!         iss_parameter_supported: true,
     //!     };
     //!
     //!     // Create OAuth client and start the callback server
@@ -267,10 +293,10 @@ pub mod auth {
     //!     let flow = oauth_client.begin_authorization();
     //!     println!("Open this URL in your browser: {}", flow.auth_url());
     //!
-    //!     let (code, state) = callback_server.wait_for_callback().await?;
+    //!     let callback = callback_server.wait_for_callback().await?;
     //!
-    //!     // Exchange code for token
-    //!     let token = oauth_client.exchange_code(flow, code, state).await?;
+    //!     // Check the state and issuer of the callback, and exchange its code
+    //!     let token = oauth_client.exchange_code(flow, callback).await?;
     //!     println!("Access token obtained!");
     //!
     //!     Ok(())
@@ -347,6 +373,8 @@ pub mod auth {
     //!         registration_endpoint: None, // Will discover registration endpoint
     //!         metadata: ClientMetadata::new("My MCP Client", "http://localhost:8080/callback")
     //!             .with_scopes(&["read".to_string()]),
+    //!         issuer: Some("https://auth.example.com".to_string()),
+    //!         iss_parameter_supported: true,
     //!     })
     //!     .await?;
     //!
@@ -537,9 +565,14 @@ pub mod auth {
         /// Supported token endpoint authentication methods.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub token_endpoint_auth_methods_supported: Option<Vec<String>>,
-        /// Whether Client ID metadata documents are supported.
+        /// Whether Client ID metadata documents are supported. A client that
+        /// can publish one prefers it to dynamic registration.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub client_id_metadata_document_supported: Option<bool>,
+        /// Whether the server puts `iss` in its authorization responses
+        /// (RFC 9207). See [`crate::auth::OAuth2Config::iss_parameter_supported`].
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub authorization_response_iss_parameter_supported: Option<bool>,
         /// Additional metadata fields.
         #[serde(flatten)]
         pub additional: HashMap<String, Value>,
@@ -599,12 +632,25 @@ pub mod auth {
         /// MCP-specific: resource parameter for audience binding
         #[serde(skip_serializing_if = "Option::is_none")]
         pub resource: Option<String>,
+        /// The kind of client for OpenID Connect registration: `native` or
+        /// `web`. Registration fills it in from the redirect URIs when it is
+        /// `None`: `native` when every one is loopback, and else `web`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub application_type: Option<String>,
+        /// The client ID of a client ID metadata document, which must equal the
+        /// URL of the document. Registration requests leave it out.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub client_id: Option<String>,
         /// Additional metadata fields
         #[serde(flatten)]
         pub additional: HashMap<String, Value>,
     }
 
     impl ClientMetadata {
+        /// Return the application type that the redirect URIs imply: `native`
+        /// when every one is a loopback URL, and else `web`.
+        pub fn implied_application_type(&self) -> &'static str;
+
         /// Create a new ClientMetadata with minimal required fields for MCP
         pub fn new(client_name: impl Into<String>, redirect_uri: impl Into<String>) -> Self;
 
@@ -682,11 +728,19 @@ pub mod auth {
         pub token_url: String,
         /// Resource audience the registered client requests tokens for.
         pub resource: String,
-        /// Explicit registration endpoint; discovered from the auth URL origin when
-        /// `None`.
+        /// Explicit registration endpoint; discovered from the metadata of
+        /// `issuer` when `None`.
         pub registration_endpoint: Option<String>,
         /// Client metadata submitted to the registration endpoint.
         pub metadata: ClientMetadata,
+        /// The issuer identifier of the authorization server, from its validated
+        /// metadata. It locates the registration endpoint, and binds the
+        /// registered client: see [`OAuth2Config::issuer`]. A server without
+        /// metadata has none, and its auth URL origin stands in for discovery.
+        pub issuer: Option<String>,
+        /// Whether the authorization server promises `iss` in its authorization
+        /// responses: see [`OAuth2Config::iss_parameter_supported`].
+        pub iss_parameter_supported: bool,
     }
 
     /// Minimal HTTP callback server for OAuth redirects.
@@ -708,13 +762,15 @@ pub mod auth {
         /// Return the redirect URL for this callback server.
         pub fn redirect_url(&self) -> String;
 
-        /// Wait for the OAuth redirect callback and return (code, state).
+        /// Wait for the OAuth redirect callback and return its parameters.
         ///
         /// Requests for paths other than `/callback` (e.g. `/favicon.ico`) receive
         /// a 404 response and the server keeps waiting. OAuth error redirects
         /// surface their `error`/`error_description` parameters as an
         /// authorization failure.
-        pub async fn wait_for_callback(&self) -> Result<(String, String), tmcp::Error>;
+        pub async fn wait_for_callback(
+            &self,
+        ) -> Result<crate::auth::oauth_client::AuthorizationCallback, tmcp::Error>;
     }
 
     /// OAuth2 client with token caching and refresh support.
@@ -731,15 +787,16 @@ pub mod auth {
         /// Return the currently cached token, if one is present.
         pub async fn current_token(&self) -> Option<OAuth2Token>;
 
-        /// Exchange an authorization code for a token, consuming the flow state.
+        /// Exchange the authorization code of a callback for a token, consuming
+        /// the flow state.
         ///
         /// The callback `state` is compared against the flow's CSRF token in
-        /// constant time.
+        /// constant time, and its `iss` against the flow's issuer (RFC 9207),
+        /// before the code goes to the token endpoint.
         pub async fn exchange_code(
             &self,
             flow: AuthorizationFlow,
-            code: String,
-            state: String,
+            callback: crate::auth::oauth_client::AuthorizationCallback,
         ) -> Result<OAuth2Token, tmcp::Error>;
 
         /// Retrieve a valid access token, refreshing if necessary.
@@ -772,7 +829,13 @@ pub mod auth {
         ) -> Result<Self, tmcp::Error>;
 
         /// Set the current token in the cache.
-        pub async fn set_token(&self, token: OAuth2Token);
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::AuthorizationFailed`] for a token of another issuer:
+        /// credentials bind to the authorization server that issued them, and a
+        /// change of server needs a new registration.
+        pub async fn set_token(&self, token: OAuth2Token) -> Result<(), tmcp::Error>;
 
         /// Subscribe to monotonic notifications for installed token revisions.
         pub fn subscribe_token_revisions(&self) -> Receiver<u64>;
@@ -811,6 +874,18 @@ pub mod auth {
         pub resource: String,
         /// Requested OAuth scopes.
         pub scopes: Vec<String>,
+        /// The issuer identifier of the authorization server, from its validated
+        /// metadata.
+        ///
+        /// Each authorization flow records it, and checks the `iss` of the
+        /// authorization response against it (RFC 9207). The client's tokens
+        /// are bound to it: a token of another issuer is refused. Credentials
+        /// belong to one authorization server, so a store keys them by issuer.
+        pub issuer: Option<String>,
+        /// Whether the metadata of the authorization server sets
+        /// `authorization_response_iss_parameter_supported`. An authorization
+        /// response without `iss` then fails.
+        pub iss_parameter_supported: bool,
     }
 
     impl OAuth2Config {
@@ -838,6 +913,9 @@ pub mod auth {
         pub expires_in: Option<Duration>,
         /// Optional expiration instant.
         pub expires_at: Option<Instant>,
+        /// The issuer of the authorization server that issued the token, when
+        /// known. A client of another issuer refuses the token.
+        pub issuer: Option<String>,
     }
 
     impl OAuth2Token {
@@ -850,6 +928,9 @@ pub mod auth {
 
         /// Return the runtime expiration as a durable wall-clock time.
         pub fn system_expires_at(&self) -> Option<SystemTime>;
+
+        /// Return the token bound to the authorization server `issuer`.
+        pub fn with_issuer(self, issuer: impl Into<String>) -> Self;
     }
 
     /// Discovery result for protected resource metadata.

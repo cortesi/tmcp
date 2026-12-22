@@ -12,9 +12,9 @@ mod tests {
         Error, McpApiRefreshState, McpApiRenderOptions, Result, ServerCtx, ServerHandler,
         inspect_client, inspect_server, render_mcp_api,
         schema::{
-            ClientCapabilities, Cursor, Implementation, InitializeResult, ListPromptsResult,
-            ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, Prompt,
-            ProtocolVersion, Resource, ResourceTemplate, ServerNotification, Tool, ToolSchema,
+            Cursor, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
+            ListToolsResult, Prompt, Resource, ResourceTemplate, ServerDescription,
+            ServerNotification, Tool, ToolSchema,
         },
         testutils::{connected_client_and_server, shutdown_client_and_server},
     };
@@ -41,14 +41,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for ApiServer {
-        async fn initialize(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("api-server")
+        async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("api-server")
                 .with_version("1.2.3")
                 .with_tools(Some(false))
                 .with_resources(Some(false), Some(true))
@@ -107,14 +101,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for NoCapabilitiesServer {
-        async fn initialize(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("no-capabilities-server"))
+        async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("no-capabilities-server"))
         }
 
         async fn list_tools(
@@ -128,14 +116,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for CyclicToolsServer {
-        async fn initialize(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("cyclic-tools").with_tools(Some(false)))
+        async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("cyclic-tools").with_tools(Some(false)))
         }
 
         async fn list_tools(
@@ -166,7 +148,7 @@ mod tests {
     async fn inspect_server_collects_mcp_api() {
         let api = inspect_server(&ApiServer).await.expect("inspect server");
 
-        assert_eq!(api.initialize.server_info.name, "api-server");
+        assert_eq!(api.server.server_info.as_ref().unwrap().name, "api-server");
         assert_eq!(
             api.tools
                 .iter()
@@ -195,11 +177,11 @@ mod tests {
             .expect("connect");
         let initialize = client.init().await.expect("initialize");
 
-        let api = inspect_client(&client, initialize)
+        let api = inspect_client(&client, &initialize)
             .await
             .expect("inspect client");
 
-        assert_eq!(api.initialize.server_info.name, "api-server");
+        assert_eq!(api.server.server_info.as_ref().unwrap().name, "api-server");
         assert_eq!(
             api.tools
                 .iter()
@@ -250,7 +232,7 @@ mod tests {
             .expect("connect");
             let initialize = client.init().await.expect("initialize");
 
-            let error = inspect_client(&client, initialize)
+            let error = inspect_client(&client, &initialize)
                 .await
                 .expect_err("pagination cycle");
 
@@ -303,7 +285,10 @@ mod tests {
             .await
             .expect("inspect server");
 
-        assert_eq!(api.initialize.server_info.name, "no-capabilities-server");
+        assert_eq!(
+            api.server.server_info.as_ref().unwrap().name,
+            "no-capabilities-server"
+        );
         assert!(api.tools.is_empty());
         assert!(api.resources.is_empty());
         assert!(api.resource_templates.is_empty());

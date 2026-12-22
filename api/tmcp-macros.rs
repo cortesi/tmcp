@@ -10,7 +10,7 @@
 //! Using the `#[mcp_server]` macro on an impl block, this crate picks up all
 //! methods marked with `#[tool]` and derives the necessary
 //! `ServerHandler::call_tool`, `ServerHandler::list_tools` and
-//! `ServerHandler::initialize` methods. Resource callbacks can be wired into
+//! `ServerHandler::describe` methods. Resource callbacks can be wired into
 //! the same generated `ServerHandler` implementation for servers whose
 //! resources are discovered dynamically. The name of the server is derived from
 //! the name of the struct converted to snake_case (e.g., MyServer becomes
@@ -18,7 +18,7 @@
 //! block. The version defaults to the consuming crate's `CARGO_PKG_VERSION`.
 //!
 //! The macro supports customization through attributes:
-//! - `initialize_fn`: Specify a custom initialize function instead of using the
+//! - `describe_fn`: Specify a custom describe function instead of using the
 //!   default
 //! - `name`: Override the server name used in initialization
 //! - `version`: Override the server version used in initialization
@@ -35,16 +35,18 @@
 //!   method
 //! - `shutdown_fn`: Forward shutdown handling to an async method
 //! - `get_task_fn`: Forward `tasks/get` to an async method
-//! - `get_task_payload_fn`: Forward `tasks/result` to an async method
-//! - `list_tasks_fn`: Forward `tasks/list` to an async method
+//! - `update_task_fn`: Forward `tasks/update` to an async method
 //! - `cancel_task_fn`: Forward `tasks/cancel` to an async method
+//!
+//! A task forwarder also declares the Tasks extension
+//! (`io.modelcontextprotocol/tasks`) in the generated description.
 //!
 //! All tool methods must be async and have one of the following signatures:
 //!
 //! ```ignore
 //! async fn tool_name(&self, context: &ServerCtx, params: ToolParams) -> Result<schema::CallToolResult>
-//! async fn task_tool(&self, context: &ServerCtx, task: schema::TaskMetadata, params: ToolParams) -> Result<schema::CreateTaskResult>
-//! async fn maybe_task_tool(&self, context: &ServerCtx, task: Option<schema::TaskMetadata>, params: ToolParams) -> Result<schema::CallToolResponse>
+//! async fn task_tool(&self, context: &ServerCtx, params: ToolParams) -> Result<schema::CreateTaskResult>
+//! async fn maybe_task_tool(&self, context: &ServerCtx, params: ToolParams) -> Result<schema::CallToolResponse>
 //! async fn tool_name(&self, context: &ServerCtx, params: ToolParams) -> ToolResult<T>
 //! async fn tool_name(&self, context: &ServerCtx) -> ToolResult<T>
 //! async fn tool_name(&self, params: ToolParams) -> ToolResult<T>
@@ -59,8 +61,12 @@
 //! Single-argument tools still default to struct-style parameters; use
 //! `#[tool(flat)]` to force flat argument handling for one-argument tools.
 //!
-//! A delegated function uses the same optional context, task, parameter, and
-//! return shapes. Its first parameter is a shared state reference. The server
+//! A tool answers with a task by returning `CreateTaskResult`, or
+//! `CallToolResponse::Task`, and only when `ServerCtx::accepts_tasks` holds;
+//! `tmcp::TaskStore::spawn` makes the task.
+//!
+//! A delegated function uses the same optional context, parameter, and return
+//! shapes. Its first parameter is a shared state reference. The server
 //! resolver receives unchanged `Option<&Arguments>` before typed decoding and
 //! returns `ToolResult<State>`. `tool_state_param = (name: Type,
 //! "Description.")` adds one required argument to each delegated tool schema.
@@ -97,7 +103,6 @@
 //! - `read_only`, `destructive`, `idempotent`, `open_world` (or `read_only =
 //!   true/false`, etc.)
 //! - `title = "..."` (tool display title)
-//! - `task_support = "forbidden" | "optional" | "required"`
 //! - `output_schema = TypeName` (explicit output schema)
 //! - `description = expr` (a description from an expression, in place of the
 //!   doc comment)
@@ -140,36 +145,16 @@
 //! }
 //! ```
 //!
-//! Example with custom initialize function:
+//! Example with custom describe function:
 //!
 //! ```ignore
-//! #[mcp_server(initialize_fn = my_custom_initialize)]
+//! #[mcp_server(describe_fn = my_describe)]
 //! impl MyServer {
-//!     async fn my_custom_initialize(
-//!         &self,
-//!         context: &ServerCtx,
-//!         protocol_version: schema::ProtocolVersion,
-//!         capabilities: schema::ClientCapabilities,
-//!         client_info: schema::Implementation,
-//!     ) -> Result<schema::InitializeResult> {
-//!         Ok(schema::InitializeResult {
-//!             protocol_version,
-//!             capabilities: schema::ServerCapabilities {
-//!                 tools: Some(schema::ToolsCapability {
-//!                     list_changed: Some(true),
-//!                 }),
-//!                 ..Default::default()
-//!             },
-//!             server_info: schema::Implementation::new("my_custom_server", "2.0.0"),
-//!             instructions: Some("Custom server with advanced features".to_string()),
-//!             _meta: None,
-//!             _extra: Default::default(),
-//!         })
-//!     }
-//!
-//!     #[tool]
-//!     async fn my_tool(&self, context: &ServerCtx, params: MyParams) -> Result<schema::CallToolResult> {
-//!         // Tool implementation
+//!     async fn my_describe(&self, context: &ServerCtx) -> Result<schema::ServerDescription> {
+//!         Ok(schema::ServerDescription::new("my_custom_server")
+//!             .with_version("2.0.0")
+//!             .with_tools(Some(true))
+//!             .with_instructions("Custom server with advanced features"))
 //!     }
 //! }
 //! ```

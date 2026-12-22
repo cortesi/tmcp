@@ -5,8 +5,12 @@
 //! talk to remote MCP servers, and the server transport
 //! ([`server::HttpServerTransport`]) that exposes an MCP server over axum.
 
+/// The tool catalog of the HTTP client.
+mod catalog;
 mod client;
 mod endpoint;
+/// The modern request path of the HTTP server.
+mod modern;
 mod server;
 mod validation;
 

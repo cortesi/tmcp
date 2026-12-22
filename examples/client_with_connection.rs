@@ -97,7 +97,14 @@ async fn main() -> Result<()> {
 
     println!(
         "Connected to server: {} v{}",
-        server_info.server_info.name, server_info.server_info.version
+        server_info
+            .server_info
+            .as_ref()
+            .map_or("unknown", |info| info.name.as_str()),
+        server_info
+            .server_info
+            .as_ref()
+            .map_or("unknown", |info| info.version.as_str())
     );
 
     // The client is now ready to handle both:

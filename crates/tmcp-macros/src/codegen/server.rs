@@ -10,7 +10,7 @@ use crate::{
         build_tool_expr, delegated_descriptor_path, generate_tool_call_arm, tool_schema_expr,
         with_tool_state_param,
     },
-    model::{ForwarderParam, ServerInfo, ServerMacroArgs, ToolTaskSupport},
+    model::{ForwarderParam, ServerInfo, ServerMacroArgs},
     parse::{generic_param_idents, tokens_mention_ident},
 };
 
@@ -40,7 +40,7 @@ pub fn generate_call_tool(info: &ServerInfo, args: &ServerMacroArgs) -> TokenStr
                         return Ok(::tmcp::schema::CallToolResponse::Result(result));
                     }
                 };
-                #descriptor::call(state, context, arguments, task).await
+                #descriptor::call(state, context, arguments).await
             }
         }
     });
@@ -59,7 +59,6 @@ pub fn generate_call_tool(info: &ServerInfo, args: &ServerMacroArgs) -> TokenStr
                     context,
                     &name,
                     arguments,
-                    task,
                 )
                 .await;
             }
@@ -72,9 +71,7 @@ pub fn generate_call_tool(info: &ServerInfo, args: &ServerMacroArgs) -> TokenStr
             context: &::tmcp::ServerCtx,
             name: String,
             arguments: Option<::tmcp::Arguments>,
-            task: Option<::tmcp::schema::TaskMetadata>,
         ) -> ::tmcp::Result<::tmcp::schema::CallToolResponse> {
-            let _ = &task;
             match name.as_str() {
                 #(#tool_matches)*
                 #(#delegated_matches)*
@@ -148,32 +145,26 @@ pub fn generate_list_tools(info: &ServerInfo, args: &ServerMacroArgs) -> TokenSt
             _cursor: Option<::tmcp::schema::Cursor>,
         ) -> ::tmcp::Result<::tmcp::schema::ListToolsResult> {
             #body
-            let mut names = ::std::collections::BTreeSet::new();
-            for tool in &tools {
-                if !names.insert(tool.name.as_str()) {
+            let mut tools = tools;
+            // The same order as a ToolSet: sorted by name.
+            tools.sort_by(|a, b| a.name.cmp(&b.name));
+            for pair in tools.windows(2) {
+                if pair[0].name == pair[1].name {
                     return Err(::tmcp::Error::InvalidConfiguration(
-                        format!("duplicate tool name `{}`", tool.name),
+                        format!("duplicate tool name `{}`", pair[0].name),
                     ));
                 }
             }
-            Ok(::tmcp::schema::ListToolsResult {
-                tools,
-                next_cursor: None,
-                _meta: None,
-                _extra: Default::default(),
-            })
+            for tool in &tools {
+                tool.header_params().map_err(|error| {
+                    ::tmcp::Error::InvalidConfiguration(error.to_string())
+                })?;
+            }
+            let mut result = ::tmcp::schema::ListToolsResult::new();
+            result.tools = tools;
+            Ok(result)
         }
     }
-}
-
-/// Determine if task-augmented tool calls should be advertised.
-fn local_tools_support_tasks(info: &ServerInfo) -> bool {
-    info.tools.iter().any(|tool| {
-        matches!(
-            tool.attrs.task_support,
-            Some(ToolTaskSupport::Optional | ToolTaskSupport::Required)
-        )
-    })
 }
 
 /// How the generated initializer should advertise tools.
@@ -187,33 +178,26 @@ enum ToolCapability {
     Dynamic,
 }
 
-/// Generate the ServerHandler::initialize implementation.
+/// Generate the ServerHandler::describe implementation.
 ///
-/// Toolset-backed servers run the registration guard before initializing and
-/// advertise a dynamic tool list. A custom `initialize_fn` replaces the
-/// default initializer entirely.
-pub fn generate_initialize(
-    info: &ServerInfo,
-    args: &ServerMacroArgs,
-    toolset: bool,
-) -> TokenStream {
+/// Toolset-backed servers run the registration guard before describing and
+/// advertise a dynamic tool list. A custom `describe_fn` replaces the
+/// default description entirely.
+pub fn generate_describe(info: &ServerInfo, args: &ServerMacroArgs, toolset: bool) -> TokenStream {
     let prologue = if toolset {
         quote! { self.__ensure_tools_registered()?; }
     } else {
         quote! {}
     };
 
-    if let Some(init_fn) = &args.initialize_fn {
+    if let Some(describe_fn) = &args.describe_fn {
         return quote! {
-            async fn initialize(
+            async fn describe(
                 &self,
                 context: &::tmcp::ServerCtx,
-                protocol_version: ::tmcp::schema::ProtocolVersion,
-                capabilities: ::tmcp::schema::ClientCapabilities,
-                client_info: ::tmcp::schema::Implementation,
-            ) -> ::tmcp::Result<::tmcp::schema::InitializeResult> {
+            ) -> ::tmcp::Result<::tmcp::schema::ServerDescription> {
                 #prologue
-                self.#init_fn(context, protocol_version, capabilities, client_info).await
+                self.#describe_fn(context).await
             }
         };
     }
@@ -225,11 +209,11 @@ pub fn generate_initialize(
     } else {
         ToolCapability::Static
     };
-    generate_default_initialize(info, args, tools_capability, &prologue)
+    generate_default_describe(info, args, tools_capability, &prologue)
 }
 
-/// Generate the default initialize implementation with a custom prologue.
-fn generate_default_initialize(
+/// Generate the default describe implementation with a custom prologue.
+fn generate_default_describe(
     info: &ServerInfo,
     args: &ServerMacroArgs,
     tools_capability: ToolCapability,
@@ -271,58 +255,29 @@ fn generate_default_initialize(
         quote! {}
     };
 
-    let delegated_task_support = args.tools.iter().map(|path| {
-        let descriptor = delegated_descriptor_path(path);
-        quote! { #descriptor::SUPPORTS_TASKS }
-    });
-    let group_task_support = args.tool_groups.iter().map(|group| {
-        quote! { <#group as ::tmcp::ToolGroup>::supports_tasks() }
-    });
-    let local_task_support = local_tools_support_tasks(info);
-    let task_tools_call_setter = if args.tools.is_empty() && args.tool_groups.is_empty() {
-        if local_task_support {
-            quote! { init = init.with_task_tools_call(); }
-        } else {
-            quote! {}
-        }
-    } else {
+    let tasks_setter = if args.tasks() {
         quote! {
-            if #local_task_support #( || #delegated_task_support )* #( || #group_task_support )* {
-                init = init.with_task_tools_call();
-            }
+            init = init.with_extension(
+                ::tmcp::schema::TASKS_EXTENSION,
+                ::tmcp::__private::serde_json::json!({}),
+            );
         }
-    };
-
-    let task_list_setter = if args.tasks_list() {
-        quote! { init = init.with_tasks_list(); }
-    } else {
-        quote! {}
-    };
-
-    let task_cancel_setter = if args.tasks_cancel() {
-        quote! { init = init.with_tasks_cancel(); }
     } else {
         quote! {}
     };
 
     quote! {
-        async fn initialize(
+        async fn describe(
             &self,
             _context: &::tmcp::ServerCtx,
-            protocol_version: ::tmcp::schema::ProtocolVersion,
-            _capabilities: ::tmcp::schema::ClientCapabilities,
-            _client_info: ::tmcp::schema::Implementation,
-        ) -> ::tmcp::Result<::tmcp::schema::InitializeResult> {
+        ) -> ::tmcp::Result<::tmcp::schema::ServerDescription> {
             #prologue
-            let mut init = ::tmcp::schema::InitializeResult::new(#name_expr)
+            let mut init = ::tmcp::schema::ServerDescription::new(#name_expr)
                 .with_version(#version_expr);
             #tools_capability_setter
             #resources_capability_setter
-            #task_tools_call_setter
-            #task_list_setter
-            #task_cancel_setter
+            #tasks_setter
             #instructions_setter
-            init = init.with_mcp_version(protocol_version);
             Ok(init)
         }
     }
@@ -354,6 +309,10 @@ pub fn generate_server_forwarders(args: &ServerMacroArgs) -> TokenStream {
                 ForwarderParam::Cursor => {
                     param_decls.push(quote! { cursor: Option<::tmcp::schema::Cursor> });
                     forwarded.push(quote! { cursor });
+                }
+                ForwarderParam::InputResponses => {
+                    param_decls.push(quote! { input_responses: ::tmcp::schema::InputResponses });
+                    forwarded.push(quote! { input_responses });
                 }
             }
         }

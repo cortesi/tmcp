@@ -72,9 +72,14 @@ pub struct AuthorizationServerMetadata {
     /// Supported token endpoint authentication methods.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_endpoint_auth_methods_supported: Option<Vec<String>>,
-    /// Whether Client ID metadata documents are supported.
+    /// Whether Client ID metadata documents are supported. A client that
+    /// can publish one prefers it to dynamic registration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_id_metadata_document_supported: Option<bool>,
+    /// Whether the server puts `iss` in its authorization responses
+    /// (RFC 9207). See [`crate::auth::OAuth2Config::iss_parameter_supported`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization_response_iss_parameter_supported: Option<bool>,
     /// Additional metadata fields.
     #[serde(flatten)]
     pub additional: HashMap<String, Value>,
@@ -501,6 +506,14 @@ fn validate_client_id_metadata_document(
         return Err(Error::AuthorizationFailed(
             "Client metadata document must be served over HTTPS".to_string(),
         ));
+    }
+
+    // The document names itself: its client ID is its URL, exactly.
+    if metadata.client_id.as_deref() != Some(metadata_url.as_str()) {
+        return Err(Error::AuthorizationFailed(format!(
+            "Client metadata document client_id {:?} does not equal its URL `{metadata_url}`",
+            metadata.client_id
+        )));
     }
 
     Ok(())
@@ -939,9 +952,25 @@ mod tests {
 
     #[test]
     fn test_validate_client_metadata_document_requires_redirects() {
-        let metadata = ClientMetadata::new("Client", "http://localhost/callback");
+        let mut metadata = ClientMetadata::new("Client", "http://localhost/callback");
         let url = Url::parse("https://client.example.com/metadata").unwrap();
+        metadata.client_id = Some(url.to_string());
         assert!(validate_client_id_metadata_document(&url, &metadata).is_ok());
+    }
+
+    #[test]
+    fn client_metadata_documents_name_their_own_url() {
+        let url = Url::parse("https://client.example.com/metadata").unwrap();
+        for client_id in [
+            None,
+            Some("https://client.example.com/other"),
+            Some("https://client.example.com/metadata/"),
+        ] {
+            let mut metadata = ClientMetadata::new("Client", "http://localhost/callback");
+            metadata.client_id = client_id.map(str::to_owned);
+            let err = validate_client_id_metadata_document(&url, &metadata).unwrap_err();
+            assert!(err.to_string().contains("does not equal its URL"), "{err}");
+        }
     }
 
     #[test]

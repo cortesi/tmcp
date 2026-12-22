@@ -41,14 +41,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for EchoConnection {
-        async fn initialize(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("http-echo-server")
+        async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("http-echo-server")
                 .with_version("0.1.0")
                 .with_capabilities(ServerCapabilities::default().with_tools(None)))
         }
@@ -74,7 +68,6 @@ mod tests {
             context: &ServerCtx,
             name: String,
             arguments: Option<Arguments>,
-            _task: Option<TaskMetadata>,
         ) -> Result<CallToolResponse> {
             match name.as_str() {
                 "echo" => {
@@ -172,7 +165,7 @@ mod tests {
             .connect_http(&format!("http://{bound_addr}"))
             .await
             .unwrap();
-        assert_eq!(init.server_info.name, "http-echo-server");
+        assert_eq!(init.server_info.as_ref().unwrap().name, "http-echo-server");
         assert_eq!(init.protocol_version.as_str(), "2025-06-18");
 
         let mut args = HashMap::new();
@@ -287,7 +280,7 @@ mod tests {
             .connect_http(format!("http://{endpoint_addr}"))
             .await
             .unwrap();
-        assert_eq!(init.server_info.name, "http-echo-server");
+        assert_eq!(init.server_info.as_ref().unwrap().name, "http-echo-server");
 
         let mut args = HashMap::new();
         args.insert("message".to_string(), json!("hello"));
@@ -329,7 +322,7 @@ mod tests {
 
         let mut client = Client::new("http-test-client", "0.1.0");
         let init = client.connect_http(format!("http://{addr}")).await.unwrap();
-        assert_eq!(init.server_info.name, "http-echo-server");
+        assert_eq!(init.server_info.as_ref().unwrap().name, "http-echo-server");
 
         let health = HttpClient::new()
             .get(format!("http://{addr}/healthz"))
@@ -350,14 +343,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for NotifyServer {
-        async fn initialize(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("notify-server")
+        async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("notify-server")
                 .with_version("0.1.0")
                 .with_capabilities(ServerCapabilities::default().with_tools(Some(true))))
         }

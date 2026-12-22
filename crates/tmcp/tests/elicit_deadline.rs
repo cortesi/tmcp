@@ -9,9 +9,8 @@ mod tests {
     use tmcp::{
         Arguments, ClientCtx, ClientHandler, Error, Result, ServerCtx, ServerHandler,
         schema::{
-            CallToolResponse, CallToolResult, ClientCapabilities, ElicitAction,
-            ElicitRequestFormParams, ElicitRequestParams, ElicitResult, ElicitSchema,
-            Implementation, InitializeResult, ProtocolVersion, TaskMetadata,
+            CallToolResponse, CallToolResult, ElicitAction, ElicitRequestFormParams,
+            ElicitRequestParams, ElicitResult, ElicitSchema, ServerDescription,
         },
         testutils::connected_client_and_server_with_conn,
     };
@@ -31,7 +30,6 @@ mod tests {
                 properties: HashMap::new(),
                 required: None,
             },
-            task: None,
             _meta: None,
         })
     }
@@ -47,14 +45,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for ElicitingServer {
-        async fn initialize(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("eliciting-server").with_version("1.0.0"))
+        async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("eliciting-server").with_version("1.0.0"))
         }
 
         async fn call_tool(
@@ -62,7 +54,6 @@ mod tests {
             context: &ServerCtx,
             name: String,
             _arguments: Option<Arguments>,
-            _task: Option<TaskMetadata>,
         ) -> Result<CallToolResponse> {
             let result = match deadline(&name) {
                 Some(deadline) => context.elicit_with_timeout(params(), deadline).await,

@@ -10,9 +10,9 @@ use crate::{
     custom::CUSTOM_PAYLOAD_LIMIT,
     schema::{
         self, CallToolResponse, CallToolResult, ClientRequest, Cursor, ElicitRequestParams,
-        ElicitResult, GetPromptResult, InitializeResult, ListPromptsResult,
-        ListResourceTemplatesResult, ListResourcesResult, ListRootsResult, ListTasksResult,
-        ListToolsResult, LoggingLevel, ReadResourceResult, ServerRequest,
+        ElicitResult, GetPromptResult, ListPromptsResult, ListResourceTemplatesResult,
+        ListResourcesResult, ListRootsResult, ListToolsResult, LoggingLevel, ReadResourceResult,
+        ServerDescription, ServerRequest,
     },
 };
 
@@ -65,44 +65,6 @@ pub trait ClientHandler: Send + Sync {
         Err(Error::InvalidRequest("elicit not implemented".into()))
     }
 
-    /// Retrieve the state of a task.
-    async fn get_task(
-        &self,
-        _context: &ClientCtx,
-        _task_id: String,
-    ) -> Result<schema::GetTaskResult> {
-        Err(Error::InvalidRequest("get_task not implemented".into()))
-    }
-
-    /// Retrieve the result of a completed task.
-    async fn get_task_payload(
-        &self,
-        _context: &ClientCtx,
-        _task_id: String,
-    ) -> Result<schema::GetTaskPayloadResult> {
-        Err(Error::InvalidRequest(
-            "get_task_payload not implemented".into(),
-        ))
-    }
-
-    /// List tasks.
-    async fn list_tasks(
-        &self,
-        _context: &ClientCtx,
-        _cursor: Option<Cursor>,
-    ) -> Result<ListTasksResult> {
-        Ok(ListTasksResult::default())
-    }
-
-    /// Cancel a task by ID.
-    async fn cancel_task(
-        &self,
-        _context: &ClientCtx,
-        _task_id: String,
-    ) -> Result<schema::CancelTaskResult> {
-        Err(Error::InvalidRequest("cancel_task not implemented".into()))
-    }
-
     /// Handle a notification sent from the server
     ///
     /// The default implementation ignores the notification. Implementations
@@ -117,7 +79,9 @@ pub trait ClientHandler: Send + Sync {
 
     /// Handle a request from the server with a method outside the MCP schema.
     ///
-    /// A server sends it with [`ServerCtx::send_request`]. `params` holds the
+    /// A legacy server sends it with
+    /// [`LegacyCtx::send_request`](crate::legacy::LegacyCtx::send_request). The
+    /// modern era has no requests from server to client. `params` holds the
     /// params object of the request, with its `_meta`, or `None` for a
     /// request without params. Return a JSON object: the server decodes it as
     /// the result. An error goes to the server as a JSON-RPC error.
@@ -170,18 +134,6 @@ pub trait ClientHandler: Send + Sync {
                 serialize_result(self.list_roots(context).await)
             }
             ServerRequest::Elicit(params) => serialize_result(self.elicit(context, *params).await),
-            ServerRequest::GetTask { task_id, _meta: _ } => {
-                serialize_result(self.get_task(context, task_id).await)
-            }
-            ServerRequest::GetTaskPayload { task_id, _meta: _ } => {
-                serialize_result(self.get_task_payload(context, task_id).await)
-            }
-            ServerRequest::ListTasks { cursor, _meta: _ } => {
-                serialize_result(self.list_tasks(context, cursor).await)
-            }
-            ServerRequest::CancelTask { task_id, _meta: _ } => {
-                serialize_result(self.cancel_task(context, task_id).await)
-            }
         }
     }
 }
@@ -226,8 +178,8 @@ pub trait ClientHandler: Send + Sync {
 /// For simple servers with just tools, consider the
 /// [`#[mcp_server]`](crate::mcp_server) macro which generates the trait
 /// implementation automatically. Use this trait directly when you need:
-/// - Custom [`initialize`](Self::initialize) logic (capability negotiation,
-///   client validation)
+/// - A custom [`describe`](Self::describe) (capabilities that depend on the
+///   server's state)
 /// - Per-connection state beyond what the macro provides
 /// - Resources, prompts, or other MCP features beyond tools
 /// - Fine-grained control over error handling
@@ -247,14 +199,25 @@ pub trait ServerHandler: Send + Sync {
         Ok(())
     }
 
-    /// Handle initialize request
-    async fn initialize(
-        &self,
-        _context: &ServerCtx,
-        _protocol_version: schema::ProtocolVersion,
-        _capabilities: schema::ClientCapabilities,
-        _client_info: schema::Implementation,
-    ) -> Result<InitializeResult>;
+    /// Describe the server: its software, its capabilities, and its
+    /// instructions.
+    ///
+    /// The framework answers `server/discover` and the legacy `initialize`
+    /// handshake from the description, and sets its protocol versions. The
+    /// request context of `context` gives the version and the client
+    /// capabilities of the request that asks.
+    async fn describe(&self, context: &ServerCtx) -> Result<ServerDescription>;
+
+    /// Called during the legacy `initialize` handshake, after
+    /// [`Self::describe`] and before the response.
+    ///
+    /// The request context of `context` holds the negotiated version and the
+    /// client capabilities and identity. An error fails the handshake. The
+    /// modern era has no handshake, so this hook goes away with the legacy
+    /// era.
+    async fn on_legacy_initialize(&self, _context: &ServerCtx) -> Result<()> {
+        Ok(())
+    }
 
     /// Respond to a ping request from the client
     async fn pong(&self, _context: &ServerCtx) -> Result<()> {
@@ -270,13 +233,16 @@ pub trait ServerHandler: Send + Sync {
         Ok(ListToolsResult::default())
     }
 
-    /// Call a tool
+    /// Call a tool.
+    ///
+    /// A tool may answer with a task handle, `CallToolResponse::Task`, only
+    /// when [`ServerCtx::accepts_tasks`] holds; the server refuses a task for
+    /// any other request with `-32021`, which names the Tasks extension.
     async fn call_tool(
         &self,
         _context: &ServerCtx,
         name: String,
         _arguments: Option<crate::Arguments>,
-        _task: Option<schema::TaskMetadata>,
     ) -> Result<CallToolResponse> {
         Err(Error::ToolNotFound(name))
     }
@@ -304,12 +270,14 @@ pub trait ServerHandler: Send + Sync {
         Err(Error::ResourceNotFound { uri })
     }
 
-    /// Subscribe to resource updates
+    /// Subscribe to resource updates. Legacy only: a modern client
+    /// subscribes with `subscriptions/listen` (see
+    /// [`Self::resource_subscriptions_changed`]).
     async fn subscribe_resource(&self, _context: &ServerCtx, _uri: String) -> Result<()> {
         Ok(())
     }
 
-    /// Unsubscribe from resource updates
+    /// Unsubscribe from resource updates. Legacy only.
     async fn unsubscribe_resource(&self, _context: &ServerCtx, _uri: String) -> Result<()> {
         Ok(())
     }
@@ -375,42 +343,41 @@ pub trait ServerHandler: Send + Sync {
         Err(Error::MethodNotFound("sampling/createMessage".to_string()))
     }
 
-    /// Retrieve the state of a task.
+    /// Return the state of the task `task_id`, for `tasks/get`. Tasks
+    /// extension only.
+    ///
+    /// The server calls it only for a request that declared the extension.
+    /// An unknown task, or one that another principal owns, is
+    /// `Error::InvalidParams`. [`crate::TaskStore`] implements the task
+    /// methods.
     async fn get_task(
         &self,
         _context: &ServerCtx,
-        _task_id: String,
-    ) -> Result<schema::GetTaskResult> {
-        Err(Error::InvalidRequest("get_task not implemented".into()))
+        task_id: String,
+    ) -> Result<schema::DetailedTask> {
+        Err(Error::InvalidParams(format!("unknown task {task_id}")))
     }
 
-    /// Retrieve the result of a completed task.
-    async fn get_task_payload(
+    /// Answer the input requests of the task `task_id`, for `tasks/update`.
+    /// Tasks extension only.
+    ///
+    /// Answers to keys that are not outstanding are ignored.
+    async fn update_task(
         &self,
         _context: &ServerCtx,
-        _task_id: String,
-    ) -> Result<schema::GetTaskPayloadResult> {
-        Err(Error::InvalidRequest(
-            "get_task_payload not implemented".into(),
-        ))
+        task_id: String,
+        _input_responses: schema::InputResponses,
+    ) -> Result<()> {
+        Err(Error::InvalidParams(format!("unknown task {task_id}")))
     }
 
-    /// List tasks (for server-initiated tasks/list request)
-    async fn list_tasks(
-        &self,
-        _context: &ServerCtx,
-        _cursor: Option<Cursor>,
-    ) -> Result<ListTasksResult> {
-        Ok(ListTasksResult::default())
-    }
-
-    /// Cancel a task by ID.
-    async fn cancel_task(
-        &self,
-        _context: &ServerCtx,
-        _task_id: String,
-    ) -> Result<schema::CancelTaskResult> {
-        Err(Error::InvalidRequest("cancel_task not implemented".into()))
+    /// Ask to cancel the task `task_id`, for `tasks/cancel`. Tasks extension
+    /// only.
+    ///
+    /// Cancellation is cooperative: the task may still reach another final
+    /// status.
+    async fn cancel_task(&self, _context: &ServerCtx, task_id: String) -> Result<()> {
+        Err(Error::InvalidParams(format!("unknown task {task_id}")))
     }
 
     /// Handle a notification sent from the client
@@ -426,6 +393,55 @@ pub trait ServerHandler: Send + Sync {
         Ok(())
     }
 
+    /// Called when the resources that the subscriptions of a modern client
+    /// follow change, with all of them.
+    ///
+    /// A server that watches its resources only while someone follows them
+    /// uses it to start and stop watching. A legacy connection calls
+    /// [`Self::subscribe_resource`] and [`Self::unsubscribe_resource`]
+    /// instead.
+    async fn resource_subscriptions_changed(
+        &self,
+        _context: &ServerCtx,
+        _uris: &[String],
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Handle a request from the client with a method outside the MCP schema.
+    ///
+    /// A client sends it with
+    /// [`Client::send_request`](crate::Client::send_request), in both eras.
+    /// `params` holds the params object of the request, with its `_meta`, or
+    /// `None` for a request without params. Return a JSON object: the client
+    /// decodes it as the result. An error goes to the client as a
+    /// JSON-RPC error.
+    ///
+    /// The context gives the request ID, its cancellation, and its request
+    /// context. Declare the methods that the server answers as a capability
+    /// extension in [`Self::describe`].
+    ///
+    /// The default implementation refuses each method with
+    /// [`Error::MethodNotFound`].
+    async fn custom_request(
+        &self,
+        _context: &ServerCtx,
+        method: &str,
+        _params: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        Err(Error::MethodNotFound(method.to_owned()))
+    }
+
+    /// Return the largest params of a custom request that this server
+    /// accepts, in bytes of JSON.
+    ///
+    /// A custom request with larger params gets an invalid-params error, and
+    /// [`Self::custom_request`] does not see it. The default is
+    /// [`CUSTOM_PAYLOAD_LIMIT`].
+    fn custom_request_limit(&self) -> usize {
+        CUSTOM_PAYLOAD_LIMIT
+    }
+
     /// Dispatches a parsed client request to the appropriate handler method.
     ///
     /// The default implementation matches on the request variant and calls the
@@ -438,12 +454,14 @@ pub trait ServerHandler: Send + Sync {
         request: ClientRequest,
     ) -> Result<serde_json::Value> {
         match request {
-            // Initialization is handled by the connection loop, which needs
-            // to capture the negotiated capabilities; it never reaches this
-            // dispatch, and repeated initializations are rejected there.
-            ClientRequest::Initialize { .. } => Err(Error::InvalidRequest(
-                "initialize is handled by the connection".into(),
-            )),
+            // The connection answers the handshake, discovery, and
+            // subscriptions itself; they never reach this dispatch.
+            ClientRequest::Initialize { .. }
+            | ClientRequest::Discover { .. }
+            | ClientRequest::SubscriptionsListen { .. } => Err(Error::InvalidRequest(format!(
+                "{} is handled by the connection",
+                request.method()
+            ))),
             ClientRequest::Ping { .. } => {
                 info!("Server received ping request, sending automatic response");
                 empty_result(self.pong(context).await)
@@ -454,8 +472,8 @@ pub trait ServerHandler: Send + Sync {
             ClientRequest::CallTool {
                 name,
                 arguments,
-                task,
                 _meta,
+                ..
             } => {
                 // A protocol extension reads its own `_meta` key from the
                 // call context, so preserve the other fields alongside the
@@ -474,7 +492,7 @@ pub trait ServerHandler: Send + Sync {
                     }
                     None => context.clone(),
                 };
-                let result = self.call_tool(&call_context, name, arguments, task).await;
+                let result = self.call_tool(&call_context, name, arguments).await;
                 match result {
                     Ok(result) => serialize_result(Ok(result)),
                     Err(Error::InvalidParams(message)) => {
@@ -490,7 +508,7 @@ pub trait ServerHandler: Send + Sync {
             ClientRequest::ListResourceTemplates { cursor, _meta: _ } => {
                 serialize_result(self.list_resource_templates(context, cursor).await)
             }
-            ClientRequest::ReadResource { uri, _meta: _ } => {
+            ClientRequest::ReadResource { uri, .. } => {
                 serialize_result(self.read_resource(context, uri).await)
             }
             ClientRequest::Subscribe { uri, _meta: _ } => {
@@ -503,9 +521,7 @@ pub trait ServerHandler: Send + Sync {
                 serialize_result(self.list_prompts(context, cursor).await)
             }
             ClientRequest::GetPrompt {
-                name,
-                arguments,
-                _meta: _,
+                name, arguments, ..
             } => serialize_result(self.get_prompt(context, name, arguments).await),
             ClientRequest::Complete {
                 reference,
@@ -522,14 +538,13 @@ pub trait ServerHandler: Send + Sync {
             ClientRequest::GetTask { task_id, _meta: _ } => {
                 serialize_result(self.get_task(context, task_id).await)
             }
-            ClientRequest::GetTaskPayload { task_id, _meta: _ } => {
-                serialize_result(self.get_task_payload(context, task_id).await)
-            }
-            ClientRequest::ListTasks { cursor, _meta: _ } => {
-                serialize_result(self.list_tasks(context, cursor).await)
-            }
+            ClientRequest::UpdateTask {
+                task_id,
+                input_responses,
+                _meta: _,
+            } => empty_result(self.update_task(context, task_id, input_responses).await),
             ClientRequest::CancelTask { task_id, _meta: _ } => {
-                serialize_result(self.cancel_task(context, task_id).await)
+                empty_result(self.cancel_task(context, task_id).await)
             }
         }
     }

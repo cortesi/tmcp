@@ -9,7 +9,7 @@ mod tests {
 
     use tmcp::{
         Arguments, Error, Result, ServerCtx, ServerHandler, ToolError,
-        schema::{self, ProtocolVersion},
+        schema::{self},
         testutils,
     };
     use tokio::sync::mpsc;
@@ -27,14 +27,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandler for MinimalConnection {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: schema::ClientCapabilities,
-                _client_info: schema::Implementation,
-            ) -> Result<schema::InitializeResult> {
-                Ok(schema::InitializeResult::new("test-server").with_version("1.0.0"))
+            async fn describe(&self, _context: &ServerCtx) -> Result<schema::ServerDescription> {
+                Ok(schema::ServerDescription::new("test-server").with_version("1.0.0"))
             }
         }
 
@@ -44,7 +38,7 @@ mod tests {
         // This should use the default implementation which returns ToolNotFound
         let context = create_test_context();
         let result = conn
-            .call_tool(&context, "non_existent".to_string(), None, None)
+            .call_tool(&context, "non_existent".to_string(), None)
             .await;
 
         assert!(result.is_err());
@@ -64,14 +58,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandler for ConnectionWithValidation {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: schema::ClientCapabilities,
-                _client_info: schema::Implementation,
-            ) -> Result<schema::InitializeResult> {
-                Ok(schema::InitializeResult::new("test-server")
+            async fn describe(&self, _context: &ServerCtx) -> Result<schema::ServerDescription> {
+                Ok(schema::ServerDescription::new("test-server")
                     .with_version("1.0.0")
                     .with_tools(Some(false)))
             }
@@ -102,7 +90,6 @@ mod tests {
                 _context: &ServerCtx,
                 name: String,
                 arguments: Option<Arguments>,
-                _task: Option<schema::TaskMetadata>,
             ) -> Result<schema::CallToolResponse> {
                 if name != "test_tool" {
                     return Err(Error::ToolNotFound(name));
@@ -132,7 +119,7 @@ mod tests {
         // Test 1: Call with missing arguments
         let context = create_test_context();
         let result = conn
-            .call_tool(&context, "test_tool".to_string(), None, None)
+            .call_tool(&context, "test_tool".to_string(), None)
             .await
             .unwrap()
             .into_result()
@@ -154,7 +141,6 @@ mod tests {
                 &context,
                 "test_tool".to_string(),
                 Some(HashMap::<String, serde_json::Value>::new().into()),
-                None,
             )
             .await
             .unwrap()
@@ -176,7 +162,7 @@ mod tests {
         let mut args = HashMap::new();
         args.insert("required_param".to_string(), serde_json::json!("test"));
         let result = conn
-            .call_tool(&context, "test_tool".to_string(), Some(args.into()), None)
+            .call_tool(&context, "test_tool".to_string(), Some(args.into()))
             .await;
         assert!(result.is_ok());
     }
@@ -189,14 +175,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandler for ConnectionWithTools {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: schema::ClientCapabilities,
-                _client_info: schema::Implementation,
-            ) -> Result<schema::InitializeResult> {
-                Ok(schema::InitializeResult::new("test-server")
+            async fn describe(&self, _context: &ServerCtx) -> Result<schema::ServerDescription> {
+                Ok(schema::ServerDescription::new("test-server")
                     .with_version("1.0.0")
                     .with_tools(Some(false))
                     .with_resources(Some(true), Some(false)))
@@ -243,17 +223,12 @@ mod tests {
 
         // Test successful initialization
         let context = create_test_context();
-        let init_result = conn
-            .initialize(
-                &context,
-                "2025-11-25".parse().unwrap(),
-                schema::ClientCapabilities::default(),
-                schema::Implementation::new("test-client", "1.0.0"),
-            )
-            .await
-            .unwrap();
+        let init_result = conn.describe(&context).await.unwrap();
 
-        assert_eq!(init_result.server_info.name, "test-server");
+        assert_eq!(
+            init_result.server_info.as_ref().unwrap().name,
+            "test-server"
+        );
         assert!(init_result.capabilities.tools.is_some());
         assert!(init_result.capabilities.resources.is_some());
 
@@ -279,13 +254,7 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandler for FaultyConnection {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: schema::ClientCapabilities,
-                _client_info: schema::Implementation,
-            ) -> Result<schema::InitializeResult> {
+            async fn describe(&self, _context: &ServerCtx) -> Result<schema::ServerDescription> {
                 // Simulate an internal error during initialization
                 Err(Error::InternalError("Connection failed".to_string()))
             }
@@ -315,14 +284,7 @@ mod tests {
 
         // Test initialization error
         let context = create_test_context();
-        let init_result = conn
-            .initialize(
-                &context,
-                "2025-11-25".parse().unwrap(),
-                schema::ClientCapabilities::default(),
-                schema::Implementation::new("test-client", "1.0.0"),
-            )
-            .await;
+        let init_result = conn.describe(&context).await;
 
         match init_result {
             Err(Error::InternalError(msg)) => {

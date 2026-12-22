@@ -19,8 +19,10 @@ workspace = true
 [dependencies]
 async-trait = "0.1"
 bytes = "1.11"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dashmap = "6.1"
 futures = "0.3"
+getrandom = "0.3"
 http = "1.4"
 schemars = "1.1"
 serde = { version = "1.0", features = ["derive"] }
@@ -32,7 +34,7 @@ tokio-util = { version = "0.7", features = ["codec"] }
 tracing = "0.1"
 
 [dev-dependencies]
-rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", branch = "main", features = ["client", "server", "transport-worker", "transport-streamable-http-server"] }
+rmcp = { version = "3.12", features = ["client", "server", "transport-worker", "transport-streamable-http-server"] }
 schemars = "1.1"
 tokio = { version = "1.48", features = ["test-util"] }
 tracing-subscriber = "0.3"

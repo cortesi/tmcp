@@ -49,14 +49,8 @@ mod tests {
             Ok(())
         }
 
-        async fn initialize(
-            &self,
-            _context: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("lifecycle_test_server").with_version("1.0.0"))
+        async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("lifecycle_test_server").with_version("1.0.0"))
         }
     }
 

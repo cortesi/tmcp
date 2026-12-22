@@ -1,10 +1,17 @@
 #[cfg(unix)]
 use std::path::Path;
-use std::{collections::HashMap, future::Future, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
-use futures::{SinkExt, StreamExt};
+use futures::{SinkExt, StreamExt, future::try_join_all};
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::{
@@ -12,6 +19,7 @@ use tokio::{
     process::{Child, Command},
     sync::{Mutex, mpsc},
     task::JoinHandle,
+    time::sleep,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -20,13 +28,16 @@ use crate::{
     Error, Result,
     connection::ClientHandler,
     context::ClientCtx,
-    custom::{check_payload, is_server_request_method},
+    custom::{CustomRequest, check_payload, is_server_request_method},
     jsonrpc::{
         create_jsonrpc_notification, jsonrpc_response, params_object, parse_typed_notification,
         parse_typed_request,
     },
-    request_handler::{Pending, RequestHandler, TransportSink, timeout_millis},
+    request_handler::{
+        ModernMeta, Pending, RequestHandler, TransportSink, error_from_response, timeout_millis,
+    },
     schema::*,
+    subscriptions::{self, Subscription, SubscriptionRegistry},
     transport::{
         GenericDuplex, StdioTransport, StreamTransport, TcpClientTransport, Transport,
         TransportStream,
@@ -36,6 +47,19 @@ use crate::{
 /// Maximum number of queued outbound client notifications before backpressure
 /// applies.
 const CLIENT_NOTIFICATION_BUFFER: usize = 64;
+
+/// The most rounds of client input that one request runs before it fails.
+const MAX_INPUT_ROUNDS: usize = 8;
+
+/// The poll interval of a task that suggests none, in milliseconds.
+const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
+
+/// The shortest poll interval that `await_task` honors, in milliseconds.
+const MIN_POLL_INTERVAL_MS: u64 = 10;
+
+/// How long `init` waits for the answer to its `server/discover` probe before
+/// it treats the server as legacy.
+const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default no-op implementation of ClientHandler for unit type
 #[async_trait]
@@ -68,6 +92,12 @@ where
     /// Background task driving the inbound message loop for the active
     /// connection.
     message_handler: Option<AbortOnDrop>,
+    /// The description of the server, after `init`.
+    server: Option<ServerDescription>,
+    /// How long the `server/discover` probe of `init` waits for an answer.
+    discovery_timeout: Duration,
+    /// The subscriptions of the client.
+    subscriptions: Arc<SubscriptionRegistry>,
 }
 
 /// Aborts the wrapped tokio task when dropped, ensuring background message
@@ -99,10 +129,21 @@ pub struct SpawnedServer {
     ///
     /// Use this to manage the process lifecycle (wait, kill, check status).
     pub process: Child,
-    /// Server initialization result.
-    ///
-    /// Contains the server's name, version, and advertised capabilities.
-    pub server_info: InitializeResult,
+    /// The description of the server: its era, protocol version, name,
+    /// version, and capabilities.
+    pub server_info: ServerDescription,
+}
+
+/// The outcome of a `server/discover` probe.
+enum Probe {
+    /// A modern server that shares the probed version.
+    Modern(Box<ServerDescription>),
+    /// A modern server that shares another version: probe again with it.
+    Retry(ProtocolVersion),
+    /// No modern answer: the server is legacy.
+    Legacy(Error),
+    /// A failure that no fallback repairs.
+    Failed(Error),
 }
 
 /// Configures a command for an MCP connection over child standard streams.
@@ -146,6 +187,9 @@ impl Client<()> {
             protocol_versions: SupportedProtocolVersions::default(),
             on_connect_called: false,
             message_handler: None,
+            server: None,
+            discovery_timeout: DEFAULT_DISCOVERY_TIMEOUT,
+            subscriptions: Arc::default(),
         }
     }
 
@@ -179,6 +223,9 @@ impl Client<()> {
             protocol_versions: self.protocol_versions,
             on_connect_called: self.on_connect_called,
             message_handler: self.message_handler,
+            server: self.server,
+            discovery_timeout: self.discovery_timeout,
+            subscriptions: self.subscriptions,
         }
     }
 
@@ -214,11 +261,30 @@ where
         self
     }
 
+    /// Set how long [`Self::init`] waits for the answer to its
+    /// `server/discover` probe before it treats the server as legacy.
+    pub fn with_discovery_timeout(mut self, timeout: Duration) -> Self {
+        self.discovery_timeout = timeout;
+        self
+    }
+
+    /// Return the description of the server, after [`Self::init`].
+    pub fn server(&self) -> Option<&ServerDescription> {
+        self.server.as_ref()
+    }
+
+    /// Return the era of the connection, after [`Self::init`].
+    pub fn era(&self) -> Option<Era> {
+        self.server.as_ref().map(ServerDescription::era)
+    }
+
     /// Connect using the provided transport, without the initialization
     /// handshake. Call [`Self::init`] next.
     pub async fn connect(&mut self, mut transport: Box<dyn Transport>) -> Result<()> {
         self.context = None;
         self.on_connect_called = false;
+        self.server = None;
+        self.request_handler.set_modern(None);
         transport.connect().await?;
         let stream = transport.framed()?;
 
@@ -241,6 +307,8 @@ where
         }
         self.context = None;
         self.on_connect_called = false;
+        self.server = None;
+        self.request_handler.set_modern(None);
     }
 
     /// Returns whether this client has an active transport.
@@ -251,22 +319,141 @@ where
         self.request_handler.is_connected()
     }
 
-    /// Initialize the connection with the server
+    /// Establish the protocol era of the connection, and describe the server.
     ///
-    /// This is a convenience method that uses the client's configured name,
-    /// version, and capabilities with the preferred configured protocol
-    /// version.
+    /// When the client offers a modern version, it probes the server with
+    /// `server/discover`. A discover result, or a recognized modern error that
+    /// names a shared modern version, makes the connection modern: each later
+    /// request carries the version, the capabilities, and the client info in
+    /// its `_meta`. Any other answer, or none within the discovery timeout
+    /// (see [`Self::with_discovery_timeout`]), falls back to the legacy
+    /// `initialize` handshake when the client offers a legacy version.
     ///
-    /// Calling `init` triggers the `ClientHandler::on_connect` callback after
-    /// the initialization handshake completes.
-    pub async fn init(&mut self) -> Result<InitializeResult>
+    /// Calling `init` triggers the `ClientHandler::on_connect` callback once
+    /// the era is established.
+    pub async fn init(&mut self) -> Result<ServerDescription>
     where
         C: Sync,
     {
-        let client_info = Implementation::new(self.name.clone(), self.version.clone());
+        let result = self.establish().await;
+        if result.is_err() {
+            self.disconnect().await;
+        }
+        result
+    }
 
-        self.initialize(self.client_capabilities.clone(), client_info)
-            .await
+    /// Probe for a modern server, and fall back to the legacy handshake.
+    async fn establish(&mut self) -> Result<ServerDescription>
+    where
+        C: Sync,
+    {
+        let legacy = self.protocol_versions.of_era(Era::Legacy);
+        if let Some(modern) = self.protocol_versions.of_era(Era::Modern) {
+            let mut version = modern.preferred().clone();
+            for _ in 0..2 {
+                match self.discover_as(&version).await {
+                    Probe::Modern(description) => {
+                        self.server = Some((*description).clone());
+                        self.call_on_connect().await?;
+                        return Ok(*description);
+                    }
+                    Probe::Retry(next) if next != version => version = next,
+                    Probe::Retry(_) | Probe::Legacy(_) if legacy.is_some() => break,
+                    Probe::Retry(_) => {
+                        return Err(Error::Protocol(format!(
+                            "the server shares no protocol version with this client, which \
+                             offers {:?}",
+                            self.protocol_versions.as_slice()
+                        )));
+                    }
+                    Probe::Legacy(error) => {
+                        return Err(Error::Protocol(format!(
+                            "the server does not speak a modern MCP version, and this client \
+                             offers no legacy version: {error}"
+                        )));
+                    }
+                    Probe::Failed(error) => return Err(error),
+                }
+            }
+        }
+        let client_info = Implementation::new(self.name.clone(), self.version.clone());
+        let result = self
+            .initialize(self.client_capabilities.clone(), client_info)
+            .await?;
+        Ok(ServerDescription::from_initialize(result))
+    }
+
+    /// Send a `server/discover` probe as a modern client of `version`.
+    async fn discover_as(&self, version: &ProtocolVersion) -> Probe {
+        self.request_handler.set_modern(Some(ModernMeta {
+            protocol_version: version.clone(),
+            client_capabilities: self.client_capabilities.clone(),
+            client_info: Some(Implementation::new(self.name.clone(), self.version.clone())),
+            log_level: None,
+        }));
+        // A client with a legacy fallback waits for the probe at most the
+        // discovery timeout; one without sends it as any other request.
+        let fallback = self.protocol_versions.supports_era(Era::Legacy);
+        let result: Result<DiscoverResult> = if fallback {
+            let deadline = self
+                .request_handler
+                .timeout()
+                .map_or(self.discovery_timeout, |timeout| {
+                    timeout.min(self.discovery_timeout)
+                });
+            self.request_handler
+                .request_with_timeout(ClientRequest::discover(), deadline)
+                .await
+        } else {
+            self.request_handler
+                .request(ClientRequest::discover())
+                .await
+        };
+        let probe = match result {
+            Ok(result) => match self.shared_modern_version(&result.supported_versions) {
+                Some(shared) if &shared == version => {
+                    Probe::Modern(Box::new(ServerDescription::from_discover(&result, shared)))
+                }
+                Some(shared) => Probe::Retry(shared),
+                None => Probe::Retry(version.clone()),
+            },
+            Err(Error::UnsupportedProtocolVersion { supported, .. }) => {
+                let supported: Vec<ProtocolVersion> = supported
+                    .iter()
+                    .filter_map(|version| version.parse().ok())
+                    .collect();
+                match self.shared_modern_version(&supported) {
+                    Some(shared) => Probe::Retry(shared),
+                    None => Probe::Legacy(Error::Protocol(
+                        "the server supports no modern version of this client".to_owned(),
+                    )),
+                }
+            }
+            Err(error @ (Error::HeaderMismatch(_) | Error::MissingClientCapability(_))) => {
+                Probe::Failed(error)
+            }
+            Err(error @ (Error::TransportDisconnected | Error::ConnectionClosed)) => {
+                Probe::Failed(error)
+            }
+            // Without a fallback, a slow server is not a legacy one.
+            Err(error @ Error::Timeout { .. }) if !fallback => Probe::Failed(error),
+            Err(error) => Probe::Legacy(error),
+        };
+        if !matches!(probe, Probe::Modern(_)) {
+            self.request_handler.set_modern(None);
+        }
+        probe
+    }
+
+    /// Return the first modern version of this client that `supported`
+    /// names.
+    fn shared_modern_version(&self, supported: &[ProtocolVersion]) -> Option<ProtocolVersion> {
+        self.protocol_versions
+            .of_era(Era::Modern)?
+            .as_slice()
+            .iter()
+            .find(|version| supported.contains(version))
+            .cloned()
     }
 
     /// Connect to a TCP server and initialize the connection
@@ -277,7 +464,7 @@ where
     /// # Arguments
     /// * `addr` - Server address in the format "host:port" (e.g.,
     ///   "localhost:3000", "127.0.0.1:8080")
-    pub async fn connect_tcp(&mut self, addr: impl Into<String>) -> Result<InitializeResult> {
+    pub async fn connect_tcp(&mut self, addr: impl Into<String>) -> Result<ServerDescription> {
         let transport = Box::new(TcpClientTransport::new(addr));
         self.connect(transport).await?;
         self.init().await
@@ -286,7 +473,7 @@ where
     /// Connect to a Unix domain socket server at `path` and initialize the
     /// connection.
     #[cfg(unix)]
-    pub async fn connect_unix(&mut self, path: impl AsRef<Path>) -> Result<InitializeResult> {
+    pub async fn connect_unix(&mut self, path: impl AsRef<Path>) -> Result<ServerDescription> {
         let stream = UnixStream::connect(path).await?;
         self.connect(Box::new(StreamTransport::new(stream))).await?;
         self.init().await
@@ -296,7 +483,7 @@ where
     ///
     /// This is a convenience method that creates a stdio transport,
     /// connects to the server, and performs the initialization handshake.
-    pub async fn connect_stdio(&mut self) -> Result<InitializeResult> {
+    pub async fn connect_stdio(&mut self) -> Result<ServerDescription> {
         let transport = Box::new(StdioTransport);
         self.connect(transport).await?;
         self.init().await
@@ -311,7 +498,7 @@ where
     ///
     /// Use [`connect_stream_raw`](Self::connect_stream_raw) if you need to
     /// control initialization manually.
-    pub async fn connect_stream<R, W>(&mut self, reader: R, writer: W) -> Result<InitializeResult>
+    pub async fn connect_stream<R, W>(&mut self, reader: R, writer: W) -> Result<ServerDescription>
     where
         R: AsyncRead + Send + Sync + Unpin + 'static,
         W: AsyncWrite + Send + Sync + Unpin + 'static,
@@ -517,6 +704,38 @@ where
             .await
     }
 
+    /// Send a custom request to the server and wait for its result.
+    ///
+    /// The server answers with
+    /// [`ServerHandler::custom_request`](crate::ServerHandler::custom_request),
+    /// in both eras, and the result decodes into `T`. A modern connection adds
+    /// the protocol fields to the `_meta` of the request. The deadline of the
+    /// request starts before its send. Dropping the future cancels the
+    /// request: the client sends `notifications/cancelled`, also when the
+    /// deadline passes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::PayloadTooLarge`] when the params or the result are
+    /// larger than the payload limit of the request, and
+    /// [`Error::MethodNotFound`] when the server has no answer for the method.
+    pub async fn send_request<T>(&self, request: CustomRequest) -> Result<T>
+    where
+        T: DeserializeOwned,
+    {
+        let (body, timeout_override, payload_limit) = request.prepare()?;
+        let method = body.method.clone();
+        let (_, pending) = self
+            .request_handler
+            .request_custom_pending(body, timeout_override)
+            .await?;
+        let response = pending.await?;
+        if let JSONRPCResponse::Result(result) = &response {
+            check_payload(&method, &result.result, payload_limit)?;
+        }
+        RequestHandler::decode_response(&method, response)
+    }
+
     /// Send a request and wait for response.
     async fn request_and_wait<T>(&self, request: ClientRequest) -> Result<T>
     where
@@ -525,12 +744,68 @@ where
         self.request_handler.request(request).await
     }
 
+    /// Send a request that may ask for client input, and drive its rounds.
+    ///
+    /// An input-required result goes to the client handler: each input
+    /// request to [`ClientHandler::elicit`], [`ClientHandler::create_message`],
+    /// or [`ClientHandler::list_roots`], at the same time. The request then
+    /// goes again, with a new ID, the answers, and the exact request state.
+    /// A server that asks more than a bound of times fails the request.
+    async fn request_with_input<T>(&self, mut request: ClientRequest) -> Result<T>
+    where
+        T: DeserializeOwned + Send + 'static,
+    {
+        for _ in 0..MAX_INPUT_ROUNDS {
+            match self.request_and_wait::<T>(request.clone()).await {
+                Err(Error::InputRequired(input)) => {
+                    let responses = self.answer_input(&input).await?;
+                    request.set_input(responses, input.request_state.clone());
+                }
+                outcome => return outcome,
+            }
+        }
+        Err(Error::Protocol(format!(
+            "the server asked for client input more than {MAX_INPUT_ROUNDS} times"
+        )))
+    }
+
+    /// Answer the input requests of an input-required result with the client
+    /// handler.
+    async fn answer_input(&self, input: &InputRequiredResult) -> Result<Option<InputResponses>> {
+        match &input.input_requests {
+            Some(requests) => self.answer_requests(requests).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Answer input requests with the client handler, all at the same time.
+    async fn answer_requests(&self, requests: &InputRequests) -> Result<InputResponses> {
+        let context = self
+            .context
+            .as_ref()
+            .ok_or_else(|| Error::InternalError("Client context not available".into()))?;
+        let answers = requests.iter().map(|(key, ask)| async move {
+            let answer = match ask {
+                InputRequest::Elicit(params) => {
+                    serde_json::to_value(self.connection.elicit(context, (**params).clone()).await?)
+                }
+                InputRequest::CreateMessage(params) => serde_json::to_value(
+                    self.connection
+                        .create_message(context, "sampling/createMessage", (**params).clone())
+                        .await?,
+                ),
+                InputRequest::ListRoots(_) => {
+                    serde_json::to_value(self.connection.list_roots(context).await?)
+                }
+            }?;
+            Ok::<_, Error>((key.clone(), answer))
+        });
+        let answers = try_join_all(answers).await?;
+        Ok(InputResponses(answers.into_iter().collect()))
+    }
+
     /// Send a notification to the server
-    async fn send_notification(
-        &self,
-        method: &str,
-        params: Option<serde_json::Value>,
-    ) -> Result<()> {
+    async fn send_notification(&self, method: &str, params: Option<Value>) -> Result<()> {
         self.request_handler.send_notification(method, params).await
     }
 
@@ -586,6 +861,7 @@ where
 
         // Clone sink for notification handler
         let notification_sink = tx.clone();
+        let subscriptions = Arc::clone(&self.subscriptions);
 
         // Spawn a task to handle incoming messages
         let handle = tokio::spawn(async move {
@@ -610,8 +886,21 @@ where
                                     JSONRPCMessage::Notification(notification) => {
                                         // Convert the JSON-RPC notification into a typed
                                         // ServerNotification and pass it to the connection handler.
-                                        if let Err(err) = handle_server_notification(connection.as_ref(), &context, notification).await {
+                                        if let Err(err) = handle_server_notification(connection.as_ref(), &context, &subscriptions, notification).await {
                                             error!("Failed to handle server notification: {}", err);
+                                        }
+                                    }
+                                    JSONRPCMessage::Request(request) if request_handler.modern().is_some() => {
+                                        // The modern era has no requests from server to
+                                        // client.
+                                        warn!("Refusing request {} from a modern server", request.request.method);
+                                        let response = jsonrpc_response::<()>(
+                                            request.id,
+                                            Err(Error::MethodNotFound(request.request.method)),
+                                        );
+                                        let mut sink = tx.lock().await;
+                                        if let Err(e) = sink.send(JSONRPCMessage::Response(response)).await {
+                                            error!("Failed to send response to server: {}", e);
                                         }
                                     }
                                     JSONRPCMessage::Request(request) => {
@@ -699,18 +988,24 @@ where
         self
     }
 
-    /// Initialize the connection with the configured versions and capabilities.
+    /// Run the legacy `initialize` handshake with the configured versions and
+    /// capabilities. Prefer [`Self::init`], which also detects modern servers.
+    ///
+    /// The client offers its preferred legacy version. The handshake exists
+    /// only in the legacy era.
     pub async fn initialize(
         &mut self,
         capabilities: ClientCapabilities,
         client_info: Implementation,
     ) -> Result<InitializeResult> {
         let result = async {
-            let request = ClientRequest::initialize(
-                self.protocol_versions.preferred().clone(),
-                capabilities,
-                client_info,
-            );
+            let preferred = self
+                .protocol_versions
+                .of_era(Era::Legacy)
+                .map(|legacy| legacy.preferred().clone())
+                .ok_or_else(|| Error::RequiresLegacy("the initialize handshake".to_owned()))?;
+            self.request_handler.set_modern(None);
+            let request = ClientRequest::initialize(preferred, capabilities, client_info);
             let result: InitializeResult = self.request_and_wait(request).await?;
             if !self.protocol_versions.contains(&result.protocol_version) {
                 return Err(Error::Protocol(format!(
@@ -722,6 +1017,7 @@ where
             // Send the initialized notification to complete the handshake.
             self.send_notification("notifications/initialized", None)
                 .await?;
+            self.server = Some(ServerDescription::from_initialize(result.clone()));
             self.call_on_connect().await?;
             Ok(result)
         }
@@ -732,9 +1028,17 @@ where
         result
     }
 
-    /// Send a ping request to the server and wait for the response.
+    /// Check that the server answers.
+    ///
+    /// A legacy connection sends `ping`. The modern era has no ping, so a
+    /// modern connection sends `server/discover`, which every modern server
+    /// answers.
     pub async fn ping(&self) -> Result<()> {
-        let _: EmptyResult = self.request_and_wait(ClientRequest::ping()).await?;
+        if self.request_handler.modern().is_some() {
+            let _: DiscoverResult = self.request_and_wait(ClientRequest::discover()).await?;
+        } else {
+            let _: EmptyResult = self.request_and_wait(ClientRequest::ping()).await?;
+        }
         Ok(())
     }
 
@@ -774,9 +1078,8 @@ where
         name: impl Into<String> + Send,
         arguments: impl Serialize + Send,
     ) -> Result<CallToolResult> {
-        let args = crate::Arguments::from_struct(arguments)?;
-        let request = ClientRequest::call_tool(name, Some(args), None);
-        self.request_and_wait(request).await
+        let response = self.call_tool_response(name, arguments).await?;
+        self.finish_call(response).await
     }
 
     /// Call a tool with a request-scoped progress token.
@@ -795,28 +1098,97 @@ where
         let request = ClientRequest::CallTool {
             name: name.into(),
             arguments: Some(args),
-            task: None,
+            input_responses: None,
+            request_state: None,
             _meta: Some(RequestMeta {
                 progress_token: Some(progress_token),
                 ..RequestMeta::default()
             }),
         };
-        self.request_and_wait(request).await
+        let response = self.request_with_input(request).await?;
+        self.finish_call(response).await
     }
 
-    /// Call a tool with arguments and task metadata.
+    /// Call a tool, and return its result or the handle of the task that
+    /// the server created for it.
     ///
-    /// Use this when the call may create a task instead of returning an
-    /// immediate tool result.
-    pub async fn call_tool_with_task(
+    /// A server answers with a task only when the client declares the Tasks
+    /// extension ([`schema::TASKS_EXTENSION`]) on a modern connection.
+    /// [`Client::await_task`] then waits for its result; [`Client::call_tool`]
+    /// does both.
+    pub async fn call_tool_response(
         &self,
         name: impl Into<String> + Send,
         arguments: impl Serialize + Send,
-        task: Option<TaskMetadata>,
     ) -> Result<CallToolResponse> {
         let args = crate::Arguments::from_struct(arguments)?;
-        let request = ClientRequest::call_tool(name, Some(args), task);
-        self.request_and_wait(request).await
+        let request = ClientRequest::call_tool(name, Some(args));
+        self.request_with_input(request).await
+    }
+
+    /// Return the result of a tool call response, waiting for its task.
+    async fn finish_call(&self, response: CallToolResponse) -> Result<CallToolResult> {
+        match response {
+            CallToolResponse::Result(result) => Ok(result),
+            CallToolResponse::Task(created) => self.await_task(&created.task.task_id).await,
+        }
+    }
+
+    /// Wait for the task `task_id` of a tool call to finish, and return its
+    /// result. Tasks extension only.
+    ///
+    /// The client polls `tasks/get` at the task's `pollIntervalMs`, and
+    /// answers each new input request through `tasks/update` with the client
+    /// handler. A failed task is its JSON-RPC error, and a cancelled one is
+    /// [`Error::Cancelled`].
+    pub async fn await_task(&self, task_id: &str) -> Result<CallToolResult> {
+        let mut answered = HashSet::new();
+        loop {
+            let task = self.get_task(task_id).await?;
+            match task.task.status {
+                TaskStatus::Completed => {
+                    let result = task.result.ok_or_else(|| {
+                        Error::Protocol(format!("completed task {task_id} has no result"))
+                    })?;
+                    return Ok(serde_json::from_value(Value::Object(result))?);
+                }
+                TaskStatus::Failed => {
+                    let error = task.error.ok_or_else(|| {
+                        Error::Protocol(format!("failed task {task_id} has no error"))
+                    })?;
+                    return Err(error_from_response("tools/call", error));
+                }
+                TaskStatus::Cancelled => {
+                    return Err(Error::Cancelled {
+                        request_id: task_id.to_owned(),
+                    });
+                }
+                TaskStatus::InputRequired => {
+                    // Each key names one request over the task's life, so a
+                    // key seen before is already answered.
+                    let fresh: InputRequests = InputRequests(
+                        task.input_requests
+                            .unwrap_or_default()
+                            .0
+                            .into_iter()
+                            .filter(|(key, _)| !answered.contains(key))
+                            .collect(),
+                    );
+                    if !fresh.0.is_empty() {
+                        answered.extend(fresh.0.keys().cloned());
+                        let responses = self.answer_requests(&fresh).await?;
+                        self.update_task(task_id, responses).await?;
+                        continue;
+                    }
+                }
+                TaskStatus::Working => {}
+            }
+            let interval = task
+                .task
+                .poll_interval_ms
+                .unwrap_or(DEFAULT_POLL_INTERVAL_MS);
+            sleep(Duration::from_millis(interval.max(MIN_POLL_INTERVAL_MS))).await;
+        }
     }
 
     /// Call a tool and deserialize the JSON text response into a typed result.
@@ -934,18 +1306,25 @@ where
 
     /// Read a resource by URI
     pub async fn read_resource(&self, uri: impl Into<String> + Send) -> Result<ReadResourceResult> {
-        self.request_and_wait(ClientRequest::read_resource(uri))
+        self.request_with_input(ClientRequest::read_resource(uri))
             .await
     }
 
     /// Subscribe to resource updates
+    ///
+    /// Legacy only: a modern connection subscribes with `subscriptions/listen`.
     pub async fn subscribe_resource(&self, uri: impl Into<String> + Send) -> Result<()> {
+        self.require_legacy("resources/subscribe")?;
         let _: EmptyResult = self.request_and_wait(ClientRequest::subscribe(uri)).await?;
         Ok(())
     }
 
     /// Unsubscribe from resource updates
+    ///
+    /// Legacy only: a modern connection ends its `subscriptions/listen`
+    /// stream instead.
     pub async fn unsubscribe_resource(&self, uri: impl Into<String> + Send) -> Result<()> {
+        self.require_legacy("resources/unsubscribe")?;
         let _: EmptyResult = self
             .request_and_wait(ClientRequest::unsubscribe(uri))
             .await?;
@@ -967,7 +1346,7 @@ where
         name: impl Into<String> + Send,
         arguments: Option<HashMap<String, String>>,
     ) -> Result<GetPromptResult> {
-        self.request_and_wait(ClientRequest::get_prompt(name, arguments))
+        self.request_with_input(ClientRequest::get_prompt(name, arguments))
             .await
     }
 
@@ -983,41 +1362,90 @@ where
     }
 
     /// Set the logging level
+    ///
+    /// A legacy connection sends `logging/setLevel`. A modern connection
+    /// sets the log level of each later request instead, in its `_meta`.
     pub async fn set_level(&self, level: LoggingLevel) -> Result<()> {
+        if self.request_handler.set_modern_log_level(level) {
+            return Ok(());
+        }
         let _: EmptyResult = self
             .request_and_wait(ClientRequest::set_level(level))
             .await?;
         Ok(())
     }
 
-    /// Retrieve the state of a task.
-    pub async fn get_task(&self, task_id: impl Into<String> + Send) -> Result<GetTaskResult> {
+    /// Subscribe to the change notifications that `filter` selects.
+    ///
+    /// A modern connection opens a `subscriptions/listen` request and waits
+    /// for its acknowledgment, which names the types that the server agreed to
+    /// send. A legacy connection has no subscriptions: the client follows the
+    /// filter among the notifications of the connection, subscribes to its
+    /// resources, and accepts the types that the server capabilities
+    /// advertise. Change notifications also reach
+    /// [`ClientHandler::notification`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the client has not run [`Self::init`], or the
+    /// server refuses the subscription.
+    pub async fn listen(&self, filter: SubscriptionFilter) -> Result<Subscription> {
+        let server = self
+            .server
+            .as_ref()
+            .ok_or_else(|| Error::InvalidRequest("listen needs an initialized client".into()))?;
+        if self.request_handler.modern().is_some() {
+            return Subscription::open_modern(
+                &self.request_handler,
+                Arc::clone(&self.subscriptions),
+                filter,
+            )
+            .await;
+        }
+        let accepted = subscriptions::accept(&filter, &server.capabilities);
+        for uri in accepted.resource_subscriptions.iter().flatten() {
+            self.subscribe_resource(uri.clone()).await?;
+        }
+        Ok(Subscription::open_legacy(
+            self.subscriptions.next_legacy_id(),
+            Arc::clone(&self.subscriptions),
+            accepted,
+            self.request_handler.clone(),
+        ))
+    }
+
+    /// Fail with [`Error::RequiresLegacy`] on a modern connection.
+    fn require_legacy(&self, operation: &str) -> Result<()> {
+        if self.request_handler.modern().is_some() {
+            Err(Error::RequiresLegacy(operation.to_owned()))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Return the state of a task. Tasks extension only.
+    pub async fn get_task(&self, task_id: impl Into<String> + Send) -> Result<DetailedTask> {
         self.request_and_wait(ClientRequest::get_task(task_id))
             .await
     }
 
-    /// Retrieve the result of a completed task.
-    pub async fn get_task_payload(
+    /// Answer the input requests of a task. Tasks extension only.
+    pub async fn update_task(
         &self,
         task_id: impl Into<String> + Send,
-    ) -> Result<GetTaskPayloadResult> {
-        self.request_and_wait(ClientRequest::get_task_payload(task_id))
+        input_responses: InputResponses,
+    ) -> Result<()> {
+        self.request_and_wait::<EmptyResult>(ClientRequest::update_task(task_id, input_responses))
             .await
+            .map(drop)
     }
 
-    /// List tasks with optional pagination.
-    pub async fn list_tasks(
-        &self,
-        cursor: impl Into<Option<Cursor>> + Send,
-    ) -> Result<ListTasksResult> {
-        self.request_and_wait(ClientRequest::list_tasks(cursor.into()))
+    /// Ask the server to cancel a task. Cancellation is cooperative: the task
+    /// may still finish. Tasks extension only.
+    pub async fn cancel_task(&self, task_id: impl Into<String> + Send) -> Result<()> {
+        self.request_and_wait::<EmptyResult>(ClientRequest::cancel_task(task_id))
             .await
-    }
-
-    /// Cancel a task by ID.
-    pub async fn cancel_task(&self, task_id: impl Into<String> + Send) -> Result<CancelTaskResult> {
-        self.request_and_wait(ClientRequest::cancel_task(task_id))
-            .await
+            .map(drop)
     }
 }
 
@@ -1101,13 +1529,13 @@ async fn handle_custom_request<C: ClientHandler + ?Sized>(
     context: &ClientCtx,
     method: &str,
     params: Option<RequestParams>,
-) -> Result<serde_json::Value> {
+) -> Result<Value> {
     let params = params.map(params_object).transpose()?;
     if let Some(params) = &params {
         check_payload(method, params, connection.custom_request_limit())?;
     }
     connection
-        .custom_request(context, method, params.map(serde_json::Value::Object))
+        .custom_request(context, method, params.map(Value::Object))
         .await
 }
 
@@ -1118,9 +1546,16 @@ async fn handle_custom_request<C: ClientHandler + ?Sized>(
 async fn handle_server_notification<C: ClientHandler>(
     connection: &C,
     context: &ClientCtx,
+    subscriptions: &SubscriptionRegistry,
     notification: JSONRPCNotification,
 ) -> Result<()> {
+    let meta = notification
+        .notification
+        .params
+        .as_ref()
+        .and_then(|params| params._meta.clone());
     let typed = parse_typed_notification::<ServerNotification>(notification.notification)?;
+    subscriptions.deliver(&typed, meta.as_ref());
     if let ServerNotification::Cancelled {
         request_id: Some(request_id),
         ..
@@ -1243,14 +1678,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandlerTrait for TestConnection {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: ClientCapabilities,
-                _client_info: Implementation,
-            ) -> Result<InitializeResult> {
-                Ok(InitializeResult::new("test-server").with_version("1.0.0"))
+            async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+                Ok(ServerDescription::new("test-server").with_version("1.0.0"))
             }
         }
 
@@ -1307,15 +1736,9 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandlerTrait for DummyServerHandler {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: ClientCapabilities,
-                _client_info: Implementation,
-            ) -> Result<InitializeResult> {
+            async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
                 // Return capabilities that include tools with list_changed
-                Ok(InitializeResult::new("test-server")
+                Ok(ServerDescription::new("test-server")
                     .with_version("1.0.0")
                     .with_tools(Some(true)))
             }
@@ -1384,14 +1807,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandlerTrait for DummyServerHandler {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: ClientCapabilities,
-                _client_info: Implementation,
-            ) -> Result<InitializeResult> {
-                Ok(InitializeResult::new("test-server"))
+            async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+                Ok(ServerDescription::new("test-server"))
             }
         }
 
@@ -1434,14 +1851,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandlerTrait for NotifyServerHandler {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: ClientCapabilities,
-                _client_info: Implementation,
-            ) -> Result<InitializeResult> {
-                Ok(InitializeResult::new("test-server").with_version("1.0.0"))
+            async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+                Ok(ServerDescription::new("test-server").with_version("1.0.0"))
             }
 
             async fn notification(
@@ -1598,14 +2009,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandlerTrait for TestStreamHandler {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: ClientCapabilities,
-                _client_info: Implementation,
-            ) -> Result<InitializeResult> {
-                Ok(InitializeResult::new("test-server")
+            async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+                Ok(ServerDescription::new("test-server")
                     .with_version("1.0.0")
                     .with_tools(Some(true)))
             }
@@ -1633,7 +2038,7 @@ mod tests {
             .await
             .expect("Failed to connect client");
 
-        assert_eq!(result.server_info.name, "test-server");
+        assert_eq!(result.server_info.as_ref().unwrap().name, "test-server");
 
         // Test that we can ping
         client.ping().await.expect("Ping failed");
@@ -1681,7 +2086,10 @@ mod tests {
             .await
             .expect("connect pre-spawned child");
 
-        assert_eq!(server.server_info.server_info.name, "child-server");
+        assert_eq!(
+            server.server_info.server_info.as_ref().unwrap().name,
+            "child-server"
+        );
         server.process.kill().await.expect("kill child fixture");
     }
 
@@ -1710,14 +2118,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandlerTrait for TestConnection {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: ClientCapabilities,
-                _client_info: Implementation,
-            ) -> Result<InitializeResult> {
-                Ok(InitializeResult::new("test-server").with_version("1.0.0"))
+            async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+                Ok(ServerDescription::new("test-server").with_version("1.0.0"))
             }
         }
 
@@ -1751,6 +2153,22 @@ mod tests {
         // Initialize and test the new connection
         client.init().await.expect("Re-initialize failed");
         client.ping().await.expect("Ping after reconnect failed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_modern_only_probe_times_out_as_a_request() {
+        // Without a legacy fallback, a silent server is a timeout, not a
+        // legacy server.
+        let (client_transport, _server_transport) = TestTransport::create_pair();
+        let mut client = Client::new("test", "1.0")
+            .with_protocol_versions(SupportedProtocolVersions::modern_only())
+            .with_request_timeout(Duration::from_millis(100));
+        client
+            .connect(client_transport)
+            .await
+            .expect("Failed to connect");
+        let result = client.init().await;
+        assert!(matches!(result, Err(Error::Timeout { .. })), "{result:?}");
     }
 
     #[tokio::test]
@@ -1888,14 +2306,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ServerHandlerTrait for ErrorConnection {
-            async fn initialize(
-                &self,
-                _context: &ServerCtx,
-                _protocol_version: ProtocolVersion,
-                _capabilities: ClientCapabilities,
-                _client_info: Implementation,
-            ) -> Result<InitializeResult> {
-                Ok(InitializeResult::new("test-server").with_version("1.0.0"))
+            async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+                Ok(ServerDescription::new("test-server").with_version("1.0.0"))
             }
 
             async fn call_tool(
@@ -1903,7 +2315,6 @@ mod tests {
                 _context: &ServerCtx,
                 name: String,
                 _arguments: Option<crate::Arguments>,
-                _task: Option<TaskMetadata>,
             ) -> Result<CallToolResponse> {
                 if name == "fail" {
                     // Return a tool error (isError: true) with structured

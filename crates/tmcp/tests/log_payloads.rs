@@ -12,7 +12,7 @@ mod tests {
     use async_trait::async_trait;
     use tmcp::{
         Arguments, Result, ServerCtx, ServerHandler,
-        schema::{self, ClientCapabilities, Implementation, InitializeResult, ProtocolVersion},
+        schema::{self, ServerDescription},
         testutils::{connected_client_and_server, shutdown_client_and_server},
     };
 
@@ -38,14 +38,8 @@ mod tests {
 
     #[async_trait]
     impl ServerHandler for EchoServer {
-        async fn initialize(
-            &self,
-            _ctx: &ServerCtx,
-            _protocol_version: ProtocolVersion,
-            _capabilities: ClientCapabilities,
-            _client_info: Implementation,
-        ) -> Result<InitializeResult> {
-            Ok(InitializeResult::new("echo-server"))
+        async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("echo-server"))
         }
 
         async fn call_tool(
@@ -53,7 +47,6 @@ mod tests {
             _ctx: &ServerCtx,
             _name: String,
             _arguments: Option<Arguments>,
-            _task: Option<schema::TaskMetadata>,
         ) -> Result<schema::CallToolResponse> {
             Ok(schema::CallToolResponse::result(
                 schema::CallToolResult::new().with_text_content(SENTINEL),
@@ -71,9 +64,10 @@ mod tests {
             .with_ansi(false)
             .init();
 
-        let (client, server) = connected_client_and_server(|| EchoServer)
+        let (mut client, server) = connected_client_and_server(|| EchoServer)
             .await
             .expect("setup");
+        client.init().await.expect("initialize");
         let result = client
             .call_tool("echo", serde_json::json!({ "value": SENTINEL }))
             .await

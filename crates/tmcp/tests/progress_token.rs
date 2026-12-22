@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use tmcp::{
     Result, Server, ServerCtx, ServerHandle, ServerHandler,
-    schema::{self, ProtocolVersion},
+    schema::{self},
     testutils::{TestServerContext, make_duplex_pair},
 };
 use tokio::{
@@ -93,14 +93,8 @@ struct ProgressTokenRecorder {
 
 #[async_trait]
 impl ServerHandler for ProgressTokenRecorder {
-    async fn initialize(
-        &self,
-        _ctx: &ServerCtx,
-        _protocol_version: ProtocolVersion,
-        _capabilities: schema::ClientCapabilities,
-        _client_info: schema::Implementation,
-    ) -> Result<schema::InitializeResult> {
-        Ok(schema::InitializeResult::new("progress-token-server"))
+    async fn describe(&self, _ctx: &ServerCtx) -> Result<schema::ServerDescription> {
+        Ok(schema::ServerDescription::new("progress-token-server"))
     }
 
     async fn call_tool(
@@ -108,7 +102,6 @@ impl ServerHandler for ProgressTokenRecorder {
         ctx: &ServerCtx,
         _name: String,
         _arguments: Option<tmcp::Arguments>,
-        _task: Option<schema::TaskMetadata>,
     ) -> Result<schema::CallToolResponse> {
         if let Some(token) = ctx.progress_token().cloned()
             && let Some(tx) = self.tx.lock().expect("token recorder lock").take()

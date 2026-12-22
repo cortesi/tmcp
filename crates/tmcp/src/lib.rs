@@ -110,16 +110,26 @@ mod codec;
 mod connection;
 /// Client/server context types.
 mod context;
-/// Custom requests from a server to its client.
+/// Custom requests between a server and its client.
 mod custom;
+/// Era routing of server connections.
+mod era;
+/// Held handlers: client input on modern requests.
+mod input;
 /// JSON-RPC message definitions.
 mod jsonrpc;
+/// Operations of the legacy era only.
+pub mod legacy;
 /// Inspection of MCP APIs from server handlers and connected clients.
 mod mcp_api_inspect;
 /// Request/response routing and tracking.
 mod request_handler;
 /// Server implementation and handle types.
 mod server;
+/// Subscriptions to change notifications.
+mod subscriptions;
+/// The in-memory store of the Tasks extension.
+mod tasks;
 /// Test utilities for building tmcp integration tests.
 pub mod testutils;
 /// Tool registration and progressive discovery support.
@@ -131,6 +141,7 @@ pub use client::{Client, ClientRequestHandle, SpawnedServer};
 pub use connection::{ClientHandler, ServerHandler};
 pub use context::{ClientCtx, ServerCtx};
 pub use custom::{CUSTOM_PAYLOAD_LIMIT, CustomRequest};
+pub use era::RequestContext;
 pub use mcp_api_inspect::{
     collect_client_prompts, collect_client_resource_templates, collect_client_resources,
     collect_client_tools, inspect_client, inspect_server, inspect_server_with,
@@ -138,13 +149,19 @@ pub use mcp_api_inspect::{
 #[cfg(unix)]
 pub use server::UnixServerHandle;
 #[doc(hidden)]
-pub use server::{HandlerFactory, NotificationFanout};
-pub use server::{Server, ServerHandle, TcpServerHandle, handle_request};
+pub use server::{ModernEndpoint, NotificationFanout, ParamHeaders, error_response};
+pub use server::{
+    RequestPrincipal, Server, ServerHandle, TcpServerHandle, handle_custom_request, handle_request,
+};
+pub use subscriptions::Subscription;
+#[doc(hidden)]
+pub use subscriptions::{SubscriptionSink, notification_message};
+pub use tasks::{TaskHandle, TaskStore};
 pub use tmcp_core::{
     Arguments, Error, McpApi, McpApiOptions, McpApiRefreshSnapshot, McpApiRefreshState,
-    McpApiRenderOptions, Result, TOOL_ERROR_INTERNAL, TOOL_ERROR_INVALID_INPUT,
-    TOOL_ERROR_NOT_FOUND, TOOL_ERROR_TIMEOUT, ToolError, ToolResponse, ToolResult, render_mcp_api,
-    schema,
+    McpApiRenderOptions, RequestStateCodec, Result, StateBinding, TOOL_ERROR_INTERNAL,
+    TOOL_ERROR_INVALID_INPUT, TOOL_ERROR_NOT_FOUND, TOOL_ERROR_TIMEOUT, ToolError, ToolResponse,
+    ToolResult, render_mcp_api, schema,
 };
 pub use tmcp_macros::{
     Group, ToolResponse, delegate_server_handler, group, mcp_server, tool, tool_group, tool_params,
@@ -166,16 +183,12 @@ pub trait ToolGroup {
     /// Builds the MCP schemas for this group's tools.
     fn schemas() -> Vec<schema::Tool>;
 
-    /// Returns true when any group tool supports task-augmented calls.
-    fn supports_tasks() -> bool;
-
     /// Dispatches one group-owned tool call.
     fn call<'a>(
         state: Self::State,
         context: &'a ServerCtx,
         name: &str,
         arguments: Option<Arguments>,
-        task: Option<schema::TaskMetadata>,
     ) -> ToolCallFuture<'a>;
 }
 #[doc(hidden)]

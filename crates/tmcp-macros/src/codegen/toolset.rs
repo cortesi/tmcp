@@ -112,11 +112,11 @@ pub fn generate_toolset_list_tools(toolset_field: &syn::Ident) -> TokenStream {
     quote! {
         async fn list_tools(
             &self,
-            _context: &::tmcp::ServerCtx,
+            context: &::tmcp::ServerCtx,
             cursor: Option<::tmcp::schema::Cursor>,
         ) -> ::tmcp::Result<::tmcp::schema::ListToolsResult> {
             self.__ensure_tools_registered()?;
-            self.#toolset_field.list_tools(cursor)
+            self.#toolset_field.list_tools(context, cursor)
         }
     }
 }
@@ -153,7 +153,7 @@ pub fn generate_toolset_call_tool(
                         return Ok(::tmcp::schema::CallToolResponse::Result(result));
                     }
                 };
-                #descriptor::call(state, context, arguments, task).await
+                #descriptor::call(state, context, arguments).await
             }
         }
     });
@@ -172,7 +172,6 @@ pub fn generate_toolset_call_tool(
                     context,
                     name,
                     arguments,
-                    task,
                 )
                 .await;
             }
@@ -185,11 +184,10 @@ pub fn generate_toolset_call_tool(
             context: &::tmcp::ServerCtx,
             name: String,
             arguments: Option<::tmcp::Arguments>,
-            task: Option<::tmcp::schema::TaskMetadata>,
         ) -> ::tmcp::Result<::tmcp::schema::CallToolResponse> {
             self.__ensure_tools_registered()?;
             self.#toolset_field
-                .call_tool_with(self, context, &name, arguments, task, |handler, context, name, arguments, task| -> ::tmcp::ToolCallFuture<'_> {
+                .call_tool_with(self, context, &name, arguments, |handler, context, name, arguments| -> ::tmcp::ToolCallFuture<'_> {
                     Box::pin(async move {
                         match name {
                             #(#tool_matches)*

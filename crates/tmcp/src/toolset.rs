@@ -9,8 +9,8 @@ use tokio::sync::Mutex;
 use crate::{
     Arguments, Error, Result, ServerCtx,
     schema::{
-        CallToolResponse, CallToolResult, Cursor, ListToolsResult, ServerNotification,
-        TaskMetadata, Tool, ToolSchema,
+        CallToolResponse, CallToolResult, Cursor, Era, ListToolsResult, ServerNotification, Tool,
+        ToolSchema,
     },
 };
 
@@ -18,6 +18,8 @@ use crate::{
 pub struct ToolSetView<'a> {
     /// Snapshot of group state keyed by group name.
     groups: &'a HashMap<String, GroupSnapshot>,
+    /// The context of the request that lists or calls the tool.
+    context: &'a ServerCtx,
 }
 
 /// Boxed future returned by tool handlers registered with [`ToolSet::register`]
@@ -32,6 +34,15 @@ impl ToolSetView<'_> {
     /// Check whether a group is active in the current snapshot.
     pub fn is_group_active(&self, name: &str) -> bool {
         is_group_active_snapshot(self.groups, name)
+    }
+
+    /// Return the context of the request that lists or calls the tool.
+    ///
+    /// A modern server must list the same tools to every request with the
+    /// same authorization, so a predicate may vary the set by the request's
+    /// principal or extensions, and not by the requests before it.
+    pub fn context(&self) -> &ServerCtx {
+        self.context
     }
 }
 
@@ -135,7 +146,6 @@ pub trait GroupDispatch {
         ctx: &'a ServerCtx,
         name: &'a str,
         arguments: Option<Arguments>,
-        task: Option<TaskMetadata>,
     ) -> ToolCallFuture<'a>;
 }
 
@@ -306,19 +316,25 @@ impl ToolSet {
         ctx.notify(ServerNotification::tool_list_changed())
     }
 
-    /// List currently visible tools.
+    /// List the tools visible to the request of `ctx`.
     ///
     /// Tools are returned in deterministic name-sorted order (ascending);
-    /// cursors are interpreted as offsets into that ordering.
-    pub fn list_tools(&self, cursor: Option<Cursor>) -> Result<ListToolsResult> {
+    /// cursors are interpreted as offsets into that ordering. A modern
+    /// request sees no group activation tools: in the modern era the visible
+    /// set is server state that the operator changes with
+    /// [`ToolSet::activate_group`], not a side effect of client calls.
+    pub fn list_tools(&self, ctx: &ServerCtx, cursor: Option<Cursor>) -> Result<ListToolsResult> {
         let snapshot = self.groups.snapshot();
-        let view = ToolSetView { groups: &snapshot };
+        let view = ToolSetView {
+            groups: &snapshot,
+            context: ctx,
+        };
         let mut tools = self
             .tools
             .read()
             .unwrap_or_else(|err| err.into_inner())
             .values()
-            .filter(|entry| entry.visibility.is_visible(&view))
+            .filter(|entry| entry.is_visible(&view))
             .map(|entry| entry.tool.clone())
             .collect::<Vec<_>>();
         tools.sort_by(|a, b| a.name.cmp(&b.name));
@@ -341,7 +357,7 @@ impl ToolSet {
         arguments: Option<Arguments>,
     ) -> Result<CallToolResult> {
         let handler = self
-            .visible_handler(name)?
+            .visible_handler(ctx, name)?
             .ok_or_else(|| Error::ToolNotFound(name.to_string()))?;
         handler(ctx, arguments).await
     }
@@ -353,22 +369,15 @@ impl ToolSet {
         ctx: &ServerCtx,
         name: &str,
         arguments: Option<Arguments>,
-        task: Option<TaskMetadata>,
         dispatch: F,
     ) -> Result<CallToolResponse>
     where
-        F: for<'a> Fn(
-            &'a H,
-            &'a ServerCtx,
-            &'a str,
-            Option<Arguments>,
-            Option<TaskMetadata>,
-        ) -> ToolCallFuture<'a>,
+        F: for<'a> Fn(&'a H, &'a ServerCtx, &'a str, Option<Arguments>) -> ToolCallFuture<'a>,
     {
-        if let Some(tool_handler) = self.visible_handler(name)? {
+        if let Some(tool_handler) = self.visible_handler(ctx, name)? {
             return tool_handler(ctx, arguments).await.map(Into::into);
         }
-        dispatch(handler, ctx, name, arguments, task).await
+        dispatch(handler, ctx, name, arguments).await
     }
 
     /// Register tool metadata without a handler (macro-only).
@@ -432,6 +441,8 @@ impl ToolSet {
     ) -> Result<()> {
         self.validate_tool_registration(name, &visibility)?;
         tool.name = name.to_string();
+        tool.header_params()
+            .map_err(|error| Error::InvalidConfiguration(error.to_string()))?;
         let mut tools = self.tools.write().unwrap_or_else(|err| err.into_inner());
         if let Some(existing) = tools.get(name)
             && (existing.origin != ToolOrigin::AutoGroup || origin != ToolOrigin::Explicit)
@@ -479,14 +490,17 @@ impl ToolSet {
     /// visible, and `Ok(None)` when the tool is visible but has no dynamic
     /// handler. Only the handler `Arc` is cloned; the tool definition and its
     /// schema stay behind the lock.
-    fn visible_handler(&self, name: &str) -> Result<Option<ToolHandler>> {
+    fn visible_handler(&self, ctx: &ServerCtx, name: &str) -> Result<Option<ToolHandler>> {
         let snapshot = self.groups.snapshot();
-        let view = ToolSetView { groups: &snapshot };
+        let view = ToolSetView {
+            groups: &snapshot,
+            context: ctx,
+        };
         self.tools
             .read()
             .unwrap_or_else(|err| err.into_inner())
             .get(name)
-            .filter(|entry| entry.visibility.is_visible(&view))
+            .filter(|entry| entry.is_visible(&view))
             .map(|entry| entry.handler.clone())
             .ok_or_else(|| Error::ToolNotFound(name.to_string()))
     }
@@ -576,6 +590,15 @@ struct ToolEntry {
     handler: Option<ToolHandler>,
     /// Origin tag for conflict resolution.
     origin: ToolOrigin,
+}
+
+impl ToolEntry {
+    /// Return whether the tool is visible to the request of `view`. The
+    /// group activation tools are legacy only.
+    fn is_visible(&self, view: &ToolSetView) -> bool {
+        (self.origin != ToolOrigin::AutoGroup || view.context.era() == Era::Legacy)
+            && self.visibility.is_visible(view)
+    }
 }
 
 /// Origin metadata for tool registrations.

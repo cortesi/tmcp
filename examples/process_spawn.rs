@@ -47,7 +47,14 @@ async fn main() -> Result<()> {
     } = connection;
     info!(
         "Connected to server: {} v{}",
-        server_info.server_info.name, server_info.server_info.version
+        server_info
+            .server_info
+            .as_ref()
+            .map_or("unknown", |info| info.name.as_str()),
+        server_info
+            .server_info
+            .as_ref()
+            .map_or("unknown", |info| info.version.as_str())
     );
 
     if let Some(instructions) = server_info.instructions {

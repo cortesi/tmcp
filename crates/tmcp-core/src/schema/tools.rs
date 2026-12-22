@@ -20,6 +20,12 @@ pub struct ListToolsResult {
     #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
     /// Cursor for the next page of results.
     pub next_cursor: Option<Cursor>,
+    /// How long the client may treat the result as fresh, in milliseconds.
+    #[serde(rename = "ttlMs", skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    /// Who may cache the result.
+    #[serde(rename = "cacheScope", skip_serializing_if = "Option::is_none")]
+    pub cache_scope: Option<CacheScope>,
 }
 
 impl ListToolsResult {
@@ -28,6 +34,8 @@ impl ListToolsResult {
         Self {
             tools: Vec::new(),
             next_cursor: None,
+            ttl_ms: None,
+            cache_scope: None,
             _meta: None,
             _extra: Default::default(),
         }
@@ -48,6 +56,13 @@ impl ListToolsResult {
     /// Set the pagination cursor for the next page.
     pub fn with_cursor(mut self, cursor: impl Into<Cursor>) -> Self {
         self.next_cursor = Some(cursor.into());
+        self
+    }
+    /// Set the cache hints of the result: freshness in milliseconds, and who
+    /// may cache it.
+    pub fn with_cache(mut self, ttl_ms: u64, scope: CacheScope) -> Self {
+        self.ttl_ms = Some(ttl_ms);
+        self.cache_scope = Some(scope);
         self
     }
 }
@@ -522,17 +537,32 @@ impl Default for CallToolResult {
     }
 }
 
-/// The response to a `tools/call` request.
-///
-/// Task-augmented tool calls may create a task instead of returning an
-/// immediate tool result.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The response to a `tools/call` request: a result, or the handle of a
+/// task of the Tasks extension (`resultType: "task"`).
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum CallToolResponse {
     /// The tool completed immediately.
     Result(CallToolResult),
     /// The tool created a task for out-of-band completion.
     Task(CreateTaskResult),
+}
+
+impl<'de> Deserialize<'de> for CallToolResponse {
+    /// Decode by `resultType`: a task handle says `task`, and anything else
+    /// is a tool result.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        if ResultType::of(&value) == ResultType::Task {
+            serde_json::from_value(value)
+                .map(Self::Task)
+                .map_err(DeError::custom)
+        } else {
+            serde_json::from_value(value)
+                .map(Self::Result)
+                .map_err(DeError::custom)
+        }
+    }
 }
 
 impl CallToolResponse {
@@ -604,26 +634,6 @@ pub struct ToolAnnotations {
     pub open_world_hint: Option<bool>,
 }
 
-/// Execution-related properties for a tool.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolExecution {
-    /// Whether the tool supports task-augmented invocation.
-    #[serde(rename = "taskSupport", skip_serializing_if = "Option::is_none")]
-    pub task_support: Option<ToolTaskSupport>,
-}
-
-/// Task support options for tool execution.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ToolTaskSupport {
-    /// The tool must not be invoked as a task.
-    Forbidden,
-    /// The tool may be invoked directly or as a task.
-    Optional,
-    /// The tool must be invoked as a task.
-    Required,
-}
-
 /// Definition for a tool the client can call.
 #[with_meta]
 #[with_basename]
@@ -635,9 +645,6 @@ pub struct Tool {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Optional tool description.
     pub description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    /// Execution-related properties for the tool.
-    pub execution: Option<ToolExecution>,
     #[serde(rename = "outputSchema", skip_serializing_if = "Option::is_none")]
     /// JSON Schema describing tool output.
     pub output_schema: Option<ToolSchema>,
@@ -655,7 +662,6 @@ impl Tool {
         Self {
             input_schema,
             description: None,
-            execution: None,
             output_schema: None,
             annotations: None,
             icons: None,
@@ -709,6 +715,18 @@ impl Tool {
         self
     }
 
+    /// Return the parameters that a modern HTTP request mirrors into
+    /// headers, or why the tool's `x-mcp-header` annotations are invalid.
+    ///
+    /// An annotation must be a non-empty HTTP token, unique among the tool's
+    /// annotations without regard to case. It must sit on a string, integer,
+    /// or boolean property that the root reaches through `properties` keys
+    /// alone: not through `items`, a composition or conditional keyword, or
+    /// `$ref`.
+    pub fn header_params(&self) -> Result<Vec<HeaderParam>, ToolHeaderError> {
+        tool_headers::header_params(&self.name, &self.input_schema.0)
+    }
+
     /// Set the tool description.
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
@@ -718,20 +736,6 @@ impl Tool {
     /// Set the output schema for the tool.
     pub fn with_output_schema(mut self, schema: ToolSchema) -> Self {
         self.output_schema = Some(schema);
-        self
-    }
-
-    /// Set execution metadata for the tool.
-    pub fn with_execution(mut self, execution: ToolExecution) -> Self {
-        self.execution = Some(execution);
-        self
-    }
-
-    /// Set task support for the tool.
-    pub fn with_task_support(mut self, support: ToolTaskSupport) -> Self {
-        self.execution
-            .get_or_insert(ToolExecution { task_support: None })
-            .task_support = Some(support);
         self
     }
 
@@ -845,9 +849,50 @@ impl Default for ToolSchema {
     }
 }
 
+/// The deepest nesting of a schema that `ToolSchema::compile` accepts.
+const MAX_SCHEMA_DEPTH: usize = 64;
+/// The most JSON objects in a schema that `ToolSchema::compile` accepts.
+const MAX_SCHEMA_OBJECTS: usize = 10_000;
+
+/// Check that `value` nests at most `MAX_SCHEMA_DEPTH` deep and holds at
+/// most `MAX_SCHEMA_OBJECTS` objects, so that a hostile schema cannot exhaust
+/// the stack or the memory of the compiler.
+fn check_schema_bounds(value: &Value) -> Result<(), ToolSchemaCompileError> {
+    let mut objects = 0usize;
+    let mut stack = vec![(value, 1usize)];
+    while let Some((value, depth)) = stack.pop() {
+        if depth > MAX_SCHEMA_DEPTH {
+            return Err(ToolSchemaCompileError {
+                message: format!("the schema nests deeper than {MAX_SCHEMA_DEPTH} levels"),
+            });
+        }
+        match value {
+            Value::Object(map) => {
+                objects += 1;
+                if objects > MAX_SCHEMA_OBJECTS {
+                    return Err(ToolSchemaCompileError {
+                        message: format!("the schema has more than {MAX_SCHEMA_OBJECTS} objects"),
+                    });
+                }
+                stack.extend(map.values().map(|child| (child, depth + 1)));
+            }
+            Value::Array(items) => stack.extend(items.iter().map(|child| (child, depth + 1))),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl ToolSchema {
     /// Compile this schema for repeated validation.
+    ///
+    /// A schema without `$schema` is JSON Schema 2020-12; one with `$schema`
+    /// uses that dialect, and an unknown dialect fails. A `$ref` resolves only
+    /// within the schema: the compiler fetches nothing from the network or
+    /// the file system, and an unresolved reference fails. The schema may nest
+    /// at most 64 levels deep and hold at most 10,000 objects.
     pub fn compile(&self) -> Result<ToolSchemaValidator, ToolSchemaCompileError> {
+        check_schema_bounds(&self.0)?;
         jsonschema::Validator::options()
             .build(&self.0)
             .map(|validator| ToolSchemaValidator {
@@ -968,21 +1013,24 @@ impl ToolSchema {
         self
     }
 
-    /// Build a schema from a schemars JsonSchema type.
+    /// Build an input schema from a schemars JsonSchema type.
     ///
     /// This preserves the complete schema including descriptions, enums,
-    /// formats, and all other JSON Schema features.
+    /// formats, and all other JSON Schema features. A root with an object
+    /// shape becomes `type: "object"`, as the input of a tool must be.
     pub fn from_json_schema<T: schemars::JsonSchema>() -> Self {
-        let mut settings = SchemaSettings::draft2020_12();
-        settings.inline_subschemas = true;
-        settings.meta_schema = None;
-        let generator = settings.into_generator();
-        let schema = generator.into_root_schema_for::<T>();
-        let mut value =
-            serde_json::to_value(&schema).unwrap_or_else(|_| Value::Object(Default::default()));
-        simplify_schema_value(&mut value);
+        let mut value = generated_schema::<T>();
         force_object_schema(&mut value);
         Self(value)
+    }
+
+    /// Build an output schema from a schemars JsonSchema type.
+    ///
+    /// The schema keeps the root that schemars generates, of any type. A
+    /// legacy client receives only an object output schema: the legacy
+    /// projection removes another, with the structured content it describes.
+    pub fn output_from_json_schema<T: schemars::JsonSchema>() -> Self {
+        Self(generated_schema::<T>())
     }
 
     /// Checks if a given property name is required in this schema.
@@ -1002,6 +1050,18 @@ impl ToolSchemaValidator {
         let message = first_error_message(self.validator.iter_errors(value));
         Err(ToolSchemaValidationError { message })
     }
+}
+
+/// Return the simplified 2020-12 schema of `T`, with its subschemas inline.
+fn generated_schema<T: schemars::JsonSchema>() -> Value {
+    let mut settings = SchemaSettings::draft2020_12();
+    settings.inline_subschemas = true;
+    settings.meta_schema = None;
+    let schema = settings.into_generator().into_root_schema_for::<T>();
+    let mut value =
+        serde_json::to_value(&schema).unwrap_or_else(|_| Value::Object(Default::default()));
+    simplify_schema_value(&mut value);
+    value
 }
 
 /// Return the first validation diagnostic or a deterministic fallback.
@@ -1258,6 +1318,44 @@ fn force_object_schema(value: &mut Value) {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn compile_bounds_the_depth_and_size_of_a_schema() {
+        let mut deep = json!({"type": "string"});
+        for _ in 0..70 {
+            deep = json!({"type": "object", "properties": {"a": deep}});
+        }
+        let error = ToolSchema(deep).compile().err().expect("too deep");
+        assert!(error.message().contains("deeper than 64"), "{error}");
+
+        let properties: serde_json::Map<String, Value> = (0..10_001)
+            .map(|index| (format!("p{index}"), json!({"type": "string"})))
+            .collect();
+        let wide = json!({"type": "object", "properties": properties});
+        let error = ToolSchema(wide).compile().err().expect("too large");
+        assert!(error.message().contains("more than 10000"), "{error}");
+
+        let external =
+            json!({"type": "object", "properties": {"a": {"$ref": "https://example.com/s"}}});
+        assert!(ToolSchema(external).compile().is_err());
+        let dialect = json!({"$schema": "https://example.com/dialect", "type": "object"});
+        assert!(ToolSchema(dialect).compile().is_err());
+    }
+
+    #[test]
+    fn output_schemas_keep_their_generated_root() {
+        #[derive(schemars::JsonSchema)]
+        #[expect(dead_code, reason = "only the schema of the type is used")]
+        struct Point {
+            x: i64,
+        }
+        let output = ToolSchema::output_from_json_schema::<Option<Point>>();
+        assert_eq!(output.0["type"], json!(["object", "null"]));
+        let list = ToolSchema::output_from_json_schema::<Vec<Point>>();
+        assert_eq!(list.schema_type(), Some("array"));
+        let input = ToolSchema::from_json_schema::<Option<Point>>();
+        assert_eq!(input.schema_type(), Some("object"));
+    }
 
     use super::*;
 

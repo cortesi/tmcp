@@ -1,38 +1,45 @@
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, Mutex as StdMutex},
+};
 #[cfg(unix)]
 use std::{
     fs, io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
-use std::{
-    net::SocketAddr,
-    sync::{Arc, RwLock},
-};
 
-use futures::{SinkExt, StreamExt};
+use futures::{SinkExt, StreamExt, future::try_join_all};
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 #[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, ToSocketAddrs},
     runtime::Builder,
-    sync::{Mutex, mpsc},
+    sync::{Mutex, OnceCell, mpsc},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    Error, Result,
+    Error, Result, StateBinding,
     connection::ServerHandler,
     context::ServerCtx,
+    custom,
+    era::{self, LegacySession, RequestContext, Routed},
+    input::{Current, Event, HeldTable},
     jsonrpc::{
-        create_jsonrpc_notification, jsonrpc_response, parse_typed_notification,
-        parse_typed_request, result_to_jsonrpc_response,
+        create_jsonrpc_notification, jsonrpc_response_in, params_object, parse_typed_notification,
+        parse_typed_request,
     },
     request_handler::RequestHandler,
     schema::*,
+    subscriptions::{self, SubscriptionHub, SubscriptionSink},
+    tasks::missing_tasks_extension,
     transport::{GenericDuplex, StdioTransport, StreamTransport, Transport},
 };
 
@@ -40,7 +47,7 @@ use crate::{
 pub type NotificationFanout = Box<dyn Fn(&ServerNotification) + Send + Sync>;
 
 /// Factory invoked once per connection to create its handler.
-pub type HandlerFactory = Arc<dyn Fn() -> Box<dyn ServerHandler> + Send + Sync>;
+type HandlerFactory = Arc<dyn Fn() -> Box<dyn ServerHandler> + Send + Sync>;
 
 /// Maximum number of queued outbound server notifications before backpressure
 /// applies.
@@ -50,11 +57,17 @@ const SERVER_NOTIFICATION_BUFFER: usize = 64;
 const SERVER_RESPONSE_BUFFER: usize = 64;
 
 /// MCP Server implementation
+///
+/// A clone shares the handler factory, so each transport can serve many
+/// connections from one configured server.
+#[derive(Clone)]
 pub struct Server {
     /// Factory for creating per-connection handlers.
     connection_factory: HandlerFactory,
     /// MCP protocol versions in server preference order.
     protocol_versions: SupportedProtocolVersions,
+    /// The cache hints of a cacheable modern result that sets none.
+    cache: CacheHints,
 }
 
 impl Server {
@@ -65,33 +78,25 @@ impl Server {
     /// independent state.
     ///
     /// Server capabilities are specified by returning them from the handler's
-    /// [`ServerHandler::initialize`] method. This makes the handler the single
-    /// source of truth for what the server advertises to clients.
+    /// [`ServerHandler::describe`] method. This makes the handler the single
+    /// source of truth for what the server advertises to clients, in both
+    /// eras.
     ///
     /// # Example
     ///
     /// ```ignore
     /// use tmcp::{Server, ServerHandler, ServerCtx, Result};
-    /// use tmcp::schema::{ClientCapabilities, Implementation, InitializeResult};
+    /// use tmcp::schema::ServerDescription;
     ///
     /// struct MyHandler;
     ///
     /// #[async_trait::async_trait]
     /// impl ServerHandler for MyHandler {
-    ///     async fn initialize(
-    ///         &self,
-    ///         _ctx: &ServerCtx,
-    ///         _protocol_version: ProtocolVersion,
-    ///         _capabilities: ClientCapabilities,
-    ///         _client_info: Implementation,
-    ///     ) -> Result<InitializeResult> {
-    ///         // Specify server capabilities here
-    ///         Ok(InitializeResult::new("my-server")
+    ///     async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
+    ///         Ok(ServerDescription::new("my-server")
     ///             .with_version("1.0.0")
-    ///             .with_tools(None)           // Enable static tools capability
-    ///             .with_resources(Some(true), Some(true)) // Enable resources with subscribe and list_changed
-    ///             .with_prompts(Some(true))   // Enable prompts capability
-    ///             .with_logging()             // Enable logging capability
+    ///             .with_tools(None)
+    ///             .with_prompts(Some(true))
     ///             .with_instructions("A helpful MCP server"))
     ///     }
     /// }
@@ -107,6 +112,7 @@ impl Server {
         Self {
             connection_factory: Arc::new(move || Box::new(factory()) as Box<dyn ServerHandler>),
             protocol_versions: SupportedProtocolVersions::default(),
+            cache: CacheHints::default(),
         }
     }
 
@@ -116,27 +122,15 @@ impl Server {
         self
     }
 
-    /// Create a server from a shared, pre-boxed handler factory.
+    /// Set the cache hints of the cacheable modern results that set none:
+    /// `server/discover`, the lists, and `resources/read`.
     ///
-    /// A hook for the HTTP transport of `tmcp-http`, which creates one server
-    /// for each session. Not a stable API.
-    #[doc(hidden)]
-    pub fn from_factory(
-        factory: HandlerFactory,
-        protocol_versions: SupportedProtocolVersions,
-    ) -> Self {
-        Self {
-            connection_factory: factory,
-            protocol_versions,
-        }
-    }
-
-    /// Return the handler factory and the protocol versions of the server.
-    ///
-    /// A hook for the HTTP transport of `tmcp-http`. Not a stable API.
-    #[doc(hidden)]
-    pub fn into_factory(self) -> (HandlerFactory, SupportedProtocolVersions) {
-        (self.connection_factory, self.protocol_versions)
+    /// The default is `ttlMs: 0` and `cacheScope: "private"`, which is always
+    /// safe. A result sets its own hints with its `with_cache` builder. Give a
+    /// list the same scope on every page. A legacy result carries no hints.
+    pub fn with_cache_hints(mut self, hints: CacheHints) -> Self {
+        self.cache = hints;
+        self
     }
 
     /// Serve a single connection using the provided transport
@@ -192,10 +186,6 @@ impl Server {
         let bound_addr = listener.local_addr()?;
         info!("MCP server listening on {}", bound_addr);
 
-        // The shared connection factory is cloned into each connection task.
-        let connection_factory = self.connection_factory;
-        let protocol_versions = self.protocol_versions;
-
         // Create shutdown token for coordinating shutdown
         let shutdown_token = CancellationToken::new();
         let shutdown_token_loop = shutdown_token.clone();
@@ -216,8 +206,7 @@ impl Server {
                                 info!("New connection from {}", peer_addr);
 
                                 Self::spawn_connection(
-                                    connection_factory.clone(),
-                                    protocol_versions.clone(),
+                                    self.clone(),
                                     stream,
                                     peer_addr.to_string(),
                                 );
@@ -257,8 +246,6 @@ impl Server {
         }
         info!("MCP server listening on {}", path.display());
 
-        let connection_factory = self.connection_factory;
-        let protocol_versions = self.protocol_versions;
         let shutdown_token = CancellationToken::new();
         let shutdown_token_loop = shutdown_token.clone();
         let socket_name = path.display().to_string();
@@ -274,8 +261,7 @@ impl Server {
                             Ok((stream, _peer)) => {
                                 info!("New connection on {}", socket_name);
                                 Self::spawn_connection(
-                                    connection_factory.clone(),
-                                    protocol_versions.clone(),
+                                    self.clone(),
                                     stream,
                                     socket_name.clone(),
                                 );
@@ -297,19 +283,11 @@ impl Server {
     }
 
     /// Serve one accepted connection in a task of its own.
-    fn spawn_connection<S>(
-        connection_factory: HandlerFactory,
-        protocol_versions: SupportedProtocolVersions,
-        stream: S,
-        peer: String,
-    ) where
+    fn spawn_connection<S>(server: Self, stream: S, peer: String)
+    where
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
     {
         tokio::spawn(async move {
-            let server = Self {
-                connection_factory,
-                protocol_versions,
-            };
             let transport = Box::new(StreamTransport::new(stream));
             match server.serve(transport).await {
                 Ok(()) => info!("Connection from {} closed", peer),
@@ -387,7 +365,7 @@ impl ServerHandle {
 
         // Create connection instance wrapped in Arc for shared access
         let connection: Arc<dyn ServerHandler> = Arc::from((server.connection_factory)());
-        let protocol_versions = server.protocol_versions;
+        let dispatch = Arc::new(Dispatch::new(&server));
 
         // Create a single ServerCtx instance that will be used throughout the
         // connection
@@ -397,12 +375,14 @@ impl ServerHandle {
         let shutdown_token = CancellationToken::new();
         let shutdown_token_task = shutdown_token.clone();
 
-        // Negotiated capabilities - captured from the handler's initialize
-        // response and used to gate notifications.
-        let capabilities = Arc::new(RwLock::new(ServerCapabilities::default()));
+        // The state of a legacy connection, from its initialize handshake.
+        // It gates the notifications of the connection; a connection without
+        // it sends only request-scoped notifications.
+        let mut legacy: Option<Arc<LegacySession>> = None;
 
-        // Track whether we've called on_connect after initialization
-        let mut initialized = false;
+        // Whether on_connect has run: after the legacy handshake, or before
+        // the first modern request.
+        let mut connected = false;
         let mut client_disconnected = false;
         // Only the loop can retire a request. A finished handler may still
         // be waiting to enqueue its response when the client closes input.
@@ -423,46 +403,75 @@ impl ServerHandle {
                         match result {
                             Some(Ok(incoming)) => {
                                 let context = server_ctx.with_extensions(incoming.extensions);
-                                let message = incoming.message;
-                                match message {
-                                    JSONRPCMessage::Request(request)
-                                        if request.request.method == "initialize" =>
-                                    {
-                                        let response = if initialized {
-                                            // Re-initialization is a protocol error.
-                                            reinitialize_error_response(request.id)
-                                        } else {
-                                            // Handle initialize specially to capture capabilities
-                                            let (response, init_caps) =
-                                                handle_initialize_request(
-                                                    connection.as_ref(),
-                                                    request,
-                                                    &context,
-                                                    &protocol_versions,
-                                                ).await;
-
-                                            // Store capabilities from the handler's response
-                                            if let Some(caps) = init_caps {
-                                                {
-                                                    let mut guard = capabilities
-                                                        .write()
-                                                        .unwrap_or_else(|e| e.into_inner());
-                                                    *guard = caps;
+                                match incoming.message {
+                                    JSONRPCMessage::Request(request) => {
+                                        let routed = era::route(
+                                            &request,
+                                            legacy.as_deref(),
+                                            &dispatch.versions,
+                                        );
+                                        let immediate = match routed {
+                                            Ok(Routed::Initialize) => {
+                                                let (response, session) = if legacy.is_some() {
+                                                    // Re-initialization is a protocol error.
+                                                    (reinitialize_error_response(request.id), None)
+                                                } else {
+                                                    legacy_initialize(
+                                                        connection.as_ref(),
+                                                        request,
+                                                        &context,
+                                                        &dispatch.versions,
+                                                    )
+                                                    .await
+                                                };
+                                                if let Some(session) = session {
+                                                    legacy = Some(Arc::new(session));
+                                                    if !connected {
+                                                        connected = true;
+                                                        if let Err(e) = connection.on_connect(&context, &remote_addr).await {
+                                                            error!("Error during on_connect: {}", e);
+                                                            break;
+                                                        }
+                                                    }
                                                 }
-
-                                                if let Err(e) = connection.on_connect(&context, &remote_addr).await {
-                                                    error!("Error during on_connect: {}", e);
-                                                    break;
-                                                }
-                                                initialized = true;
+                                                Some(response)
                                             }
-                                            response
+                                            Ok(Routed::Request(request_context)) => {
+                                                if !connected && request_context.era() == Era::Modern {
+                                                    connected = true;
+                                                    if let Err(e) = connection.on_connect(&context, &remote_addr).await {
+                                                        error!("Error during on_connect: {}", e);
+                                                        break;
+                                                    }
+                                                }
+                                                if let Some(session) = &legacy {
+                                                    record_legacy_level(session, &request);
+                                                }
+                                                in_flight_requests += 1;
+                                                spawn_request_handler(
+                                                    &connection,
+                                                    request,
+                                                    outbound_tx.clone(),
+                                                    &context.with_request_context(*request_context),
+                                                    &dispatch,
+                                                );
+                                                None
+                                            }
+                                            Err(error) => {
+                                                let era = request_era(&request);
+                                                Some(JSONRPCMessage::Response(jsonrpc_response_in::<()>(
+                                                    era,
+                                                    request.id,
+                                                    Err(error),
+                                                )))
+                                            }
                                         };
-
-                                        let mut sink = sink_tx.lock().await;
-                                        if let Err(e) = sink.send(response).await {
-                                            error!("Error sending initialize response: {}", e);
-                                            break;
+                                        if let Some(response) = immediate {
+                                            let mut sink = sink_tx.lock().await;
+                                            if let Err(e) = sink.send(response).await {
+                                                error!("Error sending response: {}", e);
+                                                break;
+                                            }
                                         }
                                     }
                                     JSONRPCMessage::Response(response) => {
@@ -478,13 +487,15 @@ impl ServerHandle {
                                         );
                                         context.handle_client_response(response).await;
                                     }
-                                    JSONRPCMessage::Request(request) => {
-                                        in_flight_requests += 1;
-                                        spawn_request_handler(&connection, request, outbound_tx.clone(), &context);
-                                    }
                                     JSONRPCMessage::Notification(notification) => {
-                                        if let Err(e) = handle_notification(&*connection, notification, &context).await {
-                                            error!("Error handling message: {}", e);
+                                        if let Err(e) = handle_notification(
+                                            connection.as_ref(),
+                                            notification,
+                                            &context,
+                                        )
+                                        .await
+                                        {
+                                            error!("Error handling notification: {}", e);
                                         }
                                     }
                                 }
@@ -513,41 +524,52 @@ impl ServerHandle {
                         }
                     }
 
-                    // Gate and queue internal notifications behind any earlier
-                    // responses, preserving emission order on the wire.
+                    // Forward each permitted notification as it arrives.
                     Some(notification) = notification_rx.recv() => {
-                        let permitted = {
-                            let caps = capabilities.read().unwrap_or_else(|e| e.into_inner());
-                            notification_permitted(&caps, &notification)
-                        };
-                        if permitted {
-                            let message = JSONRPCMessage::Notification(
-                                create_jsonrpc_notification(&notification),
-                            );
-                            if outbound_tx.try_send(Some(message)).is_err() {
-                                debug!("Outbound queue full; dropping notification");
+                        let messages = route_notification(legacy.as_deref(), &dispatch.hub, &notification);
+                        let mut sink = sink_tx.lock().await;
+                        let mut failed = false;
+                        for message in messages {
+                            if let Err(e) = sink.send(message).await {
+                                error!("Error sending notification to client: {}", e);
+                                failed = true;
+                                break;
                             }
-                        } else {
-                            debug!(
-                                "Skipping notification {:?} due to missing capability",
-                                notification
-                            );
+                        }
+                        if failed {
+                            server_ctx.shutdown_requests();
+                            break;
                         }
                     }
 
                     // Both a response and a cancellation marker finish one
                     // request. Notifications share the queue, but have no request.
+                    // The notifications that a handler emitted before its
+                    // response go first, so a client sees them in order.
                     Some(item) = outbound_rx.recv() => {
                         if matches!(&item, Some(JSONRPCMessage::Response(_)) | None) {
                             in_flight_requests -= 1;
                         }
-                        if let Some(message) = item {
-                            let mut sink = sink_tx.lock().await;
-                            if let Err(e) = sink.send(message).await {
-                                error!("Error sending response to client: {}", e);
-                                server_ctx.shutdown_requests();
-                                break;
+                        let mut sink = sink_tx.lock().await;
+                        let mut failed = false;
+                        'drain: while let Ok(notification) = notification_rx.try_recv() {
+                            for message in route_notification(legacy.as_deref(), &dispatch.hub, &notification) {
+                                if let Err(e) = sink.send(message).await {
+                                    error!("Error sending notification to client: {}", e);
+                                    failed = true;
+                                    break 'drain;
+                                }
                             }
+                        }
+                        if !failed && let Some(message) = item
+                            && let Err(e) = sink.send(message).await
+                        {
+                            error!("Error sending response to client: {}", e);
+                            failed = true;
+                        }
+                        if failed {
+                            server_ctx.shutdown_requests();
+                            break;
                         }
                     }
 
@@ -802,10 +824,31 @@ fn parse_error_response() -> JSONRPCMessage {
     }))
 }
 
-/// Check whether a notification is permitted by the negotiated capabilities.
-fn notification_permitted(caps: &ServerCapabilities, notification: &ServerNotification) -> bool {
+/// Check whether a notification may go to the client.
+///
+/// A legacy connection gates each notification by the capabilities that the
+/// server advertised, and log messages by the `logging/setLevel` level. A
+/// connection without the handshake carries only the notifications of a
+/// request: change notifications reach a modern client through
+/// `subscriptions/listen`.
+fn notification_permitted(
+    legacy: Option<&LegacySession>,
+    notification: &ServerNotification,
+) -> bool {
+    let Some(session) = legacy else {
+        return matches!(
+            notification,
+            ServerNotification::Progress { .. }
+                | ServerNotification::Cancelled { .. }
+                | ServerNotification::LoggingMessage { .. }
+                | ServerNotification::SubscriptionsAcknowledged { .. }
+        );
+    };
+    let caps = &session.server_capabilities;
     match notification {
-        ServerNotification::LoggingMessage { .. } => caps.logging.is_some(),
+        ServerNotification::LoggingMessage { level, .. } => {
+            caps.logging.is_some() && session.admits_log(*level)
+        }
         ServerNotification::ResourceUpdated { .. } => caps
             .resources
             .as_ref()
@@ -827,8 +870,337 @@ fn notification_permitted(caps: &ServerCapabilities, notification: &ServerNotifi
             .and_then(|c| c.list_changed)
             .unwrap_or(false),
         ServerNotification::ElicitationComplete { .. } => true,
-        ServerNotification::TaskStatus { .. } => caps.tasks.is_some(),
+        // The Tasks extension is modern only.
+        ServerNotification::TaskStatus { .. } => false,
+        ServerNotification::SubscriptionsAcknowledged { .. } => false,
         ServerNotification::Progress { .. } | ServerNotification::Cancelled { .. } => true,
+    }
+}
+
+/// Return the wire message of a notification that may go to the client, or
+/// `None` for one that the connection does not send.
+fn gated_notification(
+    legacy: Option<&LegacySession>,
+    notification: &ServerNotification,
+) -> Option<JSONRPCMessage> {
+    if notification_permitted(legacy, notification) {
+        Some(JSONRPCMessage::Notification(create_jsonrpc_notification(
+            notification,
+        )))
+    } else {
+        debug!("Skipping notification {:?}: not permitted", notification);
+        None
+    }
+}
+
+/// Return the wire messages of one notification: the copies for the open
+/// subscriptions, and, unless it is an acknowledgment, the notification
+/// itself when the connection sends it.
+fn route_notification(
+    legacy: Option<&LegacySession>,
+    hub: &SubscriptionHub,
+    notification: &ServerNotification,
+) -> Vec<JSONRPCMessage> {
+    let mut messages: Vec<_> = hub
+        .route(notification)
+        .iter()
+        .map(subscriptions::notification_message)
+        .collect();
+    if !matches!(
+        notification,
+        ServerNotification::SubscriptionsAcknowledged { .. }
+    ) && let Some(message) = gated_notification(legacy, notification)
+    {
+        messages.push(message);
+    }
+    messages
+}
+
+/// The authenticated principal of a request.
+///
+/// A transport that authenticates its requests puts it into their
+/// extensions. The request state of a held handler then binds to it, so that
+/// only the same principal can resume the handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestPrincipal(pub String);
+
+/// The decoded `Mcp-Param-*` headers of a modern HTTP request, keyed by the
+/// lowercase name portion.
+///
+/// A transport that mirrors tool parameters into headers puts them into the
+/// extensions of each `tools/call`, and the endpoint checks them against the
+/// tool's `x-mcp-header` annotations. A hook for the HTTP transport of
+/// `tmcp-http`. Not a stable API.
+#[doc(hidden)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParamHeaders(pub HashMap<String, String>);
+
+/// The most `tools/list` pages that the endpoint reads to find a tool.
+const MAX_TOOL_PAGES: usize = 64;
+
+/// The endpoint of a server that serves modern requests that each arrive on
+/// their own, such as the POST requests of the HTTP transport.
+///
+/// One handler instance serves every request of the endpoint, and its held
+/// handlers and subscriptions span the requests. A hook for the HTTP
+/// transport of `tmcp-http`. Not a stable API.
+#[doc(hidden)]
+pub struct ModernEndpoint {
+    /// The handler that serves every request.
+    handler: Arc<dyn ServerHandler>,
+    /// The dispatch state that the requests share.
+    dispatch: Arc<Dispatch>,
+}
+
+impl ModernEndpoint {
+    /// Create an endpoint with one handler of `server`.
+    pub fn new(server: &Server) -> Self {
+        Self {
+            handler: Arc::from((server.connection_factory)()),
+            dispatch: Arc::new(Dispatch::new(server)),
+        }
+    }
+
+    /// Return the protocol versions of the endpoint.
+    pub fn versions(&self) -> &SupportedProtocolVersions {
+        &self.dispatch.versions
+    }
+
+    /// Route a request: `None` for a request without a modern protocol
+    /// version, and else its request context or the error that answers it.
+    pub fn route(&self, request: &JSONRPCRequest) -> Option<Result<RequestContext>> {
+        // A legacy server serves no modern request.
+        if request_era(request) != Era::Modern || !self.dispatch.versions.supports_era(Era::Modern)
+        {
+            return None;
+        }
+        Some(
+            era::route(request, None, &self.dispatch.versions).map(|routed| match routed {
+                Routed::Request(context) => *context,
+                Routed::Initialize => unreachable!("initialize carries no modern protocol version"),
+            }),
+        )
+    }
+
+    /// Serve one modern request with the protocol context `request_context`.
+    ///
+    /// The notifications of the request go to `notifications`. `cancel`
+    /// cancels the request, as a client that closes its response stream does.
+    pub async fn serve(
+        &self,
+        request: JSONRPCRequest,
+        request_context: RequestContext,
+        extensions: http::Extensions,
+        cancel: CancellationToken,
+        notifications: mpsc::Sender<ServerNotification>,
+    ) -> JSONRPCResponse {
+        // A context of this endpoint outlives its POST when a handler keeps
+        // it, as a task does: server-wide notifications go to the hub.
+        let dispatch = Arc::clone(&self.dispatch);
+        let context = ServerCtx::notification_only(notifications)
+            .with_broadcast(Arc::new(move |notification| {
+                dispatch.route(notification);
+            }))
+            .with_extensions(extensions)
+            .for_request(request.id.clone(), cancel)
+            .with_request_context(request_context);
+        if let Err(error) = self.check_param_headers(&request, &context).await {
+            return error_response(Era::Modern, request.id, error);
+        }
+        dispatch_request(&self.handler, request, &context, &self.dispatch).await
+    }
+
+    /// Check the `Mcp-Param-*` headers of a `tools/call` against the
+    /// annotations of its tool: each annotated argument needs a header that
+    /// matches it, and each header of an annotation needs its argument.
+    async fn check_param_headers(
+        &self,
+        request: &JSONRPCRequest,
+        context: &ServerCtx,
+    ) -> Result<()> {
+        let Some(headers) = context.extensions().get::<ParamHeaders>() else {
+            return Ok(());
+        };
+        if request.request.method != "tools/call" {
+            return Ok(());
+        }
+        let params = request.request.params.as_ref();
+        let Some(name) = params
+            .and_then(|params| params.other.get("name"))
+            .and_then(Value::as_str)
+        else {
+            return Ok(());
+        };
+        let arguments = params.and_then(|params| params.other.get("arguments"));
+        let Some(tool_params) = self.tool_header_params(name, context).await? else {
+            return Ok(());
+        };
+        for param in tool_params.iter() {
+            let header = headers.0.get(&param.name.to_ascii_lowercase());
+            if !param.matches(header.map(String::as_str), arguments) {
+                let body = param.value_in(arguments);
+                return Err(Error::HeaderMismatch(format!(
+                    "{} header value {} does not match body value {}",
+                    param.header_name(),
+                    header.map_or("(none)".to_owned(), |value| format!("'{value}'")),
+                    body.map_or("(none)".to_owned(), |value| format!("'{value}'")),
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Return the header parameters of the tool `name`, from the cache or
+    /// the handler's tool list. A tool that the list lacks has none to
+    /// check, and its call fails on its own. A tool with invalid annotations
+    /// is the handler's error, and has none to check either.
+    async fn tool_header_params(
+        &self,
+        name: &str,
+        context: &ServerCtx,
+    ) -> Result<Option<Arc<[HeaderParam]>>> {
+        if let Some(params) = self
+            .dispatch
+            .header_params
+            .lock()
+            .expect("the header parameter cache is not poisoned")
+            .get(name)
+        {
+            return Ok(Some(Arc::clone(params)));
+        }
+        let mut cursor = None;
+        for _ in 0..MAX_TOOL_PAGES {
+            let page = self.handler.list_tools(context, cursor).await?;
+            if let Some(tool) = page.tools.iter().find(|tool| tool.name == name) {
+                let params: Arc<[HeaderParam]> = match tool.header_params() {
+                    Ok(params) => params.into(),
+                    Err(error) => {
+                        warn!("{error}");
+                        Arc::from([])
+                    }
+                };
+                self.dispatch
+                    .header_params
+                    .lock()
+                    .expect("the header parameter cache is not poisoned")
+                    .insert(name.to_owned(), Arc::clone(&params));
+                return Ok(Some(params));
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(None)
+    }
+
+    /// Route a notification to the open subscriptions, and return the copies
+    /// for the stream that carries it: an acknowledgment opens its
+    /// subscription and goes to its own stream.
+    pub fn route_notification(&self, notification: &ServerNotification) -> Vec<ServerNotification> {
+        self.dispatch.route(notification)
+    }
+}
+
+/// Return the JSON-RPC response that answers a request with `error`, with the
+/// error codes of `era`. A hook for the HTTP transport of `tmcp-http`. Not a
+/// stable API.
+#[doc(hidden)]
+pub fn error_response(era: Era, id: RequestId, error: Error) -> JSONRPCResponse {
+    jsonrpc_response_in::<()>(era, id, Err(error))
+}
+
+/// The request dispatch state that the requests of a connection share.
+struct Dispatch {
+    /// The protocol versions of the server.
+    versions: SupportedProtocolVersions,
+    /// The cache hints of a cacheable result that sets none.
+    cache: CacheHints,
+    /// The server software from `describe`, for the `_meta` of modern
+    /// results. The first modern request fills it.
+    server_info: OnceCell<Option<Implementation>>,
+    /// The handlers that wait for the retry of a request that asked for
+    /// client input.
+    held: HeldTable,
+    /// The open subscriptions of modern clients.
+    hub: SubscriptionHub,
+    /// The header parameters of each tool that a modern HTTP call has looked
+    /// up. A change of the tool list clears it.
+    header_params: StdMutex<HashMap<String, Arc<[HeaderParam]>>>,
+}
+
+impl Dispatch {
+    /// Create the dispatch state of `server`.
+    fn new(server: &Server) -> Self {
+        Self {
+            versions: server.protocol_versions.clone(),
+            cache: server.cache,
+            server_info: OnceCell::new(),
+            held: HeldTable::new(),
+            hub: SubscriptionHub::default(),
+            header_params: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    /// Route a server-wide notification to the open subscriptions, and
+    /// return the copies for the stream that carries it.
+    fn route(&self, notification: &ServerNotification) -> Vec<ServerNotification> {
+        if matches!(notification, ServerNotification::ToolListChanged { .. }) {
+            self.header_params
+                .lock()
+                .expect("the header parameter cache is not poisoned")
+                .clear();
+        }
+        self.hub.route(notification)
+    }
+
+    /// Return the server software for modern results, from `describe` on
+    /// the first call.
+    async fn server_info(
+        &self,
+        connection: &dyn ServerHandler,
+        context: &ServerCtx,
+    ) -> Option<&Implementation> {
+        self.server_info
+            .get_or_init(|| async {
+                connection
+                    .describe(context)
+                    .await
+                    .ok()
+                    .and_then(|description| description.server_info)
+            })
+            .await
+            .as_ref()
+    }
+}
+
+/// Return the era of a request for an error that answers it before routing:
+/// modern when its `_meta` names a protocol version.
+fn request_era(request: &JSONRPCRequest) -> Era {
+    let modern = request
+        .request
+        .params
+        .as_ref()
+        .and_then(|params| params._meta.as_ref())
+        .and_then(|meta| meta.protocol_version.as_ref())
+        .is_some();
+    if modern { Era::Modern } else { Era::Legacy }
+}
+
+/// Record the level of a legacy `logging/setLevel` request, so that the
+/// connection filters its log messages.
+fn record_legacy_level(session: &LegacySession, request: &JSONRPCRequest) {
+    if request.request.method != "logging/setLevel" {
+        return;
+    }
+    let level = request
+        .request
+        .params
+        .as_ref()
+        .and_then(|params| params.other.get("level"))
+        .and_then(|level| serde_json::from_value::<LoggingLevel>(level.clone()).ok());
+    if let Some(level) = level {
+        session.set_log_level(level);
     }
 }
 
@@ -842,8 +1214,10 @@ fn spawn_request_handler(
     request: JSONRPCRequest,
     outbound_tx: mpsc::Sender<Option<JSONRPCMessage>>,
     context: &ServerCtx,
+    dispatch: &Arc<Dispatch>,
 ) {
     let conn = connection.clone();
+    let dispatch = dispatch.clone();
 
     // Track the request as in flight before yielding to the loop, so a
     // cancellation notification processed next is not ignored.
@@ -851,7 +1225,7 @@ fn spawn_request_handler(
 
     tokio::spawn(async move {
         let request_id = request.id.clone();
-        let response = dispatch_request(&*conn, request, &ctx).await;
+        let response = dispatch_request(&conn, request, &ctx, &dispatch).await;
         let suppressed = ctx.finish_request();
 
         let payload = if suppressed {
@@ -868,86 +1242,149 @@ fn spawn_request_handler(
     });
 }
 
-/// Handle an initialize request specially, returning both the response and
-/// capabilities.
+/// Answer a legacy initialize request, and return its response and, on
+/// success, the state of the legacy connection.
 ///
-/// This is needed so the `ServerHandle` can capture the capabilities from the
-/// handler's response rather than from a separate configuration.
-async fn handle_initialize_request(
+/// The handshake negotiates a legacy version, builds the result from
+/// [`ServerHandler::describe`], and calls
+/// [`ServerHandler::on_legacy_initialize`].
+async fn legacy_initialize(
     connection: &dyn ServerHandler,
     request: JSONRPCRequest,
     context: &ServerCtx,
-    protocol_versions: &SupportedProtocolVersions,
-) -> (JSONRPCMessage, Option<ServerCapabilities>) {
+    versions: &SupportedProtocolVersions,
+) -> (JSONRPCMessage, Option<LegacySession>) {
     let JSONRPCRequest {
         id,
         request: Request { params, .. },
         ..
     } = request;
-    let ctx_with_request = context.with_request_id(id.clone());
-
-    let initialize_request = match parse_typed_request::<ClientRequest>("initialize", params) {
-        Ok(initialize_request) => initialize_request,
-        Err(error) => {
-            return (
-                result_to_jsonrpc_response::<InitializeResult>(id, Err(error)),
-                None,
-            );
+    let session = match parse_typed_request::<ClientRequest>("initialize", params) {
+        Ok(ClientRequest::Initialize {
+            protocol_version,
+            capabilities,
+            client_info,
+            ..
+        }) => {
+            initialize_session(
+                connection,
+                &id,
+                &protocol_version,
+                *capabilities,
+                client_info,
+                context,
+                versions,
+            )
+            .await
         }
+        Ok(_) => unreachable!("initialize method deserialized as another request"),
+        Err(error) => Err(error),
     };
-    let ClientRequest::Initialize {
-        protocol_version,
-        capabilities,
-        client_info,
-        ..
-    } = initialize_request
-    else {
-        unreachable!("initialize method deserialized as another request")
-    };
-    let result = initialize(
-        connection,
-        &ctx_with_request,
-        protocol_version,
-        *capabilities,
-        client_info,
-        protocol_versions,
-    )
-    .await;
-    let caps = result
-        .as_ref()
-        .ok()
-        .map(|result| result.capabilities.clone());
-    (result_to_jsonrpc_response(id, result), caps)
+    match session {
+        Ok((result, session)) => (
+            JSONRPCMessage::Response(jsonrpc_response_in(Era::Legacy, id, Ok(result))),
+            Some(session),
+        ),
+        Err(error) => (
+            JSONRPCMessage::Response(jsonrpc_response_in::<()>(Era::Legacy, id, Err(error))),
+            None,
+        ),
+    }
 }
 
-/// Negotiate the protocol version of an initialize request and call the
-/// initialize method of the handler.
-async fn initialize<H: ServerHandler + ?Sized>(
+/// Run the legacy handshake of one initialize request.
+async fn initialize_session<H: ServerHandler + ?Sized>(
     connection: &H,
-    context: &ServerCtx,
-    requested_version: ProtocolVersion,
+    id: &RequestId,
+    requested: &ProtocolVersion,
     capabilities: ClientCapabilities,
     client_info: Implementation,
-    protocol_versions: &SupportedProtocolVersions,
-) -> Result<InitializeResult> {
-    let protocol_version = if protocol_versions.contains(&requested_version) {
-        requested_version
-    } else {
-        protocol_versions.latest().clone()
+    context: &ServerCtx,
+    versions: &SupportedProtocolVersions,
+) -> Result<(InitializeResult, LegacySession)> {
+    let negotiated = era::negotiate_legacy(requested, versions)?;
+    let request_context = RequestContext {
+        protocol_version: negotiated.clone(),
+        client_capabilities: capabilities.clone(),
+        client_info: Some(client_info.clone()),
+        log_level: None,
     };
-    let mut result = connection
-        .initialize(context, protocol_version.clone(), capabilities, client_info)
-        .await?;
-    result.protocol_version = protocol_version;
+    let ctx = context
+        .with_request_id(id.clone())
+        .with_request_context(request_context);
+    let description = connection.describe(&ctx).await?;
+    connection.on_legacy_initialize(&ctx).await?;
+    let result = description.to_initialize_result(negotiated.clone());
+    let session = LegacySession {
+        protocol_version: negotiated,
+        client_capabilities: capabilities,
+        client_info,
+        server_capabilities: description.capabilities,
+        log_level: StdMutex::new(None),
+    };
+    Ok((result, session))
+}
+
+/// Answer a `server/discover` request from [`ServerHandler::describe`].
+async fn discover<H: ServerHandler + ?Sized>(
+    connection: &H,
+    context: &ServerCtx,
+    versions: &SupportedProtocolVersions,
+) -> Result<Value> {
+    let description = connection.describe(context).await?;
+    let modern = versions
+        .of_era(Era::Modern)
+        .map(|versions| versions.as_slice().to_vec())
+        .unwrap_or_default();
+    let mut result = serde_json::to_value(description.to_discover_result(modern))?;
+    if let Some(server_info) = &description.server_info
+        && let Some(object) = result.as_object_mut()
+    {
+        object.insert(
+            "_meta".to_owned(),
+            serde_json::json!({ META_SERVER_INFO: server_info }),
+        );
+    }
     Ok(result)
 }
 
+/// Turn the outcome of a handler into the wire result of `method` in `era`.
+///
+/// An input-required error becomes the result of a modern request that
+/// accepts one. The result takes the wire form of its era.
+fn finish_result(
+    era: Era,
+    method: &str,
+    result: Result<Value>,
+    server_info: Option<&Implementation>,
+    cache: CacheHints,
+) -> Result<Value> {
+    let mut value = match result {
+        Err(Error::InputRequired(input)) => {
+            if era == Era::Modern && era::accepts_input_required(method) {
+                serde_json::to_value(*input)?
+            } else {
+                return Err(Error::InternalError(format!(
+                    "{method} cannot ask for client input in a {era:?} request"
+                )));
+            }
+        }
+        other => other?,
+    };
+    match era {
+        Era::Modern => project_modern_result(method, &mut value, server_info, cache),
+        Era::Legacy => project_legacy_result(method, &mut value),
+    }
+    Ok(value)
+}
+
 /// Parse one request, dispatch it to the handler with the request context
-/// `context`, and build its response.
+/// `context`, and build its response in the era of the request.
 async fn dispatch_request(
-    connection: &dyn ServerHandler,
+    connection: &Arc<dyn ServerHandler>,
     request: JSONRPCRequest,
     context: &ServerCtx,
+    dispatch: &Dispatch,
 ) -> JSONRPCResponse {
     let JSONRPCRequest {
         id,
@@ -955,12 +1392,302 @@ async fn dispatch_request(
         ..
     } = request;
     tracing::info!("Server handling request: {:?} method: {}", id, method);
+    let era = context.era();
 
+    // The digest of the params binds the request state of a held handler to
+    // its request; params whose `_meta` does not encode have none.
+    let params_map = params.clone().and_then(|params| params_object(params).ok());
     let result = match parse_typed_request::<ClientRequest>(&method, params) {
+        Ok(ClientRequest::Discover { .. }) => {
+            discover(connection.as_ref(), context, &dispatch.versions).await
+        }
+        Ok(ClientRequest::SubscriptionsListen { notifications, .. }) => {
+            listen(connection.as_ref(), context, &dispatch.hub, &notifications).await
+        }
+        Ok(client_request) if era::accepts_input_required(&method) => match era {
+            Era::Modern => {
+                let principal = context
+                    .extensions()
+                    .get::<RequestPrincipal>()
+                    .map(|principal| principal.0.as_str());
+                let binding = StateBinding::new(&method, params_map.as_ref(), principal);
+                held_round(
+                    connection,
+                    client_request,
+                    context,
+                    &dispatch.held,
+                    &binding,
+                )
+                .await
+            }
+            Era::Legacy => legacy_rounds(connection.as_ref(), client_request, context).await,
+        },
+        Ok(
+            client_request @ (ClientRequest::GetTask { .. }
+            | ClientRequest::UpdateTask { .. }
+            | ClientRequest::CancelTask { .. }),
+        ) => match require_tasks_extension(context) {
+            Ok(()) => connection.handle_request(context, client_request).await,
+            Err(error) => Err(error),
+        },
         Ok(client_request) => connection.handle_request(context, client_request).await,
+        Err(Error::MethodNotFound(_)) if !custom::is_client_request_method(&method) => {
+            custom_request(connection.as_ref(), context, &method, params_map).await
+        }
         Err(e) => Err(e),
     };
-    jsonrpc_response(id, result)
+    let server_info = match era {
+        Era::Modern => dispatch.server_info(connection.as_ref(), context).await,
+        Era::Legacy => None,
+    };
+    let result = result.and_then(|value| refuse_unwanted_task(context, value));
+    let result = finish_result(era, &method, result, server_info, dispatch.cache);
+    jsonrpc_response_in(era, id, result)
+}
+
+/// Check that the client of the current request declared the Tasks
+/// extension.
+fn require_tasks_extension(context: &ServerCtx) -> Result<()> {
+    if context.client_supports_extension(TASKS_EXTENSION) {
+        Ok(())
+    } else {
+        Err(missing_tasks_extension())
+    }
+}
+
+/// Refuse a task handle for a request that cannot receive one: a legacy
+/// request, or a modern one whose client did not declare the Tasks
+/// extension. A server must never send a task to such a client.
+fn refuse_unwanted_task(context: &ServerCtx, result: Value) -> Result<Value> {
+    if ResultType::of(&result) == ResultType::Task && !context.accepts_tasks() {
+        return Err(missing_tasks_extension());
+    }
+    Ok(result)
+}
+
+/// Serve one `subscriptions/listen` request.
+///
+/// The subscription takes the types of the filter that the server supports,
+/// sends its acknowledgment first, and stays open until the client cancels it
+/// or the connection closes. A closed connection ends it with an empty result
+/// that names the subscription.
+async fn listen<H: ServerHandler + ?Sized>(
+    connection: &H,
+    context: &ServerCtx,
+    hub: &SubscriptionHub,
+    requested: &SubscriptionFilter,
+) -> Result<Value> {
+    let id = context
+        .request_id()
+        .cloned()
+        .expect("a dispatched request has an ID");
+    if requested
+        .task_ids
+        .as_ref()
+        .is_some_and(|ids| !ids.is_empty())
+    {
+        require_tasks_extension(context)?;
+    }
+    let description = connection.describe(context).await?;
+    let accepted = subscriptions::accept(requested, &description.capabilities);
+    let follows_resources = accepted.resource_subscriptions.is_some();
+    let sink = context
+        .extensions()
+        .get::<SubscriptionSink>()
+        .map(|sink| sink.0.clone());
+    hub.open(id.clone(), accepted.clone(), sink);
+    if follows_resources {
+        connection
+            .resource_subscriptions_changed(context, &hub.resource_uris())
+            .await?;
+    }
+    context.notify(ServerNotification::SubscriptionsAcknowledged {
+        notifications: accepted,
+        _meta: Some(subscription_meta(&id)),
+    })?;
+    let cancelled = tokio::select! {
+        () = context.cancelled() => true,
+        () = context.connection_closed() => false,
+    };
+    hub.close(&id);
+    if follows_resources {
+        connection
+            .resource_subscriptions_changed(context, &hub.resource_uris())
+            .await?;
+    }
+    if cancelled {
+        return Err(Error::Cancelled {
+            request_id: id.to_string(),
+        });
+    }
+    Ok(serde_json::json!({ "_meta": subscription_meta(&id) }))
+}
+
+/// Answer a request with a method outside the MCP schema with
+/// [`ServerHandler::custom_request`], within the payload limit of the handler.
+async fn custom_request<H: ServerHandler + ?Sized>(
+    connection: &H,
+    context: &ServerCtx,
+    method: &str,
+    params: Option<serde_json::Map<String, serde_json::Value>>,
+) -> Result<Value> {
+    if let Some(params) = &params {
+        custom::check_payload(method, params, connection.custom_request_limit())?;
+    }
+    connection
+        .custom_request(context, method, params.map(serde_json::Value::Object))
+        .await
+}
+
+/// Handle one custom request with a server handler, without a transport.
+///
+/// The request takes the path of a custom request on a connection: tmcp
+/// checks the payload limit of the handler and calls
+/// [`ServerHandler::custom_request`]. `context` is the context of this
+/// request, as for [`handle_request`]; a context with a modern request
+/// context serves a modern request.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidRequest`] when `context` has no request ID, and the
+/// error of the handler, or [`Error::Cancelled`] when the token of `context`
+/// is cancelled.
+pub async fn handle_custom_request<H>(
+    handler: &H,
+    context: &ServerCtx,
+    method: &str,
+    params: Option<serde_json::Map<String, serde_json::Value>>,
+) -> Result<Value>
+where
+    H: ServerHandler + ?Sized,
+{
+    let Some(request_id) = context.request_id().cloned() else {
+        return Err(Error::InvalidRequest(
+            "a request context needs a request ID: use ServerCtx::for_request".to_owned(),
+        ));
+    };
+    let result = custom_request(handler, context, method, params).await;
+    if context.is_cancelled() {
+        return Err(Error::Cancelled {
+            request_id: request_id.to_string(),
+        });
+    }
+    result
+}
+
+/// The most rounds of client input that a legacy request runs for a handler
+/// that asks with explicit input-required results.
+const MAX_LEGACY_INPUT_ROUNDS: usize = 8;
+
+/// Return the request that a held handler answers: the request of
+/// `context`, with the progress token and log level of `request`.
+fn current_request(context: &ServerCtx, request: &ClientRequest) -> Current {
+    Current {
+        cancel: context.cancel_token().unwrap_or_default(),
+        progress_token: request.meta().and_then(|meta| meta.progress_token.clone()),
+        progress_counter: Arc::default(),
+        log_level: context
+            .request_context()
+            .and_then(|request| request.log_level),
+    }
+}
+
+/// Run one round of a modern request that may ask for client input.
+///
+/// A retry whose request state names a held handler resumes it. Any other
+/// request starts its handler on a task of its own. The round ends with the
+/// outcome of the handler, or with an input-required result when the handler
+/// asks for input, which keeps the handler until the retry.
+async fn held_round(
+    connection: &Arc<dyn ServerHandler>,
+    request: ClientRequest,
+    context: &ServerCtx,
+    table: &HeldTable,
+    binding: &StateBinding,
+) -> Result<Value> {
+    let current = current_request(context, &request);
+    let (responses, state) = request.input();
+    let (responses, state) = (responses.cloned(), state.map(str::to_owned));
+    let held = match state
+        .as_deref()
+        .and_then(|state| table.resume(state, binding, responses.as_ref(), current.clone()))
+    {
+        Some(resumed) => resumed?,
+        None => {
+            let held = table.start(current);
+            let handler_context = context
+                .with_held(Arc::clone(&held))
+                .with_input(responses, state);
+            let connection = Arc::clone(connection);
+            let task_held = Arc::clone(&held);
+            tokio::spawn(async move {
+                let outcome = connection.handle_request(&handler_context, request).await;
+                task_held.finish(outcome);
+            });
+            held
+        }
+    };
+    match held.next_event().await {
+        Event::Outcome(outcome) => {
+            table.forget(&held);
+            outcome
+        }
+        Event::Asks(requests) => {
+            let state = table.park(&held, binding)?;
+            Ok(serde_json::to_value(InputRequiredResult::new(
+                Some(requests),
+                Some(state),
+            ))?)
+        }
+    }
+}
+
+/// Run a legacy request whose handler may ask for input with explicit
+/// input-required results.
+///
+/// The legacy era lets the server ask the client directly, so each round
+/// sends the input requests as legacy requests at the same time, and runs the
+/// handler again with the answers and the request state.
+async fn legacy_rounds(
+    connection: &dyn ServerHandler,
+    request: ClientRequest,
+    context: &ServerCtx,
+) -> Result<Value> {
+    let mut round_context = context.clone();
+    for _ in 0..MAX_LEGACY_INPUT_ROUNDS {
+        match connection
+            .handle_request(&round_context, request.clone())
+            .await
+        {
+            Err(Error::InputRequired(input)) => {
+                let asks = input
+                    .input_requests
+                    .iter()
+                    .flat_map(InputRequests::iter)
+                    .map(|(key, ask)| async move {
+                        let answer = match ask {
+                            InputRequest::Elicit(params) => {
+                                serde_json::to_value(context.elicit((**params).clone()).await?)
+                            }
+                            InputRequest::CreateMessage(params) => serde_json::to_value(
+                                context.create_message((**params).clone()).await?,
+                            ),
+                            InputRequest::ListRoots(_) => {
+                                serde_json::to_value(context.list_roots().await?)
+                            }
+                        }?;
+                        Ok::<_, Error>((key.clone(), answer))
+                    });
+                let answers = try_join_all(asks).await?;
+                let responses = InputResponses(answers.into_iter().collect());
+                round_context = context.with_input(Some(responses), input.request_state.clone());
+            }
+            outcome => return outcome,
+        }
+    }
+    Err(Error::InternalError(format!(
+        "the handler asked for client input more than {MAX_LEGACY_INPUT_ROUNDS} times"
+    )))
 }
 
 /// Handle one client request with a server handler, without a transport.
@@ -973,10 +1700,13 @@ async fn dispatch_request(
 ///
 /// `context` is the context of this request: derive it with
 /// [`ServerCtx::for_request`] from a connection context, such as
-/// [`ServerCtx::in_process`]. An initialize request negotiates the protocol
-/// version as a connection does. The host calls
-/// [`ServerHandler::on_connect`], [`ServerHandler::notification`], and
-/// [`ServerHandler::on_shutdown`] itself.
+/// [`ServerCtx::in_process`]. A request whose `_meta` names a modern protocol
+/// version is served as a modern request; a context with a request context
+/// (see [`ServerCtx::with_request_context`]) serves its era; any other request
+/// is legacy. An initialize request negotiates a legacy version as a
+/// connection does, and `server/discover` answers from
+/// [`ServerHandler::describe`]. The host calls [`ServerHandler::on_connect`],
+/// [`ServerHandler::notification`], and [`ServerHandler::on_shutdown`] itself.
 ///
 /// The handler runs in the task of the caller. When the token of `context` is
 /// cancelled, the handler sees the cancellation, and this function returns
@@ -1001,30 +1731,40 @@ where
         ));
     };
     let method = request.method();
+    let context = match request.meta().and_then(RequestContext::from_meta) {
+        Some(request_context) => context.with_request_context(request_context?),
+        None => context.clone(),
+    };
+    let era = context.era();
     let result = match request {
         ClientRequest::Initialize {
             protocol_version,
             capabilities,
             client_info,
             ..
-        } => initialize(
+        } => initialize_session(
             handler,
-            context,
-            protocol_version,
+            &request_id,
+            &protocol_version,
             *capabilities,
             client_info,
+            &context,
             &SupportedProtocolVersions::default(),
         )
         .await
-        .and_then(|result| serde_json::to_value(result).map_err(Into::into)),
-        request => handler.handle_request(context, request).await,
+        .and_then(|(result, _)| serde_json::to_value(result).map_err(Into::into)),
+        ClientRequest::Discover { .. } => {
+            discover(handler, &context, &SupportedProtocolVersions::modern_only()).await
+        }
+        request => handler.handle_request(&context, request).await,
     };
+    let result = finish_result(era, method, result, None, CacheHints::default());
     if context.is_cancelled() {
         return Err(Error::Cancelled {
             request_id: request_id.to_string(),
         });
     }
-    RequestHandler::decode_response(method, jsonrpc_response(request_id, result))
+    RequestHandler::decode_response(method, jsonrpc_response_in(era, request_id, result))
 }
 
 /// Handle a notification using the Connection trait

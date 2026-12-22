@@ -170,22 +170,13 @@ fn validate_result_payload(
     }
 }
 
-/// Validate the signature of a custom initialize function.
-pub fn validate_custom_initialize_fn(impl_block: &ItemImpl, fn_name: &syn::Ident) -> Result<()> {
-    let method = find_impl_method(impl_block, fn_name, "initialize_fn")?;
+/// Validate the signature of a custom describe function.
+pub fn validate_custom_describe_fn(impl_block: &ItemImpl, fn_name: &syn::Ident) -> Result<()> {
+    let method = find_impl_method(impl_block, fn_name, "describe_fn")?;
 
-    let params = validate_callback_signature(method, "initialize_fn", 5)?;
-    validate_callback_arg_type(params[1], "initialize_fn", "&ServerCtx", is_server_ctx_type)?;
-    validate_callback_arg_type(params[2], "initialize_fn", "ProtocolVersion", |ty| {
-        type_path_ends_with(ty, "ProtocolVersion")
-    })?;
-    validate_callback_arg_type(params[3], "initialize_fn", "ClientCapabilities", |ty| {
-        type_path_ends_with(ty, "ClientCapabilities")
-    })?;
-    validate_callback_arg_type(params[4], "initialize_fn", "Implementation", |ty| {
-        type_path_ends_with(ty, "Implementation")
-    })?;
-    validate_result_payload(method, "initialize_fn", Some("InitializeResult"))
+    let params = validate_callback_signature(method, "describe_fn", 2)?;
+    validate_callback_arg_type(params[1], "describe_fn", "&ServerCtx", is_server_ctx_type)?;
+    validate_result_payload(method, "describe_fn", Some("ServerDescription"))
 }
 
 /// Validate all forwarder callbacks configured in the macro arguments.
@@ -212,6 +203,11 @@ pub fn validate_server_forwarders(impl_block: &ItemImpl, args: &ServerMacroArgs)
                         "Option<Cursor>",
                         is_option_cursor_type,
                     )?;
+                }
+                ForwarderParam::InputResponses => {
+                    validate_callback_arg_type(param, spec.arg, "InputResponses", |ty| {
+                        type_path_ends_with(ty, "InputResponses")
+                    })?;
                 }
             }
         }

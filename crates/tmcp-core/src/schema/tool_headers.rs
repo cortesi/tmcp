@@ -1,0 +1,346 @@
+//! Tool parameters mirrored into HTTP headers (`x-mcp-header`).
+//!
+//! A property of a tool's input schema can carry `x-mcp-header: "Name"`.
+//! Over Streamable HTTP, a modern client then copies the argument at that
+//! property into an `Mcp-Param-Name` header, and the server checks that the
+//! header matches the body. This module holds the rules that both sides
+//! share: which annotations are valid, and how a value becomes header text.
+//! The encoding of the text for the wire belongs to the transport.
+
+use std::collections::HashSet;
+
+use serde_json::{Map, Value};
+use thiserror::Error;
+
+/// The schema keyword that mirrors a parameter into a header.
+pub const X_MCP_HEADER: &str = "x-mcp-header";
+/// The prefix of the header that carries a mirrored parameter.
+pub const MCP_PARAM_HEADER_PREFIX: &str = "Mcp-Param-";
+
+/// The schema keywords whose values are instance data, not schemas.
+const DATA_KEYWORDS: [&str; 4] = ["const", "default", "enum", "examples"];
+
+/// The type of a mirrored parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderParamKind {
+    /// A string, sent as it is.
+    String,
+    /// An integer, sent in decimal and compared numerically.
+    Integer,
+    /// A boolean, sent as `true` or `false`.
+    Boolean,
+}
+
+/// A tool parameter that a modern HTTP request mirrors into a header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderParam {
+    /// The name portion of the header, as the schema spells it.
+    pub name: String,
+    /// The chain of `properties` keys from the schema root to the parameter.
+    pub path: Vec<String>,
+    /// The type of the parameter.
+    pub kind: HeaderParamKind,
+}
+
+/// A tool whose `x-mcp-header` annotations break the rules.
+///
+/// A modern HTTP client leaves such a tool out of its tool list.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("tool `{tool}` has an invalid x-mcp-header: {reason}")]
+pub struct ToolHeaderError {
+    /// The name of the tool.
+    pub tool: String,
+    /// Why the annotation is invalid.
+    pub reason: String,
+}
+
+impl HeaderParam {
+    /// Return the full header name, `Mcp-Param-{name}`.
+    pub fn header_name(&self) -> String {
+        format!("{MCP_PARAM_HEADER_PREFIX}{}", self.name)
+    }
+
+    /// Return the argument at the parameter's path as header text, before
+    /// any transport encoding. A missing or null argument, or one that is not
+    /// a string, integer, or boolean, has no header.
+    pub fn value_in(&self, arguments: Option<&Value>) -> Option<String> {
+        let mut value = arguments?;
+        for key in &self.path {
+            value = value.as_object()?.get(key)?;
+        }
+        match value {
+            Value::String(text) => Some(text.clone()),
+            Value::Bool(flag) => Some(flag.to_string()),
+            Value::Number(number) if number.is_i64() || number.is_u64() => Some(number.to_string()),
+            Value::Number(number) => number
+                .as_f64()
+                .filter(|float| float.fract() == 0.0)
+                .map(|float| format!("{float:.0}")),
+            _ => None,
+        }
+    }
+
+    /// Return whether the decoded header text `header` matches the argument
+    /// at the parameter's path: both absent, or both present and equal.
+    /// Integers compare numerically, so `42.0` matches `42`.
+    pub fn matches(&self, header: Option<&str>, arguments: Option<&Value>) -> bool {
+        match (header, self.value_in(arguments)) {
+            (None, None) => true,
+            (Some(header), Some(body)) => match self.kind {
+                HeaderParamKind::Integer => match (header.parse::<f64>(), body.parse::<f64>()) {
+                    (Ok(header), Ok(body)) => header == body,
+                    _ => header == body,
+                },
+                HeaderParamKind::String | HeaderParamKind::Boolean => header == body,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Return the header parameters of the tool `tool` with input schema
+/// `schema`, or why its annotations are invalid. `Tool::header_params` states
+/// the rules.
+pub(super) fn header_params(
+    tool: &str,
+    schema: &Value,
+) -> Result<Vec<HeaderParam>, ToolHeaderError> {
+    let error = |reason| ToolHeaderError {
+        tool: tool.to_owned(),
+        reason,
+    };
+    let mut params = Vec::new();
+    collect(schema, &mut Vec::new(), true, &mut params).map_err(error)?;
+    let mut seen = HashSet::new();
+    for param in &params {
+        if !seen.insert(param.name.to_ascii_lowercase()) {
+            return Err(error(format!(
+                "the header name `{}` appears twice",
+                param.name
+            )));
+        }
+    }
+    Ok(params)
+}
+
+/// Collect the annotations of `schema` at `path` into `params`.
+///
+/// `reachable` holds while every step from the root is a `properties` key;
+/// an annotation elsewhere is an error.
+fn collect(
+    schema: &Value,
+    path: &mut Vec<String>,
+    reachable: bool,
+    params: &mut Vec<HeaderParam>,
+) -> Result<(), String> {
+    let Value::Object(map) = schema else {
+        return Ok(());
+    };
+    if let Some(annotation) = map.get(X_MCP_HEADER) {
+        params.push(annotated(map, annotation, path, reachable)?);
+    }
+    for (keyword, child) in map {
+        if DATA_KEYWORDS.contains(&keyword.as_str()) {
+            continue;
+        }
+        if keyword == "properties"
+            && let Value::Object(properties) = child
+        {
+            for (name, property) in properties {
+                path.push(name.clone());
+                collect(property, path, reachable, params)?;
+                path.pop();
+            }
+            continue;
+        }
+        match child {
+            Value::Object(_) => collect(child, path, false, params)?,
+            Value::Array(items) => {
+                for item in items {
+                    collect(item, path, false, params)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Return the parameter of one annotated property schema.
+fn annotated(
+    property: &Map<String, Value>,
+    annotation: &Value,
+    path: &[String],
+    reachable: bool,
+) -> Result<HeaderParam, String> {
+    let location = if path.is_empty() {
+        "the schema root".to_owned()
+    } else {
+        format!("property `{}`", path.join("."))
+    };
+    if !reachable || path.is_empty() {
+        return Err(format!(
+            "the annotation on {location} is not reachable through `properties` alone"
+        ));
+    }
+    let Some(name) = annotation.as_str() else {
+        return Err(format!("the annotation on {location} is not a string"));
+    };
+    if name.is_empty() || !name.bytes().all(is_tchar) {
+        return Err(format!(
+            "the header name `{name}` on {location} is not an HTTP token"
+        ));
+    }
+    let kind = kind_of(property.get("type"))
+        .ok_or_else(|| format!("{location} is not a string, integer, or boolean"))?;
+    Ok(HeaderParam {
+        name: name.to_owned(),
+        path: path.to_vec(),
+        kind,
+    })
+}
+
+/// Return the kind of a property `type`: one primitive type, optionally
+/// with `null`.
+fn kind_of(schema_type: Option<&Value>) -> Option<HeaderParamKind> {
+    let kind = |name: &str| match name {
+        "string" => Some(HeaderParamKind::String),
+        "integer" => Some(HeaderParamKind::Integer),
+        "boolean" => Some(HeaderParamKind::Boolean),
+        _ => None,
+    };
+    match schema_type? {
+        Value::String(name) => kind(name),
+        Value::Array(names) => {
+            let mut kinds = names
+                .iter()
+                .filter(|name| name.as_str() != Some("null"))
+                .map(|name| name.as_str().and_then(kind));
+            match (kinds.next(), kinds.next()) {
+                (Some(only), None) => only,
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Return whether `byte` is a `tchar` of RFC 9110.
+fn is_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::schema::{Tool, ToolSchema};
+
+    fn tool(schema: Value) -> Tool {
+        Tool::new("t", ToolSchema(schema))
+    }
+
+    #[test]
+    fn annotations_on_properties_become_parameters() {
+        let params = tool(json!({
+            "type": "object",
+            "properties": {
+                "region": {"type": "string", "x-mcp-header": "Region"},
+                "options": {
+                    "type": "object",
+                    "properties": {"dry": {"type": ["boolean", "null"], "x-mcp-header": "Dry-Run"}}
+                },
+                "limit": {"type": "integer", "x-mcp-header": "Limit"},
+                "query": {"type": "string", "enum": [{"x-mcp-header": "data, not schema"}]}
+            }
+        }))
+        .header_params()
+        .unwrap();
+        let names: Vec<_> = params.iter().map(|param| param.header_name()).collect();
+        assert_eq!(
+            names,
+            ["Mcp-Param-Limit", "Mcp-Param-Dry-Run", "Mcp-Param-Region"]
+        );
+        assert_eq!(params[1].path, ["options", "dry"]);
+        assert_eq!(params[1].kind, HeaderParamKind::Boolean);
+    }
+
+    #[test]
+    fn invalid_annotations_name_the_tool_and_the_reason() {
+        for (schema, reason) in [
+            (
+                json!({"type": "object", "properties": {
+                    "a": {"type": "string", "x-mcp-header": "X"},
+                    "b": {"type": "string", "x-mcp-header": "x"}}}),
+                "appears twice",
+            ),
+            (
+                json!({"type": "object", "properties": {"a": {"type": "number", "x-mcp-header": "A"}}}),
+                "not a string, integer, or boolean",
+            ),
+            (
+                json!({"type": "object", "properties": {"a": {"type": "string", "x-mcp-header": "Bad Name"}}}),
+                "not an HTTP token",
+            ),
+            (
+                json!({"type": "object", "properties": {"a": {"type": "string", "x-mcp-header": ""}}}),
+                "not an HTTP token",
+            ),
+            (
+                json!({"type": "object", "properties": {"a": {"type": "array",
+                    "items": {"type": "string", "x-mcp-header": "A"}}}}),
+                "not reachable",
+            ),
+            (
+                json!({"type": "object", "oneOf": [{"properties": {"a": {"type": "string", "x-mcp-header": "A"}}}]}),
+                "not reachable",
+            ),
+            (
+                json!({"type": "object", "$defs": {"a": {"type": "string", "x-mcp-header": "A"}}}),
+                "not reachable",
+            ),
+        ] {
+            let error = tool(schema).header_params().unwrap_err();
+            assert_eq!(error.tool, "t");
+            assert!(error.reason.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn values_become_header_text_and_compare_by_kind() {
+        let param = |kind| HeaderParam {
+            name: "P".to_owned(),
+            path: vec!["outer".to_owned(), "p".to_owned()],
+            kind,
+        };
+        let args = |value: Value| json!({"outer": {"p": value}});
+        let string = param(HeaderParamKind::String);
+        assert_eq!(
+            string.value_in(Some(&args(json!("us-west1")))).as_deref(),
+            Some("us-west1")
+        );
+        assert_eq!(string.value_in(Some(&args(Value::Null))), None);
+        assert_eq!(string.value_in(Some(&json!({}))), None);
+        assert_eq!(string.value_in(None), None);
+
+        let integer = param(HeaderParamKind::Integer);
+        assert_eq!(
+            integer.value_in(Some(&args(json!(-7)))).as_deref(),
+            Some("-7")
+        );
+        assert!(integer.matches(Some("42.0"), Some(&args(json!(42)))));
+        assert!(!integer.matches(Some("43"), Some(&args(json!(42)))));
+
+        let boolean = param(HeaderParamKind::Boolean);
+        assert_eq!(
+            boolean.value_in(Some(&args(json!(true)))).as_deref(),
+            Some("true")
+        );
+        assert!(!boolean.matches(Some("True"), Some(&args(json!(true)))));
+
+        assert!(string.matches(None, Some(&json!({}))));
+        assert!(!string.matches(None, Some(&args(json!("x")))));
+        assert!(!string.matches(Some("x"), Some(&json!({}))));
+    }
+}

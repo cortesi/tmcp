@@ -159,7 +159,12 @@ impl WireConnection {
         H: ServerHandler + 'static,
         F: Fn() -> H + Send + Sync + 'static,
     {
-        let server = Server::new(handler_factory);
+        Self::start_server(Server::new(handler_factory)).await
+    }
+
+    /// Start `server`, configured as the test needs, on an in-memory
+    /// transport and return a raw wire connection to it.
+    pub async fn start_server(server: Server) -> Result<Self> {
         let (server_reader, client_writer) = io::duplex(64 * 1024);
         let (client_reader, server_writer) = io::duplex(64 * 1024);
         let server = ServerHandle::from_stream(server, server_reader, server_writer).await?;
