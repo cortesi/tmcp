@@ -6,7 +6,7 @@ use syn::{Ident, Result, ext::IdentExt, spanned::Spanned};
 
 use crate::{
     model::{ParamsKind, ToolMethod},
-    parse::{parse_free_tool_function, strip_free_tool_function, type_path_ends_with},
+    parse::{parse_free_tool_function, strip_free_tool_function},
 };
 
 /// Return a span that shows an error at `at`, and resolves names as generated
@@ -42,7 +42,7 @@ pub fn flat_args_struct(tool: &ToolMethod, owner: &str) -> Option<TokenStream> {
     let ParamsKind::Flat(params) = &tool.params_kind else {
         return None;
     };
-    let ident = flat_args_ident(owner, tool);
+    let (ident, name) = (flat_args_ident(owner, tool), &tool.name);
     let fields = params.iter().map(|param| {
         let (attrs, ident, ty) = (&param.attrs, &param.ident, &param.ty);
         quote! { #(#attrs)* #ident: #ty }
@@ -55,7 +55,7 @@ pub fn flat_args_struct(tool: &ToolMethod, owner: &str) -> Option<TokenStream> {
             ::tmcp::__private::schemars::JsonSchema,
         )]
         #[serde(crate = "::tmcp::__private::serde")]
-        #[schemars(crate = "::tmcp::__private::schemars")]
+        #[schemars(crate = "::tmcp::__private::schemars", rename = #name)]
         struct #ident {
             #(#fields),*
         }
@@ -88,12 +88,7 @@ pub fn tool_expr(tool: &ToolMethod, owner: &str) -> TokenStream {
         .output_schema
         .as_ref()
         .or(tool.output.as_ref())
-        .filter(|ty| !type_path_ends_with(ty, "CallToolResult"))
-        .map(|ty| {
-            quote_spanned! {span_at(ty)=>
-                ::tmcp::schema::ToolSchema::output_from_json_schema::<#ty>()
-            }
-        });
+        .map(|ty| quote_spanned! {span_at(ty)=> ::tmcp::__private::Output::<#ty>::describe });
     let icons = (!attrs.icons.is_empty()).then(|| {
         let icons = &attrs.icons;
         quote! { [#(::tmcp::schema::Icon::new(#icons)),*] }
@@ -102,14 +97,13 @@ pub fn tool_expr(tool: &ToolMethod, owner: &str) -> TokenStream {
     let setters = [
         ("with_description", description.or(docs)),
         (
-            "with_annotation_title",
+            "with_title",
             attrs.title.as_ref().map(ToTokens::to_token_stream),
         ),
         ("with_read_only_hint", hint(attrs.read_only)),
         ("with_destructive_hint", hint(attrs.destructive)),
         ("with_idempotent_hint", hint(attrs.idempotent)),
         ("with_open_world_hint", hint(attrs.open_world)),
-        ("with_output_schema", output),
         ("with_icons", icons),
     ]
     .into_iter()
@@ -117,7 +111,16 @@ pub fn tool_expr(tool: &ToolMethod, owner: &str) -> TokenStream {
         let setter = format_ident!("{setter}");
         value.map(|value| quote! { .#setter(#value) })
     });
-    quote! { ::tmcp::schema::Tool::new(#name, #schema) #(#setters)* }
+    let definition = quote! { ::tmcp::schema::Tool::new(#name, #schema) #(#setters)* };
+    match output {
+        // The trait describes the outputs that are protocol types.
+        Some(describe) => quote! {{
+            #[allow(unused_imports)]
+            use ::tmcp::__private::Undescribed as _;
+            #describe(#definition)
+        }},
+        None => definition,
+    }
 }
 
 /// Unwrap a `ToolResult`, or return its error as the response of the call.
@@ -138,10 +141,9 @@ pub fn tool_call(
     callee: &TokenStream,
     receiver: Option<TokenStream>,
 ) -> TokenStream {
-    let defaults = tool.attrs.defaults;
     let decode = params_type(tool, owner).map(|ty| {
         let params = or_return(&quote_spanned! {span_at(&ty)=>
-            ::tmcp::Arguments::into_tool_params::<#ty>(arguments, #defaults)
+            ::tmcp::__private::tool_params::<#ty>(arguments)
         });
         quote! { let params = #params; }
     });
@@ -223,7 +225,7 @@ pub fn expand_free_tool(attr: &TokenStream, input: &TokenStream) -> Result<Token
                 state: S,
                 context: &'a ::tmcp::ServerCtx,
                 arguments: Option<::tmcp::Arguments>,
-            ) -> ::tmcp::ToolCallFuture<'a>
+            ) -> ::tmcp::__private::ToolCallFuture<'a>
             where
                 S: ::std::borrow::Borrow<#state> + Send + 'a,
                 #state: Sync,

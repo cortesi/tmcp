@@ -23,10 +23,7 @@ mod mcp_api_render;
 pub mod schema;
 
 pub use arguments::Arguments;
-pub use error::{
-    AuthChallenge, Error, Result, TOOL_ERROR_INTERNAL, TOOL_ERROR_INVALID_INPUT,
-    TOOL_ERROR_NOT_FOUND, TOOL_ERROR_TIMEOUT, ToolError, ToolResult,
-};
+pub use error::{AuthChallenge, Error, Result, ToolError, ToolResult};
 pub use mcp_api::{McpApi, McpApiRefreshSnapshot, McpApiRefreshState};
 pub use mcp_api_render::{McpApiRenderOptions, render_mcp_api};
 pub use schema::ToolResponse;

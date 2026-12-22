@@ -10,10 +10,7 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use serde_json::json;
-use tmcp::{
-    Arguments, Error, Result, ServerCtx, ServerHandler, TOOL_ERROR_INVALID_INPUT, schema::*,
-    testutils,
-};
+use tmcp::{Arguments, Error, Result, ServerCtx, ServerHandler, schema::*, testutils};
 
 /// Test connection implementation with echo and add tools
 struct TestConnection {
@@ -97,18 +94,10 @@ impl ServerHandler for TestConnection {
         match name.as_str() {
             "echo" => {
                 let Some(args) = arguments else {
-                    return Ok(CallToolResult::error(
-                        TOOL_ERROR_INVALID_INPUT,
-                        "echo: Missing arguments",
-                    )
-                    .into());
+                    return Ok(CallToolResult::error("echo: Missing arguments").into());
                 };
                 let Some(message) = args.get::<String>("message") else {
-                    return Ok(CallToolResult::error(
-                        TOOL_ERROR_INVALID_INPUT,
-                        "echo: Missing message parameter",
-                    )
-                    .into());
+                    return Ok(CallToolResult::error("echo: Missing message parameter").into());
                 };
 
                 Ok(CallToolResponse::Result(
@@ -117,26 +106,18 @@ impl ServerHandler for TestConnection {
             }
             "add" => {
                 let Some(args) = arguments else {
-                    return Ok(CallToolResult::error(
-                        TOOL_ERROR_INVALID_INPUT,
-                        "add: Missing arguments",
-                    )
-                    .into());
+                    return Ok(CallToolResult::error("add: Missing arguments").into());
                 };
 
                 let Some(a) = args.get::<f64>("a") else {
-                    return Ok(CallToolResult::error(
-                        TOOL_ERROR_INVALID_INPUT,
-                        "add: Missing or invalid 'a' parameter",
-                    )
-                    .into());
+                    return Ok(
+                        CallToolResult::error("add: Missing or invalid 'a' parameter").into(),
+                    );
                 };
                 let Some(b) = args.get::<f64>("b") else {
-                    return Ok(CallToolResult::error(
-                        TOOL_ERROR_INVALID_INPUT,
-                        "add: Missing or invalid 'b' parameter",
-                    )
-                    .into());
+                    return Ok(
+                        CallToolResult::error("add: Missing or invalid 'b' parameter").into(),
+                    );
                 };
 
                 Ok(CallToolResponse::Result(

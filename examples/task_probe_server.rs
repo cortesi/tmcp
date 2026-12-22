@@ -69,10 +69,7 @@ async fn run_probe(task: TaskHandle, params: ProbeParams) -> Result<CallToolResu
             .await?;
         info!("the user answered with {:?}", answer.action);
         if answer.action != ElicitAction::Accept {
-            return Ok(CallToolResult::error(
-                "DECLINED",
-                "the user did not confirm the probe",
-            ));
+            return Ok(CallToolResult::error("the user did not confirm the probe"));
         }
     }
     Ok(probe_result(&params.token))

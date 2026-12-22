@@ -80,7 +80,7 @@ pub fn expand_tool_group(attr: TokenStream, input: TokenStream) -> Result<TokenS
                 context: &'a ::tmcp::ServerCtx,
                 name: &str,
                 arguments: Option<::tmcp::Arguments>,
-            ) -> ::tmcp::ToolCallFuture<'a> {
+            ) -> ::tmcp::__private::ToolCallFuture<'a> {
                 match name {
                     #(#names => #descriptors::call(state, context, arguments),)*
                     _ => {

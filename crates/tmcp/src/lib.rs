@@ -154,17 +154,14 @@ pub use server::{
 pub use tasks::{TaskHandle, TaskStore};
 pub use tmcp_core::{
     Arguments, AuthChallenge, Error, McpApi, McpApiRefreshSnapshot, McpApiRefreshState,
-    McpApiRenderOptions, Result, TOOL_ERROR_INTERNAL, TOOL_ERROR_INVALID_INPUT,
-    TOOL_ERROR_NOT_FOUND, TOOL_ERROR_TIMEOUT, ToolError, ToolResponse, ToolResult, render_mcp_api,
-    schema,
+    McpApiRenderOptions, Result, ToolError, ToolResponse, ToolResult, render_mcp_api, schema,
 };
 pub use tmcp_macros::{
     Group, ToolResponse, delegate_server_handler, group, mcp_server, tool, tool_group, tool_params,
     tool_result,
 };
 pub use toolset::{
-    ActivationHook, Group, GroupConfig, GroupInfo, ToolCallFuture, ToolFuture, ToolSet,
-    ToolSetView, Visibility,
+    ActivationHook, Group, GroupConfig, GroupInfo, ToolFuture, ToolSet, ToolSetView, Visibility,
 };
 
 /// Static schema and dispatch contract for a generated delegated-tool group.
@@ -184,5 +181,5 @@ pub trait ToolGroup {
         context: &'a ServerCtx,
         name: &str,
         arguments: Option<Arguments>,
-    ) -> ToolCallFuture<'a>;
+    ) -> __private::ToolCallFuture<'a>;
 }

@@ -74,9 +74,9 @@ pub fn is_legacy_method(method: &str) -> bool {
 ///
 /// The projection removes the fields that only modern revisions define. A
 /// legacy revision allows only object-shaped structured output, so it drops a
-/// tool `outputSchema` whose root is not an object, and a `structuredContent`
-/// that is not an object. A tool result without content then carries that
-/// value as JSON text.
+/// tool `outputSchema` whose root is not an object, and turns a
+/// `structuredContent` that is not an object into a block of JSON text, unless
+/// the content already has that value as text.
 #[doc(hidden)]
 pub fn project_legacy_result(method: &str, result: &mut Map<String, Value>) {
     result.remove("resultType");
@@ -95,16 +95,22 @@ pub fn project_legacy_result(method: &str, result: &mut Map<String, Value>) {
             }
         }
         "tools/call" => {
-            if let Some(structured) = result.get("structuredContent")
-                && !structured.is_object()
+            if result
+                .get("structuredContent")
+                .is_some_and(|structured| !structured.is_object())
+                && let Some(structured) = result.remove("structuredContent")
             {
-                let text = structured.to_string();
-                result.remove("structuredContent");
+                let holds_it = |block: &Value| {
+                    block["text"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                        .is_some_and(|value| value == structured)
+                };
                 let content = result.entry("content").or_insert_with(|| json!([]));
                 if let Some(content) = content.as_array_mut()
-                    && content.is_empty()
+                    && !content.iter().any(holds_it)
                 {
-                    content.push(json!({"type": "text", "text": text}));
+                    content.push(json!({"type": "text", "text": structured.to_string()}));
                 }
             }
         }
@@ -165,7 +171,20 @@ mod tests {
             ),
             json!({"content": [{"type": "text", "text": "[1,2]"}]})
         );
-        let content = json!([{"type": "text", "text": "two numbers"}]);
+        assert_eq!(
+            legacy(
+                "tools/call",
+                json!({
+                    "content": [{"type": "text", "text": "two numbers"}],
+                    "structuredContent": [1, 2]
+                })
+            ),
+            json!({"content": [
+                {"type": "text", "text": "two numbers"},
+                {"type": "text", "text": "[1,2]"}
+            ]})
+        );
+        let content = json!([{"type": "text", "text": "[1, 2]"}]);
         assert_eq!(
             legacy(
                 "tools/call",

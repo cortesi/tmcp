@@ -358,7 +358,6 @@ fn parse_tool_flag(attrs: &mut ToolAttrs, path: &syn::Path, value: bool) -> Resu
         "idempotent" => attrs.idempotent = Some(value),
         "open_world" => attrs.open_world = Some(value),
         "always" => attrs.always = value,
-        "defaults" => attrs.defaults = value,
         "flat" => attrs.flat = value,
         _ => return Err(unknown_argument("#[tool]", path)),
     }

@@ -8,7 +8,7 @@ mod tests {
     use std::collections::HashMap;
 
     use tmcp::{
-        Arguments, Error, Result, ServerCtx, ServerHandler, TOOL_ERROR_INVALID_INPUT,
+        Arguments, Error, Result, ServerCtx, ServerHandler,
         schema::{self},
         testutils,
     };
@@ -97,19 +97,11 @@ mod tests {
 
                 // Validate arguments
                 let Some(args) = arguments else {
-                    return Ok(schema::CallToolResult::error(
-                        TOOL_ERROR_INVALID_INPUT,
-                        "Missing arguments",
-                    )
-                    .into());
+                    return Ok(schema::CallToolResult::error("Missing arguments").into());
                 };
 
                 if args.get_value("required_param").is_none() {
-                    return Ok(schema::CallToolResult::error(
-                        TOOL_ERROR_INVALID_INPUT,
-                        "Missing required_param",
-                    )
-                    .into());
+                    return Ok(schema::CallToolResult::error("Missing required_param").into());
                 }
 
                 Ok(schema::CallToolResponse::Result(
@@ -129,14 +121,7 @@ mod tests {
             .into_result()
             .expect("immediate tool response");
         assert_eq!(result.is_error, Some(true));
-        assert_eq!(
-            result
-                .structured_content
-                .as_ref()
-                .and_then(|value| value.get("code"))
-                .and_then(|value| value.as_str()),
-            Some("INVALID_INPUT")
-        );
+        assert_eq!(result.text(), Some("Missing arguments"));
 
         // Test 2: Call with empty object (missing required param)
         let context = create_test_context();
@@ -151,15 +136,7 @@ mod tests {
             .into_result()
             .expect("immediate tool response");
         assert_eq!(result.is_error, Some(true));
-        assert!(
-            result
-                .structured_content
-                .as_ref()
-                .and_then(|value| value.get("message"))
-                .and_then(|value| value.as_str())
-                .is_some_and(|value| value.contains("required_param")),
-            "Error was: {result:?}"
-        );
+        assert_eq!(result.text(), Some("Missing required_param"));
 
         // Test 3: Call with correct parameters should succeed
         let context = create_test_context();

@@ -3,25 +3,31 @@
 //! This module is an implementation detail of the tmcp macros and carries no
 //! stability guarantees; do not use it directly.
 
+use std::marker::PhantomData;
+
 pub use async_trait;
+use futures::future::BoxFuture;
 pub use schemars;
 use schemars::JsonSchema;
 pub use serde;
-use serde::Serialize;
+use serde::{Serialize, de::DeserializeOwned};
 pub use serde_json;
 
 pub use crate::toolset::{GroupDispatch, register_group, tool_in_group};
 use crate::{
-    Error, Result, TOOL_ERROR_INTERNAL, ToolError, ToolResult, ToolSet, Visibility,
-    schema::{CallToolResponse, CallToolResult, Cursor, ListToolsResult, Tool},
+    Arguments, Error, Result, ToolError, ToolResult, ToolSet, Visibility,
+    schema::{CallToolResponse, CallToolResult, Cursor, ListToolsResult, Task, Tool, ToolSchema},
     toolset::{check_tool, refuse_cursor},
 };
+
+/// The future of a generated tool call.
+pub type ToolCallFuture<'a> = BoxFuture<'a, Result<CallToolResponse>>;
 
 /// What a `#[tool]` function returns.
 #[diagnostic::on_unimplemented(
     message = "a tool cannot return `{Self}`",
     label = "not a tool result",
-    note = "a tool returns `tmcp::Result<CallToolResult>`, or `ToolResult<T>` where `T` derives `ToolResponse`"
+    note = "a tool returns `ToolResult<T>`, where `T` is `CallToolResult`, `Task`, `CallToolResponse`, or derives `ToolResponse`"
 )]
 pub trait ToolOutcome {
     /// Return the response of the call, or the error that answers it.
@@ -34,10 +40,10 @@ impl<T: Into<CallToolResponse>> ToolOutcome for Result<T> {
     }
 }
 
-impl<T: Into<CallToolResult>> ToolOutcome for ToolResult<T> {
+impl<T: Into<CallToolResponse>> ToolOutcome for ToolResult<T> {
     fn into_response(self) -> Result<CallToolResponse> {
         match self {
-            Ok(value) => Ok(CallToolResponse::Result(value.into())),
+            Ok(value) => Ok(value.into()),
             Err(error) => tool_error(error),
         }
     }
@@ -48,10 +54,44 @@ pub fn tool_error(error: ToolError) -> Result<CallToolResponse> {
     CallToolResult::try_from(error).map(Into::into)
 }
 
+/// The `T` of a tool that returns `ToolResult<T>`.
+///
+/// `Output::<T>::describe` is the inherent function for a `T` with a JSON
+/// schema, and the function of [`Undescribed`] for a protocol type.
+pub struct Output<T>(PhantomData<T>);
+
+impl<T: JsonSchema> Output<T> {
+    /// Add the output schema of `T` to `tool`.
+    pub fn describe(tool: Tool) -> Tool {
+        tool.with_output_schema(ToolSchema::output_from_json_schema::<T>())
+    }
+}
+
+/// A protocol type, which says nothing about the output of its tool.
+pub trait Undescribed {
+    /// Return `tool` as it is.
+    fn describe(tool: Tool) -> Tool {
+        tool
+    }
+}
+
+impl Undescribed for Output<CallToolResult> {}
+impl Undescribed for Output<CallToolResponse> {}
+impl Undescribed for Output<Task> {}
+
+/// Decode the arguments of a tool call. Absent arguments are an empty object,
+/// and refused ones are a tool error.
+pub fn tool_params<T: DeserializeOwned>(arguments: Option<Arguments>) -> ToolResult<T> {
+    arguments
+        .unwrap_or_default()
+        .deserialize()
+        .map_err(|error| ToolError::new(error.to_string()))
+}
+
 /// Encode the output of a tool as structured content.
 pub fn structured_result(output: impl Serialize) -> CallToolResult {
     CallToolResult::structured(output)
-        .unwrap_or_else(|error| CallToolResult::error(TOOL_ERROR_INTERNAL, error.to_string()))
+        .unwrap_or_else(|error| CallToolResult::error(error.to_string()))
 }
 
 /// Add the required argument that selects the state of a delegated tool.

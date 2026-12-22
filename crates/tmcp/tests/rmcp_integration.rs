@@ -15,8 +15,7 @@ mod tests {
     use rmcp_model::{CallToolRequestParams, InitializeRequestParams, PaginatedRequestParams};
     use serde_json::json;
     use tmcp::{
-        Arguments, Client, Error, Result, Server, ServerCtx, ServerHandle, ServerHandler,
-        TOOL_ERROR_INVALID_INPUT, schema::*,
+        Arguments, Client, Error, Result, Server, ServerCtx, ServerHandle, ServerHandler, schema::*,
     };
     use tokio::{
         io::{DuplexStream, duplex},
@@ -64,18 +63,10 @@ mod tests {
             }
 
             let Some(args) = arguments else {
-                return Ok(CallToolResult::error(
-                    TOOL_ERROR_INVALID_INPUT,
-                    "echo: Missing arguments",
-                )
-                .into());
+                return Ok(CallToolResult::error("echo: Missing arguments").into());
             };
             let Some(message) = args.get::<String>("message") else {
-                return Ok(CallToolResult::error(
-                    TOOL_ERROR_INVALID_INPUT,
-                    "echo: Missing message parameter",
-                )
-                .into());
+                return Ok(CallToolResult::error("echo: Missing message parameter").into());
             };
 
             Ok(CallToolResponse::Result(CallToolResult {

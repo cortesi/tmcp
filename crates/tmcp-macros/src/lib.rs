@@ -37,7 +37,7 @@
 //! ```ignore
 //! async fn tool_name(&self, context: &ServerCtx, params: ToolParams) -> Result<schema::CallToolResult>
 //! async fn task_tool(&self, context: &ServerCtx, params: ToolParams) -> Result<schema::Task>
-//! async fn maybe_task_tool(&self, context: &ServerCtx, params: ToolParams) -> Result<schema::CallToolResponse>
+//! async fn maybe_task_tool(&self, context: &ServerCtx, params: ToolParams) -> ToolResult<schema::CallToolResponse>
 //! async fn tool_name(&self, context: &ServerCtx, params: ToolParams) -> ToolResult<T>
 //! async fn tool_name(&self, context: &ServerCtx) -> ToolResult<T>
 //! async fn tool_name(&self, params: ToolParams) -> ToolResult<T>
@@ -51,6 +51,7 @@
 //! parameters or accept `()` for parameter-less tools.
 //! Single-argument tools still default to struct-style parameters; use
 //! `#[tool(flat)]` to force flat argument handling for one-argument tools.
+//! A call without arguments is a call with an empty object.
 //!
 //! A tool answers with a task by returning `Task`, or
 //! `CallToolResponse::Task`, and only when `ServerCtx::accepts_tasks` holds;
@@ -110,8 +111,6 @@
 //!   into `ToolSchema`, such as a `serde_json::Value`; the parameter type still
 //!   parses the arguments)
 //! - `icon = "https://..."` or `icons("a", "b")`
-//! - `defaults` (treat missing arguments as an empty object and rely on serde
-//!   defaults)
 //! - `flat` (force flat handling for single-argument tools)
 //! - `always` (always visible when using ToolSet-backed servers)
 //!

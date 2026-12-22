@@ -102,7 +102,7 @@ impl WeatherServer {
             Some("weather_server".to_string()),
             payload,
         ))
-        .map_err(|e| ToolError::internal(e.to_string()))?;
+        .map_err(|e| ToolError::new(e.to_string()))?;
         Ok(LogResponse { logged: true })
     }
 }

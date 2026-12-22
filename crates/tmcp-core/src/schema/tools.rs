@@ -189,12 +189,6 @@ impl Tool {
         self
     }
 
-    /// Set the annotation title hint.
-    pub fn with_annotation_title(mut self, title: impl Into<String>) -> Self {
-        self.annotations.get_or_insert_with(Default::default).title = Some(title.into());
-        self
-    }
-
     /// Set the read-only hint.
     pub fn with_read_only_hint(mut self, read_only: bool) -> Self {
         self.annotations

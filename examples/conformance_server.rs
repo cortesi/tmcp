@@ -127,7 +127,7 @@ impl Tools {
     #[tool(read_only)]
     /// Fail with a tool error.
     async fn test_error_handling(&self) -> ToolResult {
-        Err(ToolError::internal(
+        Err(ToolError::new(
             "This tool intentionally returns an error for testing",
         ))
     }

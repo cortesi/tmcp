@@ -42,7 +42,7 @@ mod tests {
 
     struct DelegatedState(String);
 
-    #[tool(defaults, read_only)]
+    #[tool(read_only)]
     /// Return a message through delegated state.
     async fn delegated_echo(
         state: &DelegatedState,
@@ -54,7 +54,7 @@ mod tests {
         })
     }
 
-    #[tool(defaults)]
+    #[tool]
     /// Return an upper-case message through delegated state.
     async fn delegated_upper(
         state: &DelegatedState,
@@ -94,7 +94,7 @@ mod tests {
                 .as_deref()
                 != Some("acme")
             {
-                return Err(tmcp::ToolError::invalid_input("invalid tenant id"));
+                return Err(tmcp::ToolError::new("invalid tenant id"));
             }
             Ok(DelegatedState(self.prefix.clone()))
         }
@@ -137,7 +137,7 @@ mod tests {
                 .as_deref()
                 != Some("acme")
             {
-                return Err(tmcp::ToolError::invalid_input("invalid tenant id"));
+                return Err(tmcp::ToolError::new("invalid tenant id"));
             }
             Ok(DelegatedState("toolset:".to_string()))
         }
@@ -159,7 +159,7 @@ mod tests {
                 .as_deref()
                 == Some("blocked")
             {
-                return Err(tmcp::ToolError::invalid_input("message is blocked"));
+                return Err(tmcp::ToolError::new("message is blocked"));
             }
             Ok(DelegatedState(self.prefix.clone()))
         }
@@ -745,7 +745,7 @@ mod tests {
     }
 
     /// Add the count to the length of the text and of the state.
-    #[tool(defaults)]
+    #[tool]
     async fn measure(
         state: &DelegatedState,
         text: String,
@@ -850,9 +850,115 @@ mod tests {
                 "cancel" => Err(Error::Cancelled {
                     request_id: "1".to_owned(),
                 })?,
-                _ => Err(tmcp::ToolError::invalid_input("unknown end")),
+                _ => Err(tmcp::ToolError::new("unknown end")),
             }
         }
+    }
+
+    mod report {
+        /// An output that shares its name with a protocol type.
+        #[tmcp::tool_result]
+        pub struct Task {
+            /// The number of steps.
+            pub steps: u32,
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct ShapeServer;
+
+    #[mcp_server]
+    /// Server whose tools answer with every kind of result
+    impl ShapeServer {
+        #[tool(title = "Count steps")]
+        /// Count up to a limit
+        async fn count(&self, limit: Option<u32>, step: Option<u32>) -> ToolResult<report::Task> {
+            let steps = limit.unwrap_or(10) / step.unwrap_or(1);
+            Ok(report::Task { steps })
+        }
+
+        #[tool]
+        /// Start a task
+        async fn start(&self, params: EchoParams) -> ToolResult<Task> {
+            if params.message.is_empty() {
+                return Err(tmcp::ToolError::new("empty message"));
+            }
+            let task = serde_json::json!({
+                "taskId": params.message,
+                "status": "working",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "lastUpdatedAt": "2026-01-01T00:00:00Z",
+                "ttlMs": null
+            });
+            Ok(serde_json::from_value(task).map_err(Error::from)?)
+        }
+
+        #[tool]
+        /// Answer at once
+        async fn answer(&self) -> ToolResult<CallToolResponse> {
+            Ok(CallToolResult::new().with_text_content("now").into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_definition_describes_only_its_own_types() {
+        let ctx = TestServerContext::new();
+        let tools = ShapeServer.list_tools(ctx.ctx(), None).await.unwrap().tools;
+        let [answer, count, start] = tools.as_slice() else {
+            panic!("three tools: {tools:?}");
+        };
+        assert!(answer.output_schema.is_none());
+        assert!(start.output_schema.is_none());
+        let output = count.output_schema.as_ref().expect("an output schema");
+        assert!(output.0["properties"].get("steps").is_some(), "{output:?}");
+
+        assert_eq!(count.title.as_deref(), Some("Count steps"));
+        assert!(count.annotations.is_none());
+        assert_eq!(count.input_schema.title(), Some("count"));
+    }
+
+    #[tokio::test]
+    async fn a_tool_can_answer_with_a_task_or_a_tool_error() {
+        let ctx = TestServerContext::new();
+        let call = async |name: &str, arguments: Option<serde_json::Value>| {
+            let arguments = arguments.map(|value| tmcp::Arguments::from_struct(value).unwrap());
+            ShapeServer
+                .call_tool(ctx.ctx(), name.to_owned(), arguments)
+                .await
+                .unwrap()
+        };
+        let started = call("start", Some(serde_json::json!({"message": "t1"}))).await;
+        assert!(matches!(started, CallToolResponse::Task(task) if task.task_id == "t1"));
+        let answered = call("answer", None).await.into_result().expect("a result");
+        assert_eq!(answered.text(), Some("now"));
+
+        // A refusal says why as text only: the output schema of the tool does
+        // not describe errors.
+        for (arguments, message) in [
+            (Some(serde_json::json!({"message": ""})), "empty message"),
+            (None, "missing field `message`"),
+        ] {
+            let refused = call("start", arguments)
+                .await
+                .into_result()
+                .expect("a result");
+            assert!(refused.is_error());
+            assert_eq!(refused.text(), Some(message));
+            assert_eq!(refused.structured_content, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn absent_arguments_are_an_empty_object() {
+        let ctx = TestServerContext::new();
+        let result = ShapeServer
+            .call_tool(ctx.ctx(), "count".to_owned(), None)
+            .await
+            .unwrap()
+            .into_result()
+            .expect("a result");
+        assert_eq!(result.is_error, None);
+        assert_eq!(result.structured_content.unwrap()["steps"], 10);
     }
 
     #[tokio::test]
