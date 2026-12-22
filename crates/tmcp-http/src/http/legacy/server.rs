@@ -2,20 +2,23 @@
 //!
 //! An `initialize` POST opens a session. The session has its own handler and
 //! its own connection loop, so its state is isolated from other clients:
-//! - A POSTed request waits for its JSON-RPC response, which answers the POST
-//!   as `application/json`.
-//! - The notifications and requests of the server go to the standing GET SSE
-//!   stream when one is open. The session retains recent events, and replays
-//!   them after the `Last-Event-ID` of a client that reconnects.
+//! - A POSTed request has a stream of its own, which takes the progress, the
+//!   log messages, and the asks of its handler, and ends with its response. A
+//!   response that comes first answers the POST as `application/json`.
+//! - The messages that belong to no request go to the standing GET stream, and
+//!   wait for it when none is open.
+//! - The session retains the recent events of its streams. A GET with a
+//!   `Last-Event-ID` resumes the stream of that event.
 //! - A POSTed notification or response goes to the connection loop, and gets
 //!   `202 Accepted`.
 //! - A DELETE ends the session.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
+    convert::Infallible,
     pin::Pin,
     result::Result as StdResult,
-    sync::{self, Arc},
+    sync::{self, Arc, MutexGuard},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -23,30 +26,31 @@ use std::{
 use async_trait::async_trait;
 use axum::{
     Json,
+    body::{Body, Bytes},
     http::{HeaderMap, StatusCode, header, request::Parts},
-    response::{
-        IntoResponse, Response,
-        sse::{Event, KeepAlive, Sse},
-    },
+    response::{IntoResponse, Response, sse::Event},
 };
 use dashmap::DashMap;
-use futures::{Sink, SinkExt, Stream, StreamExt, channel::mpsc, future::join_all};
+use futures::{Sink, SinkExt, Stream, StreamExt, channel::mpsc, future::join_all, stream};
 use tmcp::{
     Error, Result, Server, ServerHandle,
     schema::{
         JSONRPCMessage, JSONRPCRequest, JSONRPCResponse, ProtocolVersion, RequestId,
         ServerNotification,
     },
-    transport::{IncomingMessage, Transport, TransportStream},
+    transport::{IncomingMessage, RequestStream, Transport, TransportStream, error_response},
 };
-use tokio::{sync::oneshot, time::interval};
+use tokio::time::{interval, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error};
 use uuid::Uuid;
 
 use crate::{
     auth::server::AuthInfo,
-    http::headers::{PROTOCOL_VERSION, SESSION_ID, cancelled_request},
+    http::{
+        headers::{PROTOCOL_VERSION, SESSION_ID, cancelled_request},
+        modern::{RESPONSE_GRACE, event as sse_event, sse_response},
+    },
 };
 
 /// Session inactivity timeout (1 hour).
@@ -61,7 +65,8 @@ const MAX_SESSIONS: usize = 1024;
 /// Messages queued towards a session's connection loop before POSTs wait.
 const SESSION_INCOMING_BUFFER: usize = 64;
 
-/// Events retained per session for `Last-Event-ID` replay.
+/// Events retained per session, for all its streams, for `Last-Event-ID`
+/// replay.
 const SSE_REPLAY_CAPACITY: usize = 256;
 
 /// Events queued on a live SSE stream before it is considered stalled and
@@ -84,6 +89,8 @@ pub struct LegacySessions {
     server: Server,
     /// Fires when the server stops: it then opens no session.
     shutdown: CancellationToken,
+    /// How often a silent SSE stream sends a keep-alive.
+    keep_alive: Duration,
 }
 
 /// A session and the connection loop that serves it. Dropping it stops the
@@ -156,11 +163,12 @@ impl HttpSession {
 impl LegacySessions {
     /// Create the sessions of `server`, which end when `shutdown` fires and
     /// [`Self::shutdown`] runs.
-    pub fn new(server: Server, shutdown: CancellationToken) -> Self {
+    pub fn new(server: Server, shutdown: CancellationToken, keep_alive: Duration) -> Self {
         let sessions = Self {
             sessions: Arc::new(DashMap::new()),
             server,
             shutdown,
+            keep_alive,
         };
         let expiring = sessions.clone();
         tokio::spawn(async move {
@@ -177,8 +185,8 @@ impl LegacySessions {
         sessions
     }
 
-    /// End the sessions without recent activity. A live SSE stream keeps its
-    /// session.
+    /// End the sessions without recent activity. A stream that a client reads
+    /// keeps its session.
     fn remove_inactive(&self) {
         self.sessions.retain(|id, open| {
             let last_activity = *open
@@ -186,8 +194,7 @@ impl LegacySessions {
                 .last_activity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let keep =
-                last_activity.elapsed() <= SESSION_TIMEOUT || open.session.routes.stream_alive();
+            let keep = last_activity.elapsed() <= SESSION_TIMEOUT || open.session.routes.is_read();
             if !keep {
                 debug!("Removing expired session: {id}");
                 open.session.routes.close();
@@ -263,12 +270,12 @@ impl LegacySessions {
             Err(refusal) => return *refusal,
         };
         let request_id = match &message {
-            JSONRPCMessage::Request(request) => &request.id,
+            JSONRPCMessage::Request(request) => request.id.clone(),
             JSONRPCMessage::Notification(notification) => {
                 // A cancellation releases the POST waiting on the cancelled
                 // request: the connection loop suppresses the response.
                 if let Some(request_id) = cancelled_request(notification) {
-                    session.routes.pending.remove(&request_id);
+                    session.routes.cancel(&request_id);
                 }
                 session.forward(message, parts.extensions).await;
                 return StatusCode::ACCEPTED.into_response();
@@ -279,18 +286,63 @@ impl LegacySessions {
             }
         };
 
-        let response = session.routes.wait_for(request_id.clone());
-        if !session.forward(message, parts.extensions).await {
+        let Some((stream, mut events)) = session.routes.open(request_id.clone()) else {
+            let error = Error::InvalidRequest("a request with this ID is in progress".to_owned());
+            let refusal = JSONRPCMessage::Response(error_response(request_id, error));
+            return (StatusCode::BAD_REQUEST, Json(refusal)).into_response();
+        };
+        let mut extensions = parts.extensions;
+        let routes = session.routes.clone();
+        extensions.insert(RequestStream::new(move |message| {
+            routes.send(stream, message);
+        }));
+        if !session.forward(message, extensions).await {
             self.remove(&id);
         }
-        match response.await {
-            Ok(response) => Json(response).into_response(),
-            Err(_) if self.sessions.contains_key(&id) => {
+
+        // A client of 2025-11-25 expects that a silent stream opens with an
+        // event ID and no data.
+        let first = if session.protocol_version == ProtocolVersion::V2025_11_25 {
+            match timeout(RESPONSE_GRACE, events.next()).await {
+                Ok(first) => first,
+                Err(_) => match session.routes.prime(stream) {
+                    Some(id) => return self.primed_stream(&id, events),
+                    None => events.next().await,
+                },
+            }
+        } else {
+            events.next().await
+        };
+        match first {
+            Some(StreamEvent {
+                message: response @ JSONRPCMessage::Response(_),
+                ..
+            }) => Json(response).into_response(),
+            Some(first) => self.stream(stream::iter([first]).chain(events)),
+            None if self.sessions.contains_key(&id) => {
                 // The client cancelled the request.
                 StatusCode::ACCEPTED.into_response()
             }
-            Err(_) => (StatusCode::NOT_FOUND, "Session terminated").into_response(),
+            None => (StatusCode::NOT_FOUND, "Session terminated").into_response(),
         }
+    }
+
+    /// Return the SSE response that carries `events`.
+    fn stream(&self, events: impl Stream<Item = StreamEvent> + Send + 'static) -> Response {
+        let events = events.map(|event| Ok::<_, Infallible>(event.encode()));
+        sse_response(events, self.keep_alive)
+    }
+
+    /// Return the SSE response that opens with the event `id` without data,
+    /// which [`Event`] cannot write, and goes on with `events`.
+    fn primed_stream(
+        &self,
+        id: &str,
+        events: impl Stream<Item = StreamEvent> + Send + 'static,
+    ) -> Response {
+        let opening = Ok(Bytes::from(format!("id: {id}\ndata: \n\n")));
+        self.stream(events)
+            .map(|body| Body::from_stream(stream::iter([opening]).chain(body.into_data_stream())))
     }
 
     /// Open a session for an initialize request. A request that fails, or
@@ -303,7 +355,9 @@ impl LegacySessions {
         let id = Uuid::new_v4().to_string();
         let (mut incoming_tx, incoming_rx) = mpsc::channel(SESSION_INCOMING_BUFFER);
         let routes = SessionRoutes::default();
-        let response = routes.wait_for(request.id.clone());
+        let Some((_, mut events)) = routes.open(request.id.clone()) else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
         let transport = SessionTransport {
             incoming_rx: Some(incoming_rx),
             routes: routes.clone(),
@@ -325,9 +379,9 @@ impl LegacySessions {
             extensions,
         };
         incoming_tx.send(initialize).await.ok();
-        let response = match self.shutdown.run_until_cancelled(response).await {
-            Some(Ok(response)) => response,
-            Some(Err(_)) => {
+        let response = match self.shutdown.run_until_cancelled(events.next()).await {
+            Some(Some(event)) => event.message,
+            Some(None) => {
                 return (StatusCode::INTERNAL_SERVER_ERROR, "No response from server")
                     .into_response();
             }
@@ -359,10 +413,8 @@ impl LegacySessions {
         (headers, Json(response)).into_response()
     }
 
-    /// Open the standing SSE stream of a session.
-    ///
-    /// A reconnecting client replaces its previous stream, and receives the
-    /// retained events after its `Last-Event-ID`.
+    /// Open the standing SSE stream of a session, or resume the stream of the
+    /// `Last-Event-ID`, with the retained events after it.
     pub fn get(&self, parts: &Parts) -> Response {
         if !accepts_event_stream(&parts.headers) {
             return (
@@ -375,21 +427,15 @@ impl LegacySessions {
             Ok(session) => session,
             Err(refusal) => return *refusal,
         };
-        let last_event_id = parts
+        let last = parts
             .headers
             .get("Last-Event-ID")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok());
-        let stream = session
-            .routes
-            .attach_stream(last_event_id)
-            .map(|(id, message)| {
-                let data = serde_json::to_string(&message).expect("serialize JSON-RPC message");
-                Ok::<_, Error>(Event::default().id(id.to_string()).data(data))
-            });
-        Sse::new(stream)
-            .keep_alive(KeepAlive::default())
-            .into_response()
+            .and_then(|id| id.to_str().ok())
+            .and_then(parse_event_id);
+        match session.routes.attach(last) {
+            Some(events) => self.stream(events),
+            None => *refuse(StatusCode::BAD_REQUEST, "No events after Last-Event-ID"),
+        }
     }
 
     /// End a session at the request of its client.
@@ -426,107 +472,254 @@ fn negotiated_version(message: &JSONRPCMessage) -> Option<ProtocolVersion> {
     Some(version.into())
 }
 
-/// Routes outbound messages from a session's connection loop to the HTTP
-/// request waiting for them, or to the standing SSE stream.
+/// The number of the standing stream of a session.
+const STANDING: u64 = 0;
+
+/// Routes the messages of a session to its SSE streams: one for each POSTed
+/// request, and the standing stream of the GET.
 #[derive(Clone, Default)]
-struct SessionRoutes {
-    /// Pending request responses keyed by JSON-RPC request id.
-    pending: Arc<DashMap<RequestId, oneshot::Sender<JSONRPCMessage>>>,
-    /// Standing SSE stream state: live sender, event ids, and replay buffer.
-    stream: Arc<sync::Mutex<StreamState>>,
+struct SessionRoutes(Arc<sync::Mutex<RouteState>>);
+
+/// The streams of one session.
+struct RouteState {
+    /// The streams that can still get messages, by number: the standing one,
+    /// and one for each request without a response.
+    streams: HashMap<u64, OpenStream>,
+    /// The number of the newest stream.
+    last_stream: u64,
+    /// The number of the newest event of any stream.
+    last_event: u64,
+    /// The recent events of all streams, for a client that resumes one.
+    recent: VecDeque<StreamEvent>,
 }
 
-/// SSE stream state for one session.
+/// A stream that can still get messages, with or without a client that reads
+/// it.
 #[derive(Default)]
-struct StreamState {
-    /// Live stream sender, when a GET stream is open.
-    tx: Option<mpsc::Sender<(u64, JSONRPCMessage)>>,
-    /// Id assigned to the most recent event.
-    last_id: u64,
-    /// Recent events retained for `Last-Event-ID` replay.
-    replay: VecDeque<(u64, JSONRPCMessage)>,
+struct OpenStream {
+    /// The request that the stream answers. The standing stream has none.
+    request: Option<RequestId>,
+    /// The response that carries the stream now.
+    tx: Option<mpsc::Sender<StreamEvent>>,
+    /// The number of the last event that a response took, or 0.
+    sent: u64,
+}
+
+/// One event of a stream.
+#[derive(Clone)]
+struct StreamEvent {
+    /// The stream.
+    stream: u64,
+    /// The number of the event in its session.
+    number: u64,
+    /// The message.
+    message: JSONRPCMessage,
+}
+
+impl StreamEvent {
+    /// Return the event in its SSE form. Its ID names the stream too, so that
+    /// a `Last-Event-ID` finds it.
+    fn encode(&self) -> Event {
+        sse_event(&self.message).id(event_id(self.stream, self.number))
+    }
+}
+
+/// Return the ID of the event `number` in the stream `stream`.
+fn event_id(stream: u64, number: u64) -> String {
+    format!("{stream}-{number}")
+}
+
+/// Parse the ID of an event into the numbers of its stream and itself.
+fn parse_event_id(id: &str) -> Option<(u64, u64)> {
+    let (stream, number) = id.split_once('-')?;
+    Some((stream.parse().ok()?, number.parse().ok()?))
+}
+
+impl OpenStream {
+    /// Send an event to the client that reads the stream.
+    ///
+    /// A client that is gone or too slow loses its connection. It resumes
+    /// the stream after the last event that it got.
+    fn send(&mut self, event: StreamEvent) {
+        let number = event.number;
+        if let Some(tx) = &mut self.tx
+            && tx.try_send(event).is_ok()
+        {
+            self.sent = number;
+        } else {
+            self.tx = None;
+        }
+    }
+}
+
+impl Default for RouteState {
+    fn default() -> Self {
+        Self {
+            streams: HashMap::from([(STANDING, OpenStream::default())]),
+            last_stream: STANDING,
+            last_event: 0,
+            recent: VecDeque::new(),
+        }
+    }
+}
+
+impl RouteState {
+    /// Add an event to an open stream.
+    fn push(&mut self, number: u64, message: JSONRPCMessage) {
+        let Some(stream) = self.streams.get_mut(&number) else {
+            return;
+        };
+        self.last_event += 1;
+        // A response that comes first is the JSON body of its POST, which no
+        // client can resume.
+        let json = stream.sent == 0 && matches!(message, JSONRPCMessage::Response(_));
+        let event = StreamEvent {
+            stream: number,
+            number: self.last_event,
+            message,
+        };
+        if !json {
+            self.recent.push_back(event.clone());
+            if self.recent.len() > SSE_REPLAY_CAPACITY {
+                self.recent.pop_front();
+            }
+        }
+        stream.send(event);
+    }
+
+    /// Return the number of the stream that answers the request `id`.
+    fn stream_of(&self, id: &RequestId) -> Option<u64> {
+        self.streams
+            .iter()
+            .find(|(_, stream)| stream.request.as_ref() == Some(id))
+            .map(|(number, _)| *number)
+    }
 }
 
 impl SessionRoutes {
-    /// Return the response that will answer the request `id`. It fails when
-    /// the client cancels the request or the session ends.
-    fn wait_for(&self, id: RequestId) -> oneshot::Receiver<JSONRPCMessage> {
-        let (tx, rx) = oneshot::channel();
-        self.pending.insert(id, tx);
-        rx
+    /// Lock the streams.
+    fn lock(&self) -> MutexGuard<'_, RouteState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// End every waiting request and the standing stream.
-    fn close(&self) {
-        self.pending.clear();
-        self.stream.lock().unwrap_or_else(|e| e.into_inner()).tx = None;
-    }
-
-    /// Deliver one outbound message from the connection loop.
-    fn deliver(&self, message: JSONRPCMessage) {
-        if let JSONRPCMessage::Response(response) = &message {
-            let id = match response {
-                JSONRPCResponse::Result(result) => Some(result.id.clone()),
-                JSONRPCResponse::Error(error) => error.id.clone(),
-            };
-            if let Some(id) = id
-                && let Some((_, tx)) = self.pending.remove(&id)
-            {
-                tx.send(message).ok();
-                return;
-            }
-        }
-        self.send_to_stream(message);
-    }
-
-    /// Record a message in the replay buffer and forward it to the standing
-    /// SSE stream, if one is open.
-    fn send_to_stream(&self, message: JSONRPCMessage) {
-        let mut state = self.stream.lock().unwrap_or_else(|e| e.into_inner());
-        state.last_id += 1;
-        let id = state.last_id;
-        state.replay.push_back((id, message.clone()));
-        if state.replay.len() > SSE_REPLAY_CAPACITY {
-            state.replay.pop_front();
-        }
-        if let Some(tx) = state.tx.as_mut()
-            && tx.try_send((id, message)).is_err()
-        {
-            // Stalled or disconnected consumer: drop the stream. The client
-            // reconnects and resumes from its Last-Event-ID via replay.
-            state.tx = None;
-        }
-    }
-
-    /// Install a new standing SSE stream, replacing any previous one, and
-    /// queue replayable events newer than `last_event_id`.
-    fn attach_stream(&self, last_event_id: Option<u64>) -> mpsc::Receiver<(u64, JSONRPCMessage)> {
-        let (mut tx, rx) = mpsc::channel(SSE_STREAM_CAPACITY);
-        let mut state = self.stream.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(last) = last_event_id {
-            for (id, message) in &state.replay {
-                if *id > last {
-                    tx.try_send((*id, message.clone())).ok();
-                }
-            }
-        }
-        state.tx = Some(tx);
-        rx
-    }
-
-    /// Whether a live SSE stream is currently attached.
+    /// Open the stream of the request `id`, and return its number and its
+    /// events, or `None` while another request has this ID.
     ///
-    /// Clears the stream slot if the consumer has gone away.
-    fn stream_alive(&self) -> bool {
-        let mut state = self.stream.lock().unwrap_or_else(|e| e.into_inner());
-        match state.tx.as_ref() {
-            Some(tx) if tx.is_closed() => {
-                state.tx = None;
-                false
-            }
-            Some(_) => true,
-            None => false,
+    /// The events end with the response, or without one when the client
+    /// cancels the request or the session ends.
+    fn open(&self, id: RequestId) -> Option<(u64, mpsc::Receiver<StreamEvent>)> {
+        let mut state = self.lock();
+        if state.stream_of(&id).is_some() {
+            return None;
         }
+        let (tx, events) = mpsc::channel(SSE_STREAM_CAPACITY);
+        state.last_stream += 1;
+        let number = state.last_stream;
+        state.streams.insert(
+            number,
+            OpenStream {
+                request: Some(id),
+                tx: Some(tx),
+                sent: 0,
+            },
+        );
+        Some((number, events))
+    }
+
+    /// Send a message that belongs to the request of the stream `number`. A
+    /// message after its response goes to the standing stream.
+    fn send(&self, number: u64, message: JSONRPCMessage) {
+        let mut state = self.lock();
+        let open = state.streams.contains_key(&number);
+        state.push(if open { number } else { STANDING }, message);
+    }
+
+    /// Return the ID of an event that opens a silent stream, or `None` for a
+    /// stream that has ended or has events. The client can resume the stream
+    /// after this event.
+    fn prime(&self, number: u64) -> Option<String> {
+        let mut state = self.lock();
+        let state = &mut *state;
+        let stream = state.streams.get_mut(&number)?;
+        if stream.sent != 0 {
+            return None;
+        }
+        state.last_event += 1;
+        stream.sent = state.last_event;
+        Some(event_id(number, stream.sent))
+    }
+
+    /// Deliver a message of the connection loop: a response to the stream of
+    /// its request, which it ends, and any other message to the standing
+    /// stream.
+    fn deliver(&self, message: JSONRPCMessage) {
+        let JSONRPCMessage::Response(response) = &message else {
+            return self.send(STANDING, message);
+        };
+        let id = match response {
+            JSONRPCResponse::Result(result) => Some(&result.id),
+            JSONRPCResponse::Error(error) => error.id.as_ref(),
+        };
+        let mut state = self.lock();
+        match id.and_then(|id| state.stream_of(id)) {
+            Some(number) => {
+                state.push(number, message);
+                state.streams.remove(&number);
+            }
+            None => debug!("Dropping the response of a request that nobody waits for"),
+        }
+    }
+
+    /// End the stream of a request that the client cancels.
+    fn cancel(&self, id: &RequestId) {
+        let mut state = self.lock();
+        if let Some(number) = state.stream_of(id) {
+            state.streams.remove(&number);
+        }
+    }
+
+    /// Return the events of a stream for a new GET, which replaces the
+    /// response that carried it: those after the event `last`, or for `None`
+    /// those of the standing stream that no client got.
+    ///
+    /// Returns `None` when the stream has ended and has no more events.
+    fn attach(&self, last: Option<(u64, u64)>) -> Option<mpsc::Receiver<StreamEvent>> {
+        let mut state = self.lock();
+        let state = &mut *state;
+        let number = last.map_or(STANDING, |(stream, _)| stream);
+        let mut ended = OpenStream::default();
+        let open = state.streams.get_mut(&number);
+        let is_open = open.is_some();
+        let stream = open.unwrap_or(&mut ended);
+        let after = last.map_or(stream.sent, |(_, event)| event);
+        let mut missed = state
+            .recent
+            .iter()
+            .filter(|event| event.stream == number && event.number > after)
+            .peekable();
+        if !is_open && missed.peek().is_none() {
+            return None;
+        }
+        let (tx, events) = mpsc::channel(SSE_STREAM_CAPACITY);
+        stream.tx = Some(tx);
+        for event in missed {
+            stream.send(event.clone());
+        }
+        Some(events)
+    }
+
+    /// Return whether a client reads a stream.
+    fn is_read(&self) -> bool {
+        let state = self.lock();
+        let mut open = state.streams.values().filter_map(|s| s.tx.as_ref());
+        open.any(|tx| !tx.is_closed())
+    }
+
+    /// End every stream.
+    fn close(&self) {
+        let mut state = self.lock();
+        state.streams.clear();
+        state.recent.clear();
     }
 }
 
@@ -609,95 +802,156 @@ impl Drop for SessionTransportStream {
 
 #[cfg(test)]
 mod tests {
-    use tmcp::schema::{
-        JSONRPC_VERSION, JSONRPCNotification, JSONRPCResult, JSONRPCResultResponse, Notification,
+    use std::future::pending;
+
+    use serde_json::{Value, json};
+    use tmcp::{
+        ServerCtx, ServerHandler,
+        schema::{ServerDescription, SupportedProtocolVersions},
     };
 
     use super::*;
 
+    /// Return the message in `value`.
+    fn message(value: Value) -> JSONRPCMessage {
+        serde_json::from_value(value).unwrap()
+    }
+
     fn notification(method: &str) -> JSONRPCMessage {
-        JSONRPCMessage::Notification(JSONRPCNotification {
-            jsonrpc: JSONRPC_VERSION.to_string(),
-            notification: Notification {
-                method: method.to_string(),
-                params: None,
-            },
-        })
+        message(json!({"jsonrpc": "2.0", "method": method}))
+    }
+
+    fn response(id: u64) -> JSONRPCMessage {
+        message(json!({"jsonrpc": "2.0", "id": id, "result": {}}))
+    }
+
+    /// Return the numbers of the events that wait in a stream, and whether
+    /// the stream has ended.
+    fn drain(events: &mut mpsc::Receiver<StreamEvent>) -> (Vec<u64>, bool) {
+        let mut numbers = Vec::new();
+        loop {
+            match events.try_recv() {
+                Ok(event) => numbers.push(event.number),
+                Err(error) => return (numbers, error.is_closed()),
+            }
+        }
     }
 
     #[test]
-    fn routes_deliver_response_to_pending_request() {
+    fn a_response_ends_the_stream_of_its_request() {
         let routes = SessionRoutes::default();
-        let (tx, mut rx) = oneshot::channel();
-        let id = RequestId::Number(7);
-        routes.pending.insert(id.clone(), tx);
+        let (first, mut first_events) = routes.open(RequestId::Number(7)).unwrap();
+        let (second, mut second_events) = routes.open(RequestId::Number(8)).unwrap();
+        assert!(routes.open(RequestId::Number(7)).is_none());
+        routes.send(first, notification("one"));
+        routes.send(second, notification("two"));
+        routes.deliver(response(7));
+        assert_eq!(drain(&mut first_events), (vec![1, 3], true));
+        assert_eq!(drain(&mut second_events), (vec![2], false));
 
-        let response = JSONRPCMessage::Response(JSONRPCResponse::Result(JSONRPCResultResponse {
-            jsonrpc: JSONRPC_VERSION.to_string(),
-            id,
-            result: JSONRPCResult {
-                _meta: None,
-                other: Default::default(),
-            },
-        }));
-        routes.deliver(response);
-
-        assert!(rx.try_recv().is_ok());
-        assert!(routes.pending.is_empty());
+        // A context that outlives its request uses the standing stream, and
+        // a second response has no place to go.
+        routes.send(first, notification("late"));
+        routes.deliver(response(7));
+        let mut standing = routes.attach(None).unwrap();
+        assert_eq!(drain(&mut standing), (vec![4], false));
     }
 
     #[test]
-    fn routes_send_notifications_to_stream_with_event_ids() {
+    fn a_json_response_leaves_nothing_to_resume() {
         let routes = SessionRoutes::default();
-        let mut rx = routes.attach_stream(None);
-
-        routes.deliver(notification("notifications/tools/list_changed"));
-        routes.deliver(notification("notifications/prompts/list_changed"));
-
-        let (id1, _) = rx.try_recv().unwrap();
-        let (id2, _) = rx.try_recv().unwrap();
-        assert_eq!(id1, 1);
-        assert_eq!(id2, 2);
+        let (_, mut events) = routes.open(RequestId::Number(7)).unwrap();
+        routes.deliver(response(7));
+        assert_eq!(drain(&mut events), (vec![1], true));
+        assert!(routes.lock().recent.is_empty());
     }
 
     #[test]
-    fn replay_resumes_from_last_event_id() {
-        let routes = SessionRoutes::default();
-
-        // Events delivered with no stream attached are retained for replay.
-        routes.deliver(notification("notifications/one"));
-        routes.deliver(notification("notifications/two"));
-        routes.deliver(notification("notifications/three"));
-
-        let mut rx = routes.attach_stream(Some(1));
-        let (id2, msg2) = rx.try_recv().unwrap();
-        let (id3, _) = rx.try_recv().unwrap();
-        assert_eq!(id2, 2);
-        assert_eq!(id3, 3);
-        let JSONRPCMessage::Notification(n) = msg2 else {
-            panic!("expected notification");
-        };
-        assert_eq!(n.notification.method, "notifications/two");
-    }
-
-    #[test]
-    fn replay_buffer_is_bounded() {
+    fn the_recent_events_are_bounded() {
         let routes = SessionRoutes::default();
         for _ in 0..(SSE_REPLAY_CAPACITY + 10) {
             routes.deliver(notification("notifications/n"));
         }
-        let state = routes.stream.lock().unwrap();
-        assert_eq!(state.replay.len(), SSE_REPLAY_CAPACITY);
+        assert_eq!(routes.lock().recent.len(), SSE_REPLAY_CAPACITY);
     }
 
     #[test]
-    fn stream_alive_clears_dropped_consumers() {
+    fn a_stalled_stream_closes_and_resumes() {
         let routes = SessionRoutes::default();
-        let rx = routes.attach_stream(None);
-        assert!(routes.stream_alive());
-        drop(rx);
-        assert!(!routes.stream_alive());
-        // The dead slot is cleared.
-        assert!(routes.stream.lock().unwrap().tx.is_none());
+        let mut events = routes.attach(None).unwrap();
+        while routes.is_read() {
+            routes.deliver(notification("notifications/n"));
+        }
+        let (numbers, ended) = drain(&mut events);
+        assert!(ended);
+        let last = *numbers.last().unwrap();
+        let mut events = routes.attach(Some((STANDING, last))).unwrap();
+        assert_eq!(drain(&mut events), (vec![last + 1], false));
+    }
+
+    #[test]
+    fn a_closed_response_reads_no_stream() {
+        let routes = SessionRoutes::default();
+        let events = routes.attach(None).unwrap();
+        assert!(routes.is_read());
+        drop(events);
+        assert!(!routes.is_read());
+    }
+
+    /// A server that never answers a custom request.
+    struct Quiet;
+
+    #[async_trait]
+    impl ServerHandler for Quiet {
+        async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("quiet"))
+        }
+
+        async fn custom_request(
+            &self,
+            _ctx: &ServerCtx,
+            _method: &str,
+            _params: Option<Value>,
+        ) -> Result<Value> {
+            pending().await
+        }
+    }
+
+    /// POST `value` with the session header `session`.
+    async fn post(sessions: &LegacySessions, session: &str, value: Value) -> Response {
+        let request = http::Request::post("/").header(SESSION_ID, session);
+        let (parts, ()) = request.body(()).unwrap().into_parts();
+        sessions.post(parts, message(value)).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_request_gets_a_stream_that_can_resume() {
+        let server =
+            Server::new(|| Quiet).with_protocol_versions(SupportedProtocolVersions::legacy_only());
+        let shutdown = CancellationToken::new();
+        let sessions = LegacySessions::new(server, shutdown, Duration::from_secs(15));
+        for (version, streams) in [("2025-11-25", true), ("2025-06-18", false)] {
+            let initialize = json!({
+                "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                "params": {
+                    "protocolVersion": version,
+                    "capabilities": {},
+                    "clientInfo": {"name": "raw", "version": "1"},
+                },
+            });
+            let response = post(&sessions, "", initialize).await;
+            let session = response.headers()[SESSION_ID].to_str().unwrap().to_owned();
+            let request = json!({"jsonrpc": "2.0", "id": 1, "method": "test/quiet"});
+            let response = post(&sessions, &session, request);
+            // Older clients do not expect an event without a message.
+            let Ok(response) = timeout(RESPONSE_GRACE * 2, response).await else {
+                assert!(!streams, "{version}");
+                continue;
+            };
+            assert!(streams, "{version}");
+            let first = response.into_body().into_data_stream().next().await;
+            let first = first.unwrap().unwrap();
+            assert_eq!(first, "id: 2-2\ndata: \n\n");
+        }
     }
 }

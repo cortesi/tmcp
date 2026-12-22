@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     Error, RequestContext, Result,
     jsonrpc::notification_message,
+    legacy::stream::RequestStream,
     schema::{JSONRPCMessage, ProgressToken, ServerNotification},
 };
 
@@ -25,6 +26,8 @@ pub enum Outlet {
     Channel(mpsc::Sender<ServerNotification>),
     /// The queue of the writer of a connection.
     Connection(mpsc::Sender<JSONRPCMessage>),
+    /// The stream of one legacy request.
+    Request(RequestStream),
 }
 
 impl Outlet {
@@ -35,6 +38,10 @@ impl Outlet {
             Self::Connection(queue) => queue
                 .try_send(notification_message(&notification))
                 .map_err(|e| send_error(&e)),
+            Self::Request(stream) => {
+                stream.send(notification_message(&notification));
+                Ok(())
+            }
         }
     }
 
@@ -46,6 +53,7 @@ impl Outlet {
                 .send(notification_message(&notification))
                 .await
                 .is_ok(),
+            Self::Request(_) => return self.try_send(notification),
         };
         if sent {
             Ok(())

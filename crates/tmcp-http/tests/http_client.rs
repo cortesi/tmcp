@@ -3,7 +3,15 @@
 
 #[cfg(test)]
 mod tests {
-    use std::{convert::Infallible, future::pending, sync::Arc, time::Duration};
+    use std::{
+        convert::Infallible,
+        future::pending,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
 
     use axum::{
         Json, Router,
@@ -11,7 +19,7 @@ mod tests {
         extract::State,
         http::{HeaderMap, StatusCode, header},
         response::{IntoResponse, Response},
-        routing::post,
+        routing,
     };
     use futures::{StreamExt, stream};
     use serde_json::{Value, json};
@@ -23,7 +31,7 @@ mod tests {
     use tokio::{
         net::TcpListener,
         sync::{Semaphore, mpsc},
-        time::timeout,
+        time::{Instant, timeout},
     };
 
     /// Longer than any prompt answer, and shorter than each timeout of the
@@ -59,7 +67,9 @@ mod tests {
             }
         }
         let script: Script = Arc::new(script);
-        let router = Router::new().route("/", post(handle)).with_state(script);
+        let router = Router::new()
+            .route("/", routing::post(handle))
+            .with_state(script);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("address"));
         tokio::spawn(async move { axum::serve(listener, router).await.expect("serve") });
@@ -455,7 +465,7 @@ mod tests {
         }
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("address"));
-        let router = Router::new().route("/", post(handle));
+        let router = Router::new().route("/", routing::post(handle));
         tokio::spawn(async move { axum::serve(listener, router).await.expect("serve") });
 
         let mut headers = HeaderMap::new();
@@ -465,5 +475,209 @@ mod tests {
             .connect_http_with_headers(&url, headers)
             .await
             .expect("connect");
+    }
+
+    /// An SSE response with `events`, which then closes.
+    fn closing_stream(events: &str) -> Response {
+        (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            events.to_owned(),
+        )
+            .into_response()
+    }
+
+    /// A GET that a scripted session received: its `Last-Event-ID`, and when.
+    type Get = (Option<String>, Instant);
+
+    /// Serve a legacy session: `post` answers each POST, and `get` each GET
+    /// from its `Last-Event-ID`. Returns the URL and the GETs.
+    async fn stub_session(
+        post: impl Fn(&Value) -> Response + Clone + Send + Sync + 'static,
+        get: impl Fn(Option<&str>) -> Response + Clone + Send + Sync + 'static,
+    ) -> (String, mpsc::UnboundedReceiver<Get>) {
+        let (seen, gets) = mpsc::unbounded_channel();
+        let handle_post = async move |Json(body): Json<Value>| {
+            let mut response = post(&body);
+            let id = "session".parse().expect("header");
+            response.headers_mut().insert("mcp-session-id", id);
+            response
+        };
+        let handle_get = async move |headers: HeaderMap| {
+            let last = headers
+                .get("last-event-id")
+                .map(|id| id.to_str().expect("an ID").to_owned());
+            seen.send((last.clone(), Instant::now())).ok();
+            get(last.as_deref())
+        };
+        let router = Router::new().route("/", routing::post(handle_post).get(handle_get));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        tokio::spawn(async move { axum::serve(listener, router).await.expect("serve") });
+        (url, gets)
+    }
+
+    /// The response of a handshake message.
+    fn handshake_response(body: &Value) -> Response {
+        match handshake(body) {
+            Reply::Now(response) | Reply::After(_, response) => response,
+        }
+    }
+
+    /// An SSE stream that stays open and says nothing.
+    fn idle_stream() -> Response {
+        let body = Body::from_stream(stream::pending::<Result<Bytes, Infallible>>());
+        ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+    }
+
+    /// Return the next GET of a scripted session.
+    async fn next_get(gets: &mut mpsc::UnboundedReceiver<Get>) -> Get {
+        timeout(PROMPT, gets.recv())
+            .await
+            .expect("a prompt GET")
+            .expect("the server runs")
+    }
+
+    #[tokio::test]
+    async fn a_legacy_response_stream_that_closes_early_resumes_after_its_retry_time() {
+        // The retry field comes with an event, or in a block of its own.
+        for opening in [
+            "id: a\nretry: 400\ndata: \n\n",
+            "id: a\ndata: \n\nretry: 400\n\n",
+        ] {
+            let closed = Arc::new(Mutex::new(Instant::now()));
+            let posted = Arc::clone(&closed);
+            let failed = Arc::new(AtomicBool::new(false));
+            let (url, mut gets) = stub_session(
+                move |body| match body["method"].as_str() {
+                    Some("tools/list") => {
+                        *posted.lock().unwrap() = Instant::now();
+                        closing_stream(opening)
+                    }
+                    _ => handshake_response(body),
+                },
+                move |last| match last {
+                    None => idle_stream(),
+                    // A server error can pass.
+                    Some("b") if !failed.swap(true, Ordering::SeqCst) => {
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    }
+                    Some("a") => closing_stream("id: b\nretry: 1\ndata: \n\n"),
+                    // The first request after `initialize`.
+                    Some(_) => closing_stream(
+                        "id: c\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"req-2\",\"result\":{\"tools\":[]}}\n\n",
+                    ),
+                },
+            )
+            .await;
+            let client = connect(&url, SupportedProtocolVersions::legacy_only())
+                .await
+                .expect("connect");
+            assert_eq!(next_get(&mut gets).await.0, None);
+            let request = client
+                .request::<ListToolsResult>(ClientRequest::list_tools(None))
+                .await
+                .expect("send");
+            assert_eq!(json!(request.id()), json!("req-2"));
+            timeout(PROMPT, request)
+                .await
+                .expect("a prompt response")
+                .expect("the resumed stream has the response");
+
+            let (last, resumed) = next_get(&mut gets).await;
+            assert_eq!(last.as_deref(), Some("a"));
+            let waited = resumed - *closed.lock().unwrap();
+            assert!(waited >= Duration::from_millis(400), "{waited:?}");
+            for _ in 0..2 {
+                assert_eq!(next_get(&mut gets).await.0.as_deref(), Some("b"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_stream_that_cannot_resume_fails_its_request() {
+        for (events, resumes) in [("data: \n\n", false), ("id: a\nretry: 1\ndata: \n\n", true)] {
+            let (url, mut gets) = stub_session(
+                move |body| match body["method"].as_str() {
+                    Some("tools/list") => closing_stream(events),
+                    _ => handshake_response(body),
+                },
+                |last| match last {
+                    None => idle_stream(),
+                    Some(_) => StatusCode::BAD_REQUEST.into_response(),
+                },
+            )
+            .await;
+            let client = connect(&url, SupportedProtocolVersions::legacy_only())
+                .await
+                .expect("connect");
+            next_get(&mut gets).await;
+            let error = timeout(PROMPT, client.list_tools(None))
+                .await
+                .expect("a prompt failure")
+                .expect_err("the response is lost");
+            assert!(matches!(error, Error::Transport(_)), "got {error:?}");
+            assert_eq!(gets.try_recv().is_ok(), resumes);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_get_stream_waits_for_its_own_retry_time_and_resumes_after_its_own_event() {
+        let (url, mut gets) = stub_session(
+            |body| match body["method"].as_str() {
+                Some("tools/list") => {
+                    let response =
+                        json!({"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}});
+                    closing_stream(&format!("id: post\ndata: {response}\n\n"))
+                }
+                _ => handshake_response(body),
+            },
+            |last| match last {
+                None => closing_stream("id: get\nretry: 600\ndata: \n\n"),
+                Some(_) => idle_stream(),
+            },
+        )
+        .await;
+        let client = connect(&url, SupportedProtocolVersions::legacy_only())
+            .await
+            .expect("connect");
+        let (_, first) = next_get(&mut gets).await;
+        client.list_tools(None).await.expect("list");
+        let (last, second) = next_get(&mut gets).await;
+        assert_eq!(last.as_deref(), Some("get"));
+        let waited = second - first;
+        assert!(waited >= Duration::from_millis(600), "{waited:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_legacy_request_closes_its_stream_and_tells_the_server() {
+        let (closed_tx, mut closed) = mpsc::unbounded_channel();
+        let (cancelled_tx, mut cancelled) = mpsc::unbounded_channel();
+        let (started_tx, mut started) = mpsc::unbounded_channel();
+        let url = stub(move |body| match body["method"].as_str() {
+            Some("tools/list") => {
+                started_tx.send(()).ok();
+                open_stream(&[], closed_tx.clone(), body["id"].clone()).into()
+            }
+            Some("notifications/cancelled") => {
+                cancelled_tx.send(body["params"]["requestId"].clone()).ok();
+                StatusCode::ACCEPTED.into()
+            }
+            _ => handshake(body),
+        })
+        .await;
+        let client = connect(&url, SupportedProtocolVersions::legacy_only())
+            .await
+            .expect("connect");
+        let request = client
+            .request::<ListToolsResult>(ClientRequest::list_tools(None))
+            .await
+            .expect("send");
+        let id = json!(request.id());
+        started.recv().await.expect("the request starts");
+        drop(request);
+        let notice = timeout(PROMPT, cancelled.recv()).await.expect("a notice");
+        assert_eq!(notice, Some(id.clone()));
+        let ended = timeout(PROMPT, closed.recv()).await.expect("a closed POST");
+        assert_eq!(ended, Some(id));
     }
 }

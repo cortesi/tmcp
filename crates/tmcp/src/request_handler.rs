@@ -27,6 +27,7 @@ use tokio::{
 use crate::{
     Error, Result,
     jsonrpc::request_params,
+    legacy::stream::{RequestStream, withdrawal},
     schema::{
         ClientCapabilities, ClientRequest, ErrorObject, HEADER_MISMATCH, INVALID_PARAMS,
         Implementation, InputRequiredResult, JSONRPC_VERSION, JSONRPCMessage, JSONRPCNotification,
@@ -115,7 +116,7 @@ struct Slot {
     /// The ID of the request.
     id: RequestId,
     /// Where to send the cancellation notice, or `None` when the request
-    /// needs none.
+    /// needs none. A handler with a stream sends the notice there.
     cancel: Option<CancelSender>,
 }
 
@@ -130,9 +131,12 @@ impl Slot {
         if inner.pending_requests.remove(&self.id).is_none() {
             return;
         }
-        if let Some(cancel) = self.cancel.take()
-            && cancel.send(self.id.clone()).is_err()
-        {
+        let Some(cancel) = self.cancel.take() else {
+            return;
+        };
+        if let Some(stream) = &self.handler.stream {
+            stream.send(withdrawal(self.id.clone()));
+        } else if cancel.send(self.id.clone()).is_err() {
             tracing::debug!(
                 "The connection closed before the cancellation of request {}",
                 self.id
@@ -304,6 +308,9 @@ impl<T> UnsentRequest<T> {
 pub struct RequestHandler {
     /// Shared mutable state for outbound requests and inbound responses.
     inner: Arc<RequestHandlerInner>,
+    /// The stream of the legacy request whose handler sends the requests, in
+    /// place of the transport.
+    stream: Option<RequestStream>,
 }
 
 /// Shared request-handler state stored behind [`RequestHandler`].
@@ -341,6 +348,15 @@ impl RequestHandler {
                 shutting_down: AtomicBool::new(false),
                 modern: StdMutex::new(None),
             }),
+            stream: None,
+        }
+    }
+
+    /// Return a handler with the same state whose requests go to `stream`.
+    pub(crate) fn through(&self, stream: RequestStream) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            stream: Some(stream),
         }
     }
 
@@ -505,6 +521,10 @@ impl RequestHandler {
     pub async fn send_message(&self, message: JSONRPCMessage) -> Result<()> {
         if self.inner.shutting_down.load(Ordering::Acquire) {
             return Err(Error::ConnectionClosed);
+        }
+        if let Some(stream) = &self.stream {
+            stream.send(message);
+            return Ok(());
         }
 
         // Lock the transport option

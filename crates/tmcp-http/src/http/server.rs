@@ -85,7 +85,7 @@ pub struct HttpConfig {
     pub cors: CorsPolicy,
     /// The `Host` names that the server accepts beside those of its address.
     pub allowed_hosts: Vec<String>,
-    /// How often a silent modern response stream sends a keep-alive.
+    /// How often a silent SSE stream sends a keep-alive.
     pub keep_alive: Duration,
 }
 
@@ -136,7 +136,7 @@ impl HttpServer {
             .then(|| ModernRequests::new(&server, config.keep_alive));
         let legacy = versions
             .supports_era(Era::Legacy)
-            .then(|| LegacySessions::new(server, shutdown.clone()));
+            .then(|| LegacySessions::new(server, shutdown.clone(), config.keep_alive));
         Self {
             versions,
             modern,

@@ -10,6 +10,8 @@
 pub(crate) mod client;
 /// The state of a legacy connection.
 pub(crate) mod session;
+/// The stream of one legacy request.
+pub(crate) mod stream;
 
 use serde::de::DeserializeOwned;
 

@@ -40,15 +40,15 @@ use crate::{
     Error, Result, ServerCtx, ServerHandler,
     context::{ClientPeer, InFlight},
     era::{self, RequestContext, Routed},
-    jsonrpc::{
-        jsonrpc_response_in, notification_message, parse_typed_notification, parse_typed_request,
+    jsonrpc::{jsonrpc_response_in, parse_typed_notification, parse_typed_request},
+    legacy::{
+        session,
+        stream::{RequestStream, withdrawal},
     },
-    legacy::session,
     request_handler::{CancelSender, RequestHandler},
     schema::{
         ClientNotification, ClientRequest, Era, JSONRPCMessage, JSONRPCNotification,
-        JSONRPCRequest, JSONRPCResponse, Request, RequestId, ServerNotification,
-        legacy::InitializeResult,
+        JSONRPCRequest, JSONRPCResponse, Request, RequestId, legacy::InitializeResult,
     },
     transport::{IncomingMessage, Transport, TransportStream},
 };
@@ -111,7 +111,7 @@ impl Core {
     async fn serve(
         self: Arc<Self>,
         request: JSONRPCRequest,
-        extensions: Extensions,
+        mut extensions: Extensions,
         cancel: CancellationToken,
         handshakes: Handshakes,
     ) {
@@ -121,10 +121,14 @@ impl Core {
             "Server handling request: {id:?} method: {}",
             request.request.method
         );
-        let ctx = self
+        let stream = extensions.remove::<RequestStream>();
+        let mut ctx = self
             .ctx
             .with_extensions(extensions)
             .for_request(id.clone(), cancel);
+        if let Some(stream) = stream {
+            ctx = ctx.with_request_stream(stream);
+        }
         let session = self.shared.legacy.session.get();
         let context = session.map(session::LegacySession::request_context);
         let response = match era::route(&request, context, &self.shared.versions) {
@@ -332,11 +336,7 @@ async fn write(
                 while let Ok(message) = queue.try_recv() {
                     sink.feed(message).await?;
                 }
-                let notice = ServerNotification::cancelled(
-                    Some(id),
-                    Some("the server stopped waiting for the response".to_owned()),
-                );
-                sink.send(notification_message(&notice)).await?;
+                sink.send(withdrawal(id)).await?;
             }
             Some(message) = queue.recv() => sink.send(message).await?,
             () = finish.cancelled() => break,
