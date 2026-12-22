@@ -75,6 +75,27 @@ fn advertises(capabilities: &ServerCapabilities, method: &str) -> bool {
     }
 }
 
+/// Refuse a request for a feature that the server does not advertise. The
+/// capabilities can change, so only the current ones refuse it, not those that
+/// are `known` from before.
+async fn check_advertised<H: ServerHandler + ?Sized>(
+    handler: &H,
+    ctx: &ServerCtx,
+    known: Option<&ServerCapabilities>,
+    method: &str,
+) -> Result<()> {
+    if known.is_some_and(|known| advertises(known, method)) {
+        return Ok(());
+    }
+    match describe(handler, ctx).await {
+        Ok(current) if !advertises(&current.capabilities, method) => {
+            debug!("Refused {method}: `describe` does not declare its capability");
+            Err(Error::MethodNotFound(method.to_owned()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The state that the requests of one connection, endpoint, or host share.
 pub struct Shared {
     /// The protocol versions of the server.
@@ -301,16 +322,7 @@ pub async fn dispatch<H: ServerHandler + ?Sized>(
         if !capabilities.is_some_and(|known| known.logging.is_some()) {
             ctx.without_logs();
         }
-        // The capabilities can change, so only the current ones can refuse a
-        // request.
-        if !capabilities.is_some_and(|known| advertises(known, &method))
-            && describe(handler, &ctx)
-                .await
-                .is_ok_and(|current| !advertises(&current.capabilities, &method))
-        {
-            debug!("Refused {method}: `describe` does not declare its capability");
-            return Err(Error::MethodNotFound(method));
-        }
+        check_advertised(handler, &ctx, capabilities, &method).await?;
         described.server_info.as_ref()
     } else {
         None
