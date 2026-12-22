@@ -17,15 +17,17 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 
 use super::{
-    dispatch::{Shared, describe, require_tasks_extension},
+    dispatch::{Shared, require_tasks_extension},
     scope::Outlet,
 };
 use crate::{
     Error, Result, ServerCtx, ServerHandler,
+    connection::describe,
     schema::{
         RequestId, ServerCapabilities, ServerNotification, SubscriptionFilter, TASKS_EXTENSION,
         subscription_meta,
     },
+    tasks::Follower,
 };
 
 /// The most updates of different resources that wait in one queue. Past it, an
@@ -296,6 +298,7 @@ pub async fn listen<H: ServerHandler + ?Sized>(
         }
         accepted.task_ids = Some(known).filter(|ids| !ids.is_empty());
     }
+    let task_ids = accepted.task_ids.clone();
     let follows_resources = accepted.resource_subscriptions.is_some();
     let subscription = if follows_resources {
         let mut reported = shared.reported.lock().await;
@@ -305,6 +308,13 @@ pub async fn listen<H: ServerHandler + ?Sized>(
     } else {
         shared.hub.open(id.clone(), accepted)
     };
+    // The store sends the changes of a task to the subscription for as long as
+    // `follower` lives.
+    let entry = Arc::clone(&subscription.entry);
+    let follower: Follower = Arc::new(move |change| entry.push(change));
+    if let (Some(store), Some(ids)) = (handler.tasks(), &task_ids) {
+        store.follow(ctx, ids, &follower);
+    }
     let outlet = &ctx.scope.outlet;
     let sent = async {
         loop {

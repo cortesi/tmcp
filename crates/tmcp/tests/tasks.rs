@@ -3,22 +3,28 @@
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        collections::HashMap,
+        future::pending,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     use async_trait::async_trait;
-    use serde_json::{Value, json};
+    use serde_json::json;
     use tmcp::{
         Arguments, Client, ClientCtx, ClientHandler, Error, Result, Server, ServerCtx,
-        ServerHandle, ServerHandler, TaskStore,
+        ServerHandle, ServerHandler, TaskStore, delegate_server_handler, inspect_server,
+        mcp_server,
         schema::{
             CallToolResponse, CallToolResult, ClientCapabilities, ElicitRequestParams,
-            ElicitResult, ElicitSchema, ElicitValue, Era, InputRequest, InputRequests,
-            InputResponses, ServerDescription, ServerNotification, SubscriptionFilter,
-            SupportedProtocolVersions, TASKS_EXTENSION, Task, TaskState, TaskStatus,
+            ElicitResult, ElicitSchema, ElicitValue, Era, InputResponses, ServerDescription,
+            ServerNotification, SubscriptionFilter, SupportedProtocolVersions, TASKS_EXTENSION,
+            Task, TaskState, TaskStatus,
         },
         testutils::make_duplex_pair,
     };
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, oneshot};
 
     /// A server whose tools run as tasks.
     struct TaskServer {
@@ -31,9 +37,7 @@ mod tests {
     #[async_trait]
     impl ServerHandler for TaskServer {
         async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
-            Ok(ServerDescription::new("task-server")
-                .with_tools()
-                .with_tasks())
+            Ok(ServerDescription::new("task-server").with_tools())
         }
 
         async fn call_tool(
@@ -49,14 +53,8 @@ mod tests {
                 )),
                 "greet" => {
                     let task = self.tasks.spawn(ctx, |task| async move {
-                        let mut requests = InputRequests::default();
-                        requests.insert("name", InputRequest::Elicit(Box::new(form())));
-                        let answers = task.ask(requests).await?;
-                        let name = answers
-                            .elicit("name")
-                            .and_then(|answer| answer.ok())
-                            .and_then(|answer| answer.content)
-                            .and_then(|content| content.get("name").cloned());
+                        let answer = task.elicit(form()).await?;
+                        let name = answer.content.and_then(|mut form| form.remove("name"));
                         let Some(ElicitValue::String(name)) = name else {
                             return Err(Error::InvalidParams("no name".to_owned()));
                         };
@@ -68,48 +66,36 @@ mod tests {
                     let started = self.started.clone();
                     let task = self.tasks.spawn(ctx, |task| async move {
                         started.send(task.id().to_owned()).ok();
-                        task.cancelled().await;
-                        Ok(CallToolResult::new())
+                        pending().await
                     })?;
                     Ok(CallToolResponse::Task(task))
                 }
                 "fail" => {
-                    let task = self.tasks.spawn(ctx, |_task| async move {
-                        Err::<CallToolResult, _>(Error::InvalidParams("bad input".to_owned()))
+                    let task = self.tasks.spawn(ctx, |_task| async {
+                        Err(Error::ToolNotFound("the tool is gone".to_owned()))
                     })?;
                     Ok(CallToolResponse::Task(task))
                 }
+                // The same body, directly or as a task.
+                "refuse" => {
+                    let refuse = async || Err(Error::InvalidParams("bad input".to_owned()));
+                    if ctx.accepts_tasks() {
+                        Ok(self.tasks.spawn(ctx, move |_task| refuse())?.into())
+                    } else {
+                        refuse().await.map(CallToolResult::into)
+                    }
+                }
                 // A task that the store never made, for any request.
-                "rogue" => Ok(CallToolResponse::Task(Task {
-                    task_id: "rogue".to_owned(),
-                    state: TaskState::Working,
-                    status_message: None,
-                    created_at: "2026-01-01T00:00:00Z".to_owned(),
-                    last_updated_at: "2026-01-01T00:00:00Z".to_owned(),
-                    ttl_ms: None,
-                    poll_interval_ms: None,
-                    _meta: None,
-                    _extra: Default::default(),
-                })),
+                "rogue" => {
+                    let now = "2026-01-01T00:00:00Z";
+                    Ok(Task::new("rogue", TaskState::Working, now, now).into())
+                }
                 _ => Err(Error::ToolNotFound(name)),
             }
         }
 
-        async fn get_task(&self, ctx: &ServerCtx, task_id: String) -> Result<Task> {
-            self.tasks.get(ctx, &task_id)
-        }
-
-        async fn update_task(
-            &self,
-            ctx: &ServerCtx,
-            task_id: String,
-            input_responses: InputResponses,
-        ) -> Result<()> {
-            self.tasks.update(ctx, &task_id, input_responses)
-        }
-
-        async fn cancel_task(&self, ctx: &ServerCtx, task_id: String) -> Result<()> {
-            self.tasks.cancel(ctx, &task_id)
+        fn tasks(&self) -> Option<&TaskStore> {
+            Some(&self.tasks)
         }
     }
 
@@ -204,7 +190,41 @@ mod tests {
         let (client, _server, _started) =
             connect(SupportedProtocolVersions::default(), accepting()).await;
         let error = client.call_tool("fail", json!({})).await.unwrap_err();
-        assert!(matches!(error, Error::InvalidParams(_)), "{error:?}");
+        assert!(
+            matches!(&error, Error::InvalidParams(message) if message.contains("is gone")),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_argument_is_the_same_tool_error_with_and_without_a_task() {
+        let mut results = Vec::new();
+        for capabilities in [accepting(), ClientCapabilities::default()] {
+            let (client, _server, _started) =
+                connect(SupportedProtocolVersions::default(), capabilities).await;
+            let result = client.call_tool("refuse", json!({})).await.expect("call");
+            assert!(result.is_error());
+            results.push(result);
+        }
+        assert_eq!(results[0].text(), results[1].text());
+        assert_eq!(results[0].structured_content, results[1].structured_content);
+    }
+
+    #[tokio::test]
+    async fn a_store_declares_the_extension_to_modern_clients() {
+        for (versions, declared) in [
+            (SupportedProtocolVersions::default(), true),
+            (SupportedProtocolVersions::legacy_only(), false),
+        ] {
+            let (client, _server, _started) = connect(versions, accepting()).await;
+            let capabilities = &client.server().expect("connected").capabilities;
+            assert_eq!(capabilities.supports_extension(TASKS_EXTENSION), declared);
+        }
+        let (started, _) = mpsc::unbounded_channel();
+        let tasks = TaskStore::new();
+        let api = inspect_server(&TaskServer { tasks, started }).await;
+        let capabilities = api.expect("inspect").server.capabilities;
+        assert!(capabilities.supports_extension(TASKS_EXTENSION));
     }
 
     #[tokio::test]
@@ -312,7 +332,250 @@ mod tests {
             connect(SupportedProtocolVersions::default(), accepting()).await;
         let error = client.get_task("unknown").await.unwrap_err();
         assert!(matches!(error, Error::InvalidParams(_)), "{error:?}");
-        let value: Value = serde_json::to_value(TaskStatus::InputRequired).unwrap();
-        assert_eq!(value, "input_required");
+    }
+
+    /// The state of a server that the macro generates.
+    struct MacroState {
+        /// The tasks of the server.
+        tasks: TaskStore,
+    }
+
+    /// A server that names its store as a field.
+    struct FieldServer {
+        /// The tasks of the server.
+        tasks: TaskStore,
+    }
+
+    #[mcp_server(tasks = tasks)]
+    impl FieldServer {
+        #[tool]
+        async fn work(&self, ctx: &ServerCtx) -> Result<Task> {
+            self.tasks.spawn(ctx, |_task| async {
+                Ok(CallToolResult::new().with_text_content("field"))
+            })
+        }
+    }
+
+    /// A server that names its store with an expression.
+    struct ExpressionServer {
+        /// The shared state of the server.
+        state: Arc<MacroState>,
+    }
+
+    #[mcp_server(tasks = self.state.tasks)]
+    impl ExpressionServer {
+        #[tool]
+        async fn work(&self, ctx: &ServerCtx) -> Result<Task> {
+            self.state.tasks.spawn(ctx, |_task| async {
+                Ok(CallToolResult::new().with_text_content("expression"))
+            })
+        }
+    }
+
+    /// Connect a client that accepts tasks to a server with `handler`.
+    async fn connect_to<H: ServerHandler + 'static>(
+        handler: impl Fn() -> H + Send + Sync + 'static,
+    ) -> (Client<Answering>, ServerHandle) {
+        let (server_reader, server_writer, client_reader, client_writer) = make_duplex_pair();
+        let server = ServerHandle::from_stream(Server::new(handler), server_reader, server_writer)
+            .await
+            .expect("start server");
+        let mut client = Client::new("task-client", "1.0.0")
+            .with_capabilities(accepting())
+            .with_handler(Answering);
+        client
+            .connect_stream(client_reader, client_writer)
+            .await
+            .expect("init");
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn the_macro_serves_tasks_from_the_store_that_it_names() {
+        let tasks = TaskStore::new().with_poll_interval(Duration::from_millis(10));
+        let state = Arc::new(MacroState {
+            tasks: tasks.clone(),
+        });
+        let field = connect_to(move || FieldServer {
+            tasks: tasks.clone(),
+        })
+        .await;
+        let expression = connect_to(move || ExpressionServer {
+            state: Arc::clone(&state),
+        })
+        .await;
+        for ((client, _server), text) in [(field, "field"), (expression, "expression")] {
+            let capabilities = &client.server().expect("connected").capabilities;
+            assert!(capabilities.supports_extension(TASKS_EXTENSION));
+            let result = client.call_tool("work", ()).await.expect("call");
+            assert_eq!(result.text(), Some(text));
+        }
+    }
+
+    /// One job of a [`JobServer`].
+    struct Job {
+        /// The state of the job.
+        task: Task,
+        /// Tells the work to stop, until it has been told.
+        cancel: Option<oneshot::Sender<()>>,
+    }
+
+    /// The jobs of a [`JobServer`], by task ID.
+    type Jobs = Arc<Mutex<HashMap<String, Job>>>;
+
+    /// A server that keeps its own jobs. The work of a job sees its
+    /// cancellation, and ends the job after its cleanup.
+    struct JobServer {
+        /// The jobs.
+        jobs: Jobs,
+        /// Lets the cleanup of a cancelled job finish.
+        cleanup: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+    }
+
+    #[mcp_server]
+    impl JobServer {
+        /// Apply `action` to the job of a task.
+        fn job<T>(&self, task_id: &str, action: impl FnOnce(&mut Job) -> T) -> Result<T> {
+            let mut jobs = self.jobs.lock().unwrap();
+            let job = jobs
+                .get_mut(task_id)
+                .ok_or_else(|| Error::InvalidParams(format!("unknown task {task_id}")))?;
+            Ok(action(job))
+        }
+
+        #[tool]
+        async fn start(&self, ctx: &ServerCtx) -> Result<CallToolResponse> {
+            if !ctx.accepts_tasks() {
+                return Ok(CallToolResult::new().with_text_content("at once").into());
+            }
+            let now = "2026-01-01T00:00:00Z";
+            let task = Task::new("job-1", TaskState::Working, now, now);
+            let (cancel, cancelled) = oneshot::channel();
+            self.jobs.lock().unwrap().insert(
+                task.task_id.clone(),
+                Job {
+                    task: task.clone(),
+                    cancel: Some(cancel),
+                },
+            );
+            let cleanup = self.cleanup.lock().unwrap().take().expect("one job");
+            let (jobs, ctx, id) = (Arc::clone(&self.jobs), ctx.clone(), task.task_id.clone());
+            tokio::spawn(async move {
+                cancelled.await.ok();
+                cleanup.await.ok();
+                let task = {
+                    let mut jobs = jobs.lock().unwrap();
+                    let job = jobs.get_mut(&id).expect("the job stays");
+                    let result = CallToolResult::new().with_text_content("cleaned up");
+                    job.task.state = TaskState::completed(result).expect("a result");
+                    job.task.clone()
+                };
+                ctx.notify(ServerNotification::task_status(task)).ok();
+            });
+            Ok(task.into())
+        }
+    }
+
+    /// Serves the jobs of a [`JobServer`] as tasks.
+    struct JobTasks(JobServer);
+
+    #[delegate_server_handler(self.0)]
+    #[async_trait]
+    impl ServerHandler for JobTasks {
+        async fn describe(&self, ctx: &ServerCtx) -> Result<ServerDescription> {
+            Ok(self.0.describe(ctx).await?.with_tasks())
+        }
+
+        async fn get_task(&self, _ctx: &ServerCtx, task_id: String) -> Result<Task> {
+            self.0.job(&task_id, |job| job.task.clone())
+        }
+
+        async fn update_task(
+            &self,
+            _ctx: &ServerCtx,
+            task_id: String,
+            _responses: InputResponses,
+        ) -> Result<()> {
+            self.0.job(&task_id, |_| ())
+        }
+
+        async fn cancel_task(&self, _ctx: &ServerCtx, task_id: String) -> Result<()> {
+            self.0.job(&task_id, |job| {
+                if let Some(cancel) = job.cancel.take() {
+                    cancel.send(()).ok();
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_with_its_own_jobs_cancels_them_cooperatively() {
+        let (finish_cleanup, cleanup) = oneshot::channel();
+        let cleanup = Arc::new(Mutex::new(Some(cleanup)));
+        let jobs = Jobs::default();
+        let (client, _server) = connect_to(move || {
+            JobTasks(JobServer {
+                jobs: Arc::clone(&jobs),
+                cleanup: Arc::clone(&cleanup),
+            })
+        })
+        .await;
+        let CallToolResponse::Task(created) =
+            client.call_tool_response("start", ()).await.expect("call")
+        else {
+            panic!("expected a task");
+        };
+        let id = created.task_id;
+        let mut subscription = client
+            .listen(SubscriptionFilter::default().with_task(id.clone()))
+            .await
+            .expect("listen");
+        client.cancel_task(&id).await.expect("cancel");
+        client
+            .update_task(&id, InputResponses::default())
+            .await
+            .expect("update");
+        let task = client.get_task(&id).await.expect("get");
+        assert_eq!(task.status(), TaskStatus::Working);
+
+        finish_cleanup.send(()).expect("the job waits");
+        let Some(ServerNotification::TaskStatus { params }) = subscription.next().await else {
+            panic!("expected a task status");
+        };
+        assert_eq!(params.status(), TaskStatus::Completed);
+        let result = client.await_task(&id).await.expect("await");
+        assert_eq!(result.text(), Some("cleaned up"));
+    }
+
+    #[tokio::test]
+    async fn a_reconnected_client_follows_its_task() {
+        let tasks = TaskStore::new().with_poll_interval(Duration::from_millis(10));
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let handler = move || TaskServer {
+            tasks: tasks.clone(),
+            started: started.clone(),
+        };
+        let (first, first_server) = connect_to(handler.clone()).await;
+        let CallToolResponse::Task(created) =
+            first.call_tool_response("wait", ()).await.expect("call")
+        else {
+            panic!("expected a task");
+        };
+        starts.recv().await.expect("the work started");
+        drop(first);
+        first_server.join().await.ok();
+
+        let (second, _server) = connect_to(handler).await;
+        let id = created.task_id;
+        let filter = SubscriptionFilter::default()
+            .with_task(id.clone())
+            .with_task("unknown");
+        let mut subscription = second.listen(filter).await.expect("listen");
+        assert_eq!(subscription.accepted().task_ids, Some(vec![id.clone()]));
+        second.cancel_task(&id).await.expect("cancel");
+        let Some(ServerNotification::TaskStatus { params }) = subscription.next().await else {
+            panic!("expected a task status");
+        };
+        assert_eq!(params.status(), TaskStatus::Cancelled);
     }
 }

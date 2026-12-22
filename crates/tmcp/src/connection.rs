@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde::Serialize;
 
 use crate::{
-    Error, Result, ToolError,
+    Error, Result, TaskStore, ToolError,
     context::{ClientCtx, ServerCtx},
     custom::CUSTOM_PAYLOAD_LIMIT,
     schema::{
@@ -12,6 +12,7 @@ use crate::{
         ElicitResult, GetPromptResult, ListPromptsResult, ListResourceTemplatesResult,
         ListResourcesResult, ListToolsResult, ReadResourceResult, ServerDescription, ServerRequest,
     },
+    tasks::unknown_task,
 };
 
 /// The most values that one completion result carries.
@@ -294,37 +295,67 @@ pub trait ServerHandler: Send + Sync {
         Err(Error::MethodNotFound("completion/complete".to_owned()))
     }
 
+    /// Return the store of the tasks that the tools of this server create.
+    ///
+    /// A server with a store declares the Tasks extension to modern clients,
+    /// and the store serves [`Self::get_task`], [`Self::update_task`], and
+    /// [`Self::cancel_task`].
+    ///
+    /// A server that keeps its tasks itself, for example in a job queue,
+    /// returns `None`. It implements the three methods, declares the
+    /// extension in [`Self::describe`] with
+    /// [`with_tasks`](ServerDescription::with_tasks), and answers a tool call
+    /// with a [`Task`](schema::Task) of its own. To tell subscribed clients
+    /// about a change, it passes
+    /// [`ServerNotification::task_status`](schema::ServerNotification::task_status)
+    /// to [`ServerCtx::notify`] of any context of the connection.
+    fn tasks(&self) -> Option<&TaskStore> {
+        None
+    }
+
     /// Return the state of the task `task_id`, for `tasks/get`. Tasks
     /// extension only.
     ///
     /// The server calls it only for a request that declared the extension.
     /// An unknown task, or one that another principal owns, is
-    /// `Error::InvalidParams`. [`crate::TaskStore`] implements the task
-    /// methods.
-    async fn get_task(&self, _context: &ServerCtx, task_id: String) -> Result<schema::Task> {
-        Err(Error::InvalidParams(format!("unknown task {task_id}")))
+    /// `Error::InvalidParams`. The default reads the store of
+    /// [`Self::tasks`].
+    async fn get_task(&self, context: &ServerCtx, task_id: String) -> Result<schema::Task> {
+        match self.tasks() {
+            Some(tasks) => tasks.get(context, &task_id),
+            None => Err(unknown_task(&task_id)),
+        }
     }
 
     /// Answer the input requests of the task `task_id`, for `tasks/update`.
     /// Tasks extension only.
     ///
-    /// Answers to keys that are not outstanding are ignored.
+    /// Answers to keys that are not outstanding are ignored, so a server
+    /// whose tasks ask for no input only checks that the task exists. The
+    /// default updates the store of [`Self::tasks`].
     async fn update_task(
         &self,
-        _context: &ServerCtx,
+        context: &ServerCtx,
         task_id: String,
-        _input_responses: schema::InputResponses,
+        input_responses: schema::InputResponses,
     ) -> Result<()> {
-        Err(Error::InvalidParams(format!("unknown task {task_id}")))
+        match self.tasks() {
+            Some(tasks) => tasks.update(context, &task_id, input_responses),
+            None => Err(unknown_task(&task_id)),
+        }
     }
 
     /// Ask to cancel the task `task_id`, for `tasks/cancel`. Tasks extension
     /// only.
     ///
-    /// Cancellation is cooperative: the task may still reach another final
-    /// status.
-    async fn cancel_task(&self, _context: &ServerCtx, task_id: String) -> Result<()> {
-        Err(Error::InvalidParams(format!("unknown task {task_id}")))
+    /// Cancellation is cooperative: a task may go on after this returns, and
+    /// may still reach another final status. The default cancels the task in
+    /// the store of [`Self::tasks`], which drops its work.
+    async fn cancel_task(&self, context: &ServerCtx, task_id: String) -> Result<()> {
+        match self.tasks() {
+            Some(tasks) => tasks.cancel(context, &task_id),
+            None => Err(unknown_task(&task_id)),
+        }
     }
 
     /// Handle a notification sent from the client
@@ -423,13 +454,9 @@ pub trait ServerHandler: Send + Sync {
             }
             ClientRequest::CallTool {
                 name, arguments, ..
-            } => serialize_result(match self.call_tool(context, name, arguments).await {
-                // The model can correct its arguments, so it sees the error.
-                Err(error @ Error::InvalidParams(_)) => {
-                    CallToolResult::try_from(ToolError::from(error)).map(CallToolResponse::from)
-                }
-                response => response,
-            }),
+            } => serialize_result(invalid_params_as_result(
+                self.call_tool(context, name, arguments).await,
+            )),
             ClientRequest::ListResources { cursor, _meta: _ } => {
                 serialize_result(self.list_resources(context, cursor).await)
             }
@@ -473,6 +500,35 @@ pub trait ServerHandler: Send + Sync {
             }
         }
     }
+}
+
+/// Return the outcome of a tool with an invalid-params error as a tool
+/// result: the model can correct its arguments, so it sees the error.
+pub fn invalid_params_as_result<T: From<CallToolResult>>(outcome: Result<T>) -> Result<T> {
+    match outcome {
+        Err(error @ Error::InvalidParams(_)) => {
+            CallToolResult::try_from(ToolError::from(error)).map(T::from)
+        }
+        outcome => outcome,
+    }
+}
+
+/// Return the description of `handler` for the request of `context`.
+///
+/// A handler with a task store declares the Tasks extension. The extension is
+/// modern only, so a legacy client does not see it.
+pub async fn describe(
+    handler: &(impl ServerHandler + ?Sized),
+    context: &ServerCtx,
+) -> Result<ServerDescription> {
+    let description = handler.describe(context).await?;
+    Ok(
+        if context.era() == schema::Era::Modern && handler.tasks().is_some() {
+            description.with_tasks()
+        } else {
+            description
+        },
+    )
 }
 
 /// Serialize a handler result into JSON for a JSON-RPC response.

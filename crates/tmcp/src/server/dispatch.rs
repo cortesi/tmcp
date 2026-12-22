@@ -28,7 +28,9 @@ use super::{
     subscriptions::{self, SubscriptionHub},
 };
 use crate::{
-    Error, Result, ServerCtx, ServerHandler, custom,
+    Error, Result, ServerCtx, ServerHandler,
+    connection::describe,
+    custom,
     era::{RequestContext, accepts_input_required},
     jsonrpc::{jsonrpc_response_in, params_object, parse_typed_request, result_object},
     legacy::session::{self, LegacyState},
@@ -238,14 +240,6 @@ fn panic_message(panic: &(dyn Any + Send)) -> &str {
         .copied()
         .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("no message")
-}
-
-/// Return the description of a server for the request of `ctx`.
-pub async fn describe<H: ServerHandler + ?Sized>(
-    handler: &H,
-    ctx: &ServerCtx,
-) -> Result<ServerDescription> {
-    handler.describe(ctx).await
 }
 
 /// Dispatch one request to `handler`, and return its result in the wire form

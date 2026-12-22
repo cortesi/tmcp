@@ -182,6 +182,8 @@ pub struct ServerMacroArgs {
     pub instructions: Option<syn::Expr>,
     /// Optional ToolSet field name for progressive discovery.
     pub toolset: Option<syn::Ident>,
+    /// Optional `TaskStore` of the server.
+    pub tasks: Option<syn::Expr>,
     /// Free tool functions delegated to by the server.
     pub tools: Vec<syn::Path>,
     /// Generated delegated-tool groups mounted by the server.
@@ -204,6 +206,7 @@ impl Parse for ServerMacroArgs {
                 "version" => args.version = Some(input.parse()?),
                 "instructions" => args.instructions = Some(input.parse()?),
                 "toolset" => args.toolset = Some(parse_ident_from_expr(&input.parse()?)?),
+                "tasks" => args.tasks = Some(input.parse()?),
                 "tools" => args.tools = parse_paths(name, input)?,
                 "tool_groups" => args.tool_groups = parse_paths(name, input)?,
                 "tool_state_fn" => args.tool_state_fn = Some(input.parse()?),

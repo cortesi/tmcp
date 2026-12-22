@@ -8,15 +8,13 @@ use std::{
 
 use crate::{
     Error, RequestContext, Result, ServerCtx, ServerHandler,
+    connection::describe,
     era::unsupported_version,
     schema::{
         ClientCapabilities, Era, Implementation, LoggingLevel, ProtocolVersion, ServerCapabilities,
         ServerNotification, SupportedProtocolVersions, legacy::InitializeResult,
     },
-    server::{
-        dispatch::{Shared, describe},
-        subscriptions::follows,
-    },
+    server::{dispatch::Shared, subscriptions::follows},
 };
 
 /// The legacy state of a server connection.
