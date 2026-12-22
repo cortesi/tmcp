@@ -1,23 +1,25 @@
 use std::{
     collections::{HashMap, HashSet},
     str::FromStr,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use jsonwebtoken::{
-    Algorithm, DecodingKey, Validation, decode, decode_header,
+    Algorithm, AlgorithmFamily, DecodingKey, Validation, decode, decode_header,
     errors::{Error as JwtError, ErrorKind},
     jwk::{Jwk, JwkSet},
 };
 use reqwest::Client;
+use serde::Deserialize;
 use serde_json::Value;
 use tmcp::Error;
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::Instant};
+use tracing::{debug, warn};
 
 use super::{
     AuthError, AuthInfo, DEFAULT_JWKS_CACHE_TTL, TokenValidator, extra_claims, parse_scope_set,
 };
-use crate::auth::util::require_https_or_loopback;
+use crate::auth::util::{http_client_builder, require_https_or_loopback};
 
 /// Validates JWT bearer tokens using a local JWK set or a remote JWKS endpoint.
 pub struct JwtValidator {
@@ -33,10 +35,8 @@ pub struct JwtValidator {
     unknown_kid_refresh_cooldown: Duration,
     /// Clock-skew leeway applied to time-based claims.
     leeway: Duration,
-    /// HTTP client for JWKS fetches.
-    client: Client,
-    /// Cached key set.
-    cache: Mutex<Option<CachedJwkSet>>,
+    /// What the fetches of a remote source brought.
+    cache: Mutex<JwksCache>,
     /// Serializes refreshes so concurrent misses do not stampede.
     refresh_lock: Mutex<()>,
 }
@@ -44,39 +44,45 @@ pub struct JwtValidator {
 /// Source for verification keys.
 enum JwkSource {
     /// Fetch keys from a remote JWKS endpoint.
-    Remote(String),
+    Remote {
+        /// The URL of the endpoint.
+        url: String,
+        /// The HTTP client of the fetches.
+        client: Client,
+    },
     /// Use a fixed in-memory key set.
     Static(JwkSet),
 }
 
 /// Cached key set state.
-struct CachedJwkSet {
-    /// Time the set was fetched.
-    fetched_at: Instant,
-    /// Cached keys.
-    jwk_set: JwkSet,
+#[derive(Default)]
+struct JwksCache {
+    /// The keys of the last successful fetch, and its time.
+    keys: Option<(Instant, JwkSet)>,
     /// Last time an unknown `kid` triggered a forced refresh.
     last_unknown_kid_refresh: Option<Instant>,
+    /// The time of the last fetch, if it failed.
+    failed_at: Option<Instant>,
 }
+
+/// A JWKS document whose keys can be of any kind.
+#[derive(Deserialize)]
+struct JwksDocument {
+    /// The keys.
+    keys: Vec<Value>,
+}
+
+/// Timeout of one JWKS fetch.
+const JWKS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a failed fetch keeps the validator from the next one.
+const JWKS_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Default cooldown between forced unknown-`kid` refreshes.
 const DEFAULT_UNKNOWN_KID_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// Default clock-skew leeway for time-based claim validation.
 const DEFAULT_LEEWAY: Duration = Duration::from_secs(60);
-
-/// Signing algorithms permitted when a JWK does not declare a key algorithm.
-const DEFAULT_ASYMMETRIC_ALGORITHMS: &[Algorithm] = &[
-    Algorithm::RS256,
-    Algorithm::RS384,
-    Algorithm::RS512,
-    Algorithm::PS256,
-    Algorithm::PS384,
-    Algorithm::PS512,
-    Algorithm::ES256,
-    Algorithm::ES384,
-    Algorithm::EdDSA,
-];
 
 impl JwtValidator {
     /// Create a validator that fetches and caches keys from a JWKS endpoint.
@@ -90,17 +96,15 @@ impl JwtValidator {
     ) -> Result<Self, Error> {
         let jwks_url = jwks_url.into();
         require_https_or_loopback(&jwks_url, "JWKS URL")?;
-        Ok(Self {
-            issuer: issuer.into(),
-            audiences: audiences.into_iter().map(Into::into).collect(),
-            source: JwkSource::Remote(jwks_url),
-            cache_ttl: DEFAULT_JWKS_CACHE_TTL,
-            unknown_kid_refresh_cooldown: DEFAULT_UNKNOWN_KID_REFRESH_COOLDOWN,
-            leeway: DEFAULT_LEEWAY,
-            client: Client::new(),
-            cache: Mutex::new(None),
-            refresh_lock: Mutex::new(()),
-        })
+        let client = http_client_builder(&jwks_url)
+            .timeout(JWKS_TIMEOUT)
+            .build()
+            .map_err(|error| Error::Transport(format!("Failed to create HTTP client: {error}")))?;
+        let source = JwkSource::Remote {
+            url: jwks_url,
+            client,
+        };
+        Ok(Self::with_source(issuer, audiences, source))
     }
 
     /// Create a validator backed by a pre-loaded JWK set.
@@ -109,20 +113,29 @@ impl JwtValidator {
         audiences: impl IntoIterator<Item = impl Into<String>>,
         jwk_set: JwkSet,
     ) -> Self {
+        Self::with_source(issuer, audiences, JwkSource::Static(jwk_set))
+    }
+
+    /// Create a validator with the default settings.
+    fn with_source(
+        issuer: impl Into<String>,
+        audiences: impl IntoIterator<Item = impl Into<String>>,
+        source: JwkSource,
+    ) -> Self {
         Self {
             issuer: issuer.into(),
             audiences: audiences.into_iter().map(Into::into).collect(),
-            source: JwkSource::Static(jwk_set),
+            source,
             cache_ttl: DEFAULT_JWKS_CACHE_TTL,
             unknown_kid_refresh_cooldown: DEFAULT_UNKNOWN_KID_REFRESH_COOLDOWN,
             leeway: DEFAULT_LEEWAY,
-            client: Client::new(),
-            cache: Mutex::new(None),
+            cache: Mutex::default(),
             refresh_lock: Mutex::new(()),
         }
     }
 
-    /// Override the JWKS cache TTL.
+    /// Override the JWKS cache TTL. While the endpoint fails, the validator
+    /// goes on with the keys that it has.
     pub fn with_cache_ttl(mut self, cache_ttl: Duration) -> Self {
         self.cache_ttl = cache_ttl;
         self
@@ -147,67 +160,68 @@ impl JwtValidator {
 
     /// Load the current JWK set, refreshing the cache when required.
     async fn load_jwk_set(&self) -> Result<JwkSet, AuthError> {
-        match &self.source {
-            JwkSource::Static(jwk_set) => Ok(jwk_set.clone()),
-            JwkSource::Remote(jwks_url) => {
-                if let Some(jwk_set) = self.cached_jwk_set().await {
-                    return Ok(jwk_set);
-                }
-
-                let _refresh_guard = self.refresh_lock.lock().await;
-                if let Some(jwk_set) = self.cached_jwk_set().await {
-                    return Ok(jwk_set);
-                }
-
-                self.store_remote_jwk_set(jwks_url, None).await
-            }
+        let (url, client) = match &self.source {
+            JwkSource::Static(jwk_set) => return Ok(jwk_set.clone()),
+            JwkSource::Remote { url, client } => (url, client),
+        };
+        if let Some(jwk_set) = self.fresh_jwk_set().await {
+            return Ok(jwk_set);
+        }
+        let expired = self.cache.lock().await.keys.clone();
+        let _refresh_guard = match &expired {
+            // One request refreshes the keys, and the others do not wait.
+            Some((_, jwk_set)) => match self.refresh_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => return Ok(jwk_set.clone()),
+            },
+            None => self.refresh_lock.lock().await,
+        };
+        if let Some(jwk_set) = self.fresh_jwk_set().await {
+            return Ok(jwk_set);
+        }
+        match (self.refresh(url, client, None).await, expired) {
+            (Err(_), Some((_, jwk_set))) => Ok(jwk_set),
+            (refreshed, _) => refreshed,
         }
     }
 
     /// Return the cached JWK set if it is still fresh.
-    async fn cached_jwk_set(&self) -> Option<JwkSet> {
+    async fn fresh_jwk_set(&self) -> Option<JwkSet> {
         let cache = self.cache.lock().await;
-        cache.as_ref().and_then(|cached| {
-            if cached.fetched_at.elapsed() < self.cache_ttl {
-                Some(cached.jwk_set.clone())
-            } else {
-                None
-            }
-        })
+        let (fetched_at, jwk_set) = cache.keys.as_ref()?;
+        (fetched_at.elapsed() < self.cache_ttl).then(|| jwk_set.clone())
     }
 
-    /// Fetch a JWK set from the configured remote endpoint.
-    async fn fetch_jwk_set(&self, jwks_url: &str) -> Result<JwkSet, AuthError> {
-        let response =
-            self.client.get(jwks_url).send().await.map_err(|error| {
-                AuthError::Unavailable(format!("Failed to fetch JWKS: {error}"))
-            })?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(AuthError::Unavailable(format!(
-                "JWKS endpoint returned {status}",
-            )));
-        }
-
-        response
-            .json::<JwkSet>()
-            .await
-            .map_err(|error| AuthError::Unavailable(format!("Invalid JWKS response: {error}")))
-    }
-
-    /// Fetch and store a remote JWK set.
-    async fn store_remote_jwk_set(
+    /// Fetch and cache a remote JWK set, unless the last fetch has just
+    /// failed. The caller holds the refresh lock.
+    async fn refresh(
         &self,
-        jwks_url: &str,
+        url: &str,
+        client: &Client,
         last_unknown_kid_refresh: Option<Instant>,
     ) -> Result<JwkSet, AuthError> {
-        let jwk_set = self.fetch_jwk_set(jwks_url).await?;
-        *self.cache.lock().await = Some(CachedJwkSet {
-            fetched_at: Instant::now(),
-            jwk_set: jwk_set.clone(),
-            last_unknown_kid_refresh,
-        });
-        Ok(jwk_set)
+        let failed_at = self.cache.lock().await.failed_at;
+        if failed_at.is_some_and(|at| at.elapsed() < JWKS_RETRY_INTERVAL) {
+            return Err(AuthError::Unavailable(
+                "The last JWKS fetch failed".to_owned(),
+            ));
+        }
+        let fetched = fetch_jwk_set(url, client).await;
+        let mut cache = self.cache.lock().await;
+        match &fetched {
+            Ok(jwk_set) => {
+                *cache = JwksCache {
+                    keys: Some((Instant::now(), jwk_set.clone())),
+                    last_unknown_kid_refresh,
+                    failed_at: None,
+                };
+            }
+            Err(error) => {
+                warn!("{error}");
+                cache.failed_at = Some(Instant::now());
+            }
+        }
+        fetched
     }
 
     /// Select the verification key for a JWT header.
@@ -231,25 +245,21 @@ impl JwtValidator {
     async fn refresh_unknown_kid(&self, kid: &str) -> Result<JwkSet, AuthError> {
         match &self.source {
             JwkSource::Static(jwk_set) => Ok(jwk_set.clone()),
-            JwkSource::Remote(jwks_url) => {
+            JwkSource::Remote { url, client } => {
                 let _refresh_guard = self.refresh_lock.lock().await;
 
                 let cache = self.cache.lock().await;
-                if let Some(cached) = cache.as_ref() {
-                    if cached.jwk_set.find(kid).is_some() {
-                        return Ok(cached.jwk_set.clone());
-                    }
-                    if cached
-                        .last_unknown_kid_refresh
-                        .is_some_and(|last| last.elapsed() < self.unknown_kid_refresh_cooldown)
-                    {
-                        return Ok(cached.jwk_set.clone());
-                    }
+                if let Some((_, jwk_set)) = &cache.keys
+                    && (jwk_set.find(kid).is_some()
+                        || cache
+                            .last_unknown_kid_refresh
+                            .is_some_and(|last| last.elapsed() < self.unknown_kid_refresh_cooldown))
+                {
+                    return Ok(jwk_set.clone());
                 }
                 drop(cache);
 
-                self.store_remote_jwk_set(jwks_url, Some(Instant::now()))
-                    .await
+                self.refresh(url, client, Some(Instant::now())).await
             }
         }
     }
@@ -298,7 +308,7 @@ impl TokenValidator for JwtValidator {
         let jwk = self.select_jwk(header.kid.as_deref()).await?;
         let decoding_key = DecodingKey::from_jwk(&jwk)
             .map_err(|error| AuthError::Unavailable(format!("Invalid JWK: {error}")))?;
-        let validation = self.validation(permitted_algorithms(&jwk)?);
+        let validation = self.validation(permitted_algorithms(&jwk, &decoding_key)?);
         let claims = decode::<Value>(token, &decoding_key, &validation)
             .map_err(|error| map_jwt_error(&error))?
             .claims;
@@ -306,12 +316,41 @@ impl TokenValidator for JwtValidator {
     }
 }
 
+/// Fetch a JWK set, without the keys that the validator cannot read: a set can
+/// hold keys of any kind, for other uses.
+async fn fetch_jwk_set(url: &str, client: &Client) -> Result<JwkSet, AuthError> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| AuthError::Unavailable(format!("Failed to fetch JWKS: {error}")))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(AuthError::Unavailable(format!(
+            "JWKS endpoint returned {status}",
+        )));
+    }
+
+    let document: JwksDocument = response
+        .json()
+        .await
+        .map_err(|error| AuthError::Unavailable(format!("Invalid JWKS response: {error}")))?;
+    let usable = document.keys.into_iter().filter_map(|key| {
+        serde_json::from_value(key)
+            .inspect_err(|error| debug!("Ignoring a key of the JWKS: {error}"))
+            .ok()
+    });
+    Ok(JwkSet {
+        keys: usable.collect(),
+    })
+}
+
 /// Derive the signing algorithms permitted for a verification key.
 ///
 /// The token header's `alg` is never trusted: when the JWK declares a key
-/// algorithm, only that algorithm is permitted; otherwise a default allowlist
-/// of asymmetric algorithms applies.
-fn permitted_algorithms(jwk: &Jwk) -> Result<Vec<Algorithm>, AuthError> {
+/// algorithm, only that algorithm is permitted; otherwise the algorithms of
+/// its asymmetric key family are.
+fn permitted_algorithms(jwk: &Jwk, key: &DecodingKey) -> Result<Vec<Algorithm>, AuthError> {
     match jwk.common.key_algorithm {
         Some(key_algorithm) => {
             let algorithm = Algorithm::from_str(&key_algorithm.to_string()).map_err(|_| {
@@ -321,7 +360,10 @@ fn permitted_algorithms(jwk: &Jwk) -> Result<Vec<Algorithm>, AuthError> {
             })?;
             Ok(vec![algorithm])
         }
-        None => Ok(DEFAULT_ASYMMETRIC_ALGORITHMS.to_vec()),
+        None => match key.family() {
+            AlgorithmFamily::Hmac => Err(AuthError::Invalid),
+            family => Ok(family.algorithms().to_vec()),
+        },
     }
 }
 
@@ -409,12 +451,13 @@ mod tests {
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
-    use axum::{Json, Router, extract::State, routing::get};
+    use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
     use jsonwebtoken::{
         Algorithm, EncodingKey, Header, encode,
         jwk::{Jwk, KeyAlgorithm},
     };
-    use tokio::net::TcpListener;
+    use serde_json::json;
+    use tokio::{net::TcpListener, time::timeout};
 
     use super::*;
 
@@ -688,5 +731,91 @@ mod tests {
             .unwrap_err();
         assert!(matches!(second_error, AuthError::Invalid));
         assert_eq!(requests.load(Ordering::SeqCst), 2);
+    }
+
+    /// Serve `answer(n)` as the JWKS document of the fetch `n`, and return a
+    /// validator that fetches it with the number of fetches.
+    async fn jwks_server(
+        answer: impl Fn(usize) -> Result<Json<Value>, StatusCode> + Clone + Send + Sync + 'static,
+    ) -> (JwtValidator, Arc<AtomicUsize>) {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let answer = async move || answer(counter.fetch_add(1, Ordering::SeqCst));
+        let router = Router::new().route("/jwks", get(answer));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let validator = JwtValidator::new("https://issuer.example.com", ["tmcp"], url).unwrap();
+        (validator, requests)
+    }
+
+    /// Return a valid token that names the key `kid`.
+    fn valid_token(key: &EncodingKey, kid: &str) -> String {
+        token(key, kid, now() + 300, &Value::from("tmcp"), "tools:call")
+    }
+
+    #[tokio::test]
+    async fn a_key_without_an_algorithm_verifies() {
+        let (key, mut set) = signing_key("kid-1");
+        set.keys[0].common.key_algorithm = None;
+        let validator = JwtValidator::from_jwk_set("https://issuer.example.com", ["tmcp"], set);
+        validator
+            .validate(&valid_token(&key, "kid-1"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unknown_kind_of_key_does_not_spoil_the_set() {
+        let (key, set) = signing_key("kid-1");
+        let mut document = serde_json::to_value(&set).unwrap();
+        let unknown = json!({"kty": "AKP", "kid": "pq", "alg": "ML-DSA-65", "pub": "AAAA"});
+        document["keys"].as_array_mut().unwrap().insert(0, unknown);
+        let (validator, _) = jwks_server(move |_| Ok(Json(document.clone()))).await;
+        validator
+            .validate(&valid_token(&key, "kid-1"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failing_endpoint_gets_few_fetches_and_the_known_keys_stay() {
+        let (key, set) = signing_key("kid-1");
+        let document = serde_json::to_value(&set).unwrap();
+        for ttl in [Duration::ZERO, Duration::from_secs(300)] {
+            let document = document.clone();
+            let (validator, requests) = jwks_server(move |fetch| match fetch {
+                0 => Ok(Json(document.clone())),
+                _ => Err(StatusCode::BAD_GATEWAY),
+            })
+            .await;
+            let validator = validator.with_cache_ttl(ttl);
+            for round in 0..5 {
+                validator
+                    .validate(&valid_token(&key, "kid-1"))
+                    .await
+                    .unwrap();
+                let unknown = valid_token(&key, &format!("unknown-{round}"));
+                let error = validator.validate(&unknown).await.unwrap_err();
+                assert!(matches!(error, AuthError::Unavailable(_)), "{error:?}");
+            }
+            assert_eq!(requests.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_endpoint_does_not_hold_a_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+        let validator = JwtValidator::new("https://issuer.example.com", ["tmcp"], url).unwrap();
+        let (key, _) = signing_key("kid-1");
+        let error = timeout(
+            Duration::from_secs(60),
+            validator.validate(&valid_token(&key, "kid-1")),
+        )
+        .await
+        .expect("the fetch has a limit")
+        .unwrap_err();
+        assert!(matches!(error, AuthError::Unavailable(_)), "{error:?}");
     }
 }

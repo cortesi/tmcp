@@ -13,8 +13,8 @@
 //!    pre-registered client ID. [`OAuth2Config::register`] uses a client ID
 //!    metadata document where the server supports it, or else dynamic client
 //!    registration.
-//! 3. [`OAuth2Client::begin_authorization`] starts a flow. The user visits
-//!    its URL, and [`OAuth2CallbackServer`] or the application's own redirect
+//! 3. [`OAuth2Client::begin_authorization`] starts a flow. The user visits its
+//!    URL, and [`OAuth2CallbackServer`] or the application's own redirect
 //!    handler receives the [`AuthorizationCallback`].
 //! 4. [`OAuth2Client::exchange_code`] checks the callback and gets the token.
 //! 5. [`ClientHttpExt::connect_http_with_oauth`] connects. The connection
