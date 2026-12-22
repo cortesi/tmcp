@@ -125,6 +125,11 @@ impl Server {
         self
     }
 
+    /// Return the protocol versions that the server accepts.
+    pub fn protocol_versions(&self) -> &SupportedProtocolVersions {
+        &self.protocol_versions
+    }
+
     /// Set the cache hints of the cacheable modern results that set none:
     /// `server/discover`, the lists, and `resources/read`.
     ///

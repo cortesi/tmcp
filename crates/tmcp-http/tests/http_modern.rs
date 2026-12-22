@@ -12,6 +12,7 @@ mod tests {
     };
 
     use async_trait::async_trait;
+    use futures::future::join_all;
     use reqwest::Client as HttpClient;
     use serde_json::{Value, json};
     use tmcp::{
@@ -25,7 +26,11 @@ mod tests {
         },
     };
     use tmcp_http::{ClientHttpExt, ServerHttpExt};
-    use tokio::sync::mpsc;
+    use tokio::{
+        join, select,
+        sync::mpsc,
+        time::{sleep, timeout},
+    };
 
     /// A server whose tools log, ask for input, and change the tool list.
     #[derive(Default)]
@@ -60,8 +65,13 @@ mod tests {
             let (Some(events), "test/wait") = (&self.events, method) else {
                 return Err(tmcp::Error::MethodNotFound(method.to_owned()));
             };
+            // A client that sets a log level gets a stream.
+            ctx.send_log(LoggingLevel::Error, "waiting")?;
             events.send("started").ok();
-            ctx.cancelled().await;
+            select! {
+                () = ctx.cancelled() => {}
+                () = ctx.connection_closed() => {}
+            }
             events.send("cancelled").ok();
             Ok(json!({}))
         }
@@ -127,14 +137,11 @@ mod tests {
         versions: SupportedProtocolVersions,
         events: Option<mpsc::UnboundedSender<&'static str>>,
     ) -> (ServerHandle, String) {
-        // A short keep-alive lets the server notice a closed stream at once.
         let handle = Server::new(move || HttpServer {
             events: events.clone(),
         })
         .with_protocol_versions(versions)
-        .http("127.0.0.1:0")
-        .with_keep_alive(Duration::from_millis(20))
-        .serve()
+        .serve_http("127.0.0.1:0")
         .await
         .expect("serve");
         let url = format!("http://{}", handle.bound_addr.as_ref().unwrap());
@@ -222,10 +229,8 @@ mod tests {
                 .filter_map(|line| line.strip_prefix("data: "))
                 .map(|data| serde_json::from_str(data).unwrap())
                 .collect()
-        } else if text.is_empty() {
-            Vec::new()
         } else {
-            vec![serde_json::from_str(&text).unwrap()]
+            serde_json::from_str(&text).into_iter().collect()
         };
         (status, content_type, messages)
     }
@@ -243,82 +248,377 @@ mod tests {
         json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
     }
 
-    #[tokio::test]
-    async fn the_server_checks_the_mirrored_headers() {
-        let (_server, url) = serve(SupportedProtocolVersions::default()).await;
+    /// The headers of a request body, as a client mirrors them.
+    fn mirrored(body: &Value) -> Vec<(&str, &str)> {
+        let mut headers = Vec::new();
+        if let Some(version) =
+            body["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"].as_str()
+        {
+            headers.push(("MCP-Protocol-Version", version));
+        }
+        headers.push(("Mcp-Method", body["method"].as_str().unwrap()));
+        if let Some(name) = body["params"]["name"].as_str() {
+            headers.push(("Mcp-Name", name));
+        }
+        headers
+    }
+
+    /// Return `headers` with the value of `name` replaced, or removed.
+    fn with_header<'a>(
+        mut headers: Vec<(&'a str, &'a str)>,
+        name: &'a str,
+        value: Option<&'a str>,
+    ) -> Vec<(&'a str, &'a str)> {
+        headers.retain(|(header, _)| *header != name);
+        headers.extend(value.map(|value| (name, value)));
+        headers
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requests_have_the_specified_status() {
+        const VERSION: &str = "MCP-Protocol-Version";
         let call = request("tools/call", json!({"name": "echo"}), "2026-07-28");
-        let good = [
-            ("MCP-Protocol-Version", "2026-07-28"),
-            ("Mcp-Method", "tools/call"),
-            ("Mcp-Name", "echo"),
+        let list = request("tools/list", json!({}), "2026-07-28");
+        let mut no_capabilities = list.clone();
+        no_capabilities["params"]["_meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("io.modelcontextprotocol/clientCapabilities");
+        let mut no_version = list.clone();
+        no_version["params"]["_meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("io.modelcontextprotocol/protocolVersion");
+        let mut no_meta = list.clone();
+        no_meta["params"] = json!({});
+        let mut number_version = list.clone();
+        number_version["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!(7);
+        let mut bad_token = list.clone();
+        bad_token["params"]["_meta"]["progressToken"] = json!(1.5);
+        let greet = request("tools/call", json!({"name": "greet"}), "2026-07-28");
+        let modern = |body| with_header(mirrored(body), VERSION, Some("2026-07-28"));
+        let named = |value| with_header(mirrored(&call), "Mcp-Name", value);
+        let twice = |name, value| {
+            let mut headers = mirrored(&call);
+            headers.push((name, value));
+            headers
+        };
+
+        let mut rows = vec![
+            ("a good call", mirrored(&call), &call, 200, None),
+            (
+                "a Base64 name",
+                named(Some("=?base64?ZWNobw==?=")),
+                &call,
+                200,
+                None,
+            ),
+            ("a padded name", named(Some("  echo  ")), &call, 200, None),
+            (
+                "a session ID",
+                twice("Mcp-Session-Id", "stale"),
+                &call,
+                200,
+                None,
+            ),
+            (
+                "no version header",
+                with_header(mirrored(&call), VERSION, None),
+                &call,
+                400,
+                Some(-32020),
+            ),
+            (
+                "another version header",
+                with_header(mirrored(&call), VERSION, Some("2025-11-25")),
+                &call,
+                400,
+                Some(-32020),
+            ),
+            (
+                "no method header",
+                with_header(mirrored(&call), "Mcp-Method", None),
+                &call,
+                400,
+                Some(-32020),
+            ),
+            (
+                "another method header",
+                with_header(mirrored(&call), "Mcp-Method", Some("tools/list")),
+                &call,
+                400,
+                Some(-32020),
+            ),
+            (
+                "another case of the method",
+                with_header(mirrored(&call), "Mcp-Method", Some("TOOLS/CALL")),
+                &call,
+                400,
+                Some(-32020),
+            ),
+            ("no name header", named(None), &call, 400, Some(-32020)),
+            (
+                "another name header",
+                named(Some("other")),
+                &call,
+                400,
+                Some(-32020),
+            ),
+            (
+                "a bad Base64 name",
+                named(Some("=?base64?ZWNobw?=")),
+                &call,
+                400,
+                Some(-32020),
+            ),
+            (
+                "a second name header",
+                twice("Mcp-Name", "other"),
+                &call,
+                400,
+                Some(-32020),
+            ),
+            (
+                "a second method header",
+                twice("Mcp-Method", "tools/list"),
+                &call,
+                400,
+                Some(-32020),
+            ),
+            (
+                "a second version header",
+                twice(VERSION, "2025-11-25"),
+                &call,
+                400,
+                Some(-32020),
+            ),
+            ("no _meta", modern(&no_meta), &no_meta, 400, Some(-32602)),
+            (
+                "no version in _meta",
+                modern(&no_version),
+                &no_version,
+                400,
+                Some(-32602),
+            ),
+            (
+                "no version in _meta or header",
+                mirrored(&no_version),
+                &no_version,
+                400,
+                Some(-32602),
+            ),
+            (
+                "a session ID and no _meta",
+                with_header(modern(&no_meta), "Mcp-Session-Id", Some("stale")),
+                &no_meta,
+                400,
+                Some(-32602),
+            ),
+            (
+                "an unknown version header and no _meta",
+                with_header(mirrored(&no_meta), VERSION, Some("DRAFT-2026")),
+                &no_meta,
+                400,
+                Some(-32602),
+            ),
+            (
+                "a number as the version",
+                modern(&number_version),
+                &number_version,
+                400,
+                Some(-32602),
+            ),
+            (
+                "no client capabilities",
+                mirrored(&no_capabilities),
+                &no_capabilities,
+                400,
+                Some(-32602),
+            ),
+            (
+                "a fraction as the progress token",
+                mirrored(&bad_token),
+                &bad_token,
+                400,
+                Some(-32602),
+            ),
+            (
+                "a capability the client lacks",
+                mirrored(&greet),
+                &greet,
+                400,
+                Some(-32021),
+            ),
         ];
-
-        let (status, content_type, messages) = post(&url, &call, &good).await;
-        assert_eq!(status, 200);
-        assert!(content_type.starts_with("application/json"));
-        assert_eq!(messages[0]["result"]["resultType"], "complete");
-
-        let (status, _, messages) = post(&url, &call, &good[..2]).await;
-        assert_eq!(status, 400);
-        assert_eq!(messages[0]["error"]["code"], -32020);
-
-        let wrong_name = [good[0], good[1], ("Mcp-Name", "other")];
-        let (status, _, messages) = post(&url, &call, &wrong_name).await;
-        assert_eq!(status, 400);
-        assert_eq!(messages[0]["error"]["code"], -32020);
-
-        let encoded = [good[0], good[1], ("Mcp-Name", "=?base64?ZWNobw==?=")];
-        assert_eq!(post(&url, &call, &encoded).await.0, 200);
-
-        let future = request("tools/list", json!({}), "2099-01-01");
-        let (status, _, messages) = post(
-            &url,
-            &future,
-            &[
-                ("MCP-Protocol-Version", "2099-01-01"),
-                ("Mcp-Method", "tools/list"),
-            ],
-        )
-        .await;
-        assert_eq!(status, 400);
-        assert_eq!(messages[0]["error"]["code"], -32022);
-
-        // The header must agree with a body that states a version, supported
-        // or not.
-        for version in ["2099-01-01", "v999"] {
-            let other = request("tools/list", json!({}), version);
-            let (status, _, messages) =
-                post(&url, &other, &[good[0], ("Mcp-Method", "tools/list")]).await;
-            assert_eq!(status, 400);
-            assert_eq!(messages[0]["error"]["code"], -32020, "{version}");
+        let unsupported: Vec<_> = ["2099-01-01", "v999.0.0", "DRAFT-2026", "2025-11-25"]
+            .map(|version| request("tools/list", json!({}), version))
+            .into();
+        for body in &unsupported {
+            rows.push((
+                "an unsupported version",
+                mirrored(body),
+                body,
+                400,
+                Some(-32022),
+            ));
+            rows.push((
+                "a supported header over an unsupported version",
+                modern(body),
+                body,
+                400,
+                Some(-32020),
+            ));
+        }
+        let unknown: Vec<_> = [
+            "vendor/nothing",
+            "initialize",
+            "ping",
+            "logging/setLevel",
+            "resources/subscribe",
+            "resources/unsubscribe",
+        ]
+        .map(|method| request(method, json!({}), "2026-07-28"))
+        .into();
+        for body in &unknown {
+            rows.push((
+                "a method outside the revision",
+                mirrored(body),
+                body,
+                404,
+                Some(-32601),
+            ));
         }
 
-        let initialize = request("initialize", json!({}), "2026-07-28");
-        let (status, _, messages) =
-            post(&url, &initialize, &[good[0], ("Mcp-Method", "initialize")]).await;
-        assert_eq!(status, 404);
-        assert_eq!(messages[0]["error"]["code"], -32601);
+        for versions in [
+            SupportedProtocolVersions::default(),
+            SupportedProtocolVersions::modern_only(),
+        ] {
+            let supported: Vec<_> = versions.as_slice().iter().map(|v| v.as_str()).collect();
+            let (_server, url) = serve(versions.clone()).await;
+            for (name, headers, body, status, code) in &rows {
+                let (got, content_type, messages) = post(&url, body, headers).await;
+                let row = format!("{name}: {headers:?} {body} -> {messages:?}");
+                assert_eq!(got, *status, "{row}");
+                assert!(content_type.starts_with("application/json"), "{row}");
+                assert_eq!(messages[0]["id"], 1, "{row}");
+                let error = &messages[0]["error"];
+                assert_eq!(error["code"].as_i64(), *code, "{row}");
+                if *code == Some(-32022) {
+                    let requested =
+                        &body["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"];
+                    assert_eq!(error["data"]["requested"], *requested, "{row}");
+                    assert_eq!(error["data"]["supported"], json!(supported), "{row}");
+                }
+            }
+        }
+    }
 
-        let mut malformed = request("tools/list", json!({}), "2026-07-28");
-        malformed["params"]["_meta"]["progressToken"] = json!(1.5);
-        let (status, _, messages) =
-            post(&url, &malformed, &[good[0], ("Mcp-Method", "tools/list")]).await;
+    #[tokio::test]
+    async fn only_a_request_is_a_modern_message() {
+        let notification = json!({"jsonrpc": "2.0", "method": "vendor/hello"});
+        let response = json!({"jsonrpc": "2.0", "id": 1, "result": {}});
+        let batch = json!([request("tools/list", json!({}), "2026-07-28")]);
+        for versions in [
+            SupportedProtocolVersions::default(),
+            SupportedProtocolVersions::modern_only(),
+        ] {
+            let (_server, url) = serve(versions).await;
+            for body in [&notification, &response, &batch] {
+                let (status, _, messages) =
+                    post(&url, body, &[("MCP-Protocol-Version", "2026-07-28")]).await;
+                assert_eq!(status, 400, "{body}");
+                assert_eq!(messages[0]["error"]["code"], -32600, "{body}");
+                assert_eq!(messages[0].get("id"), None, "{body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_does_not_exempt_a_modern_request() {
+        let (_server, url) = serve(SupportedProtocolVersions::default()).await;
+        let initialized = HttpClient::new()
+            .post(&url)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                           "clientInfo": {"name": "old", "version": "1"}}
+            }))
+            .send()
+            .await
+            .unwrap();
+        let session = initialized.headers()["Mcp-Session-Id"].to_str().unwrap();
+        let call = request("tools/call", json!({"name": "era"}), "2026-07-28");
+        let mut headers = mirrored(&call);
+        headers.push(("Mcp-Session-Id", session));
+        let (status, _, messages) = post(&url, &call, &headers).await;
+        assert_eq!(status, 200);
+        assert_eq!(messages[0]["result"]["content"][0]["text"], "Modern");
+
+        let headers = with_header(headers, "Mcp-Name", Some("other"));
+        let (status, _, messages) = post(&url, &call, &headers).await;
         assert_eq!(status, 400);
-        assert_eq!(messages[0]["error"]["code"], -32602);
-        assert_eq!(messages[0]["id"], 1);
+        assert_eq!(messages[0]["error"]["code"], -32020);
+    }
 
-        let unknown = request("vendor/nothing", json!({}), "2026-07-28");
-        let (status, _, messages) = post(
-            &url,
-            &unknown,
-            &[
-                ("MCP-Protocol-Version", "2026-07-28"),
-                ("Mcp-Method", "vendor/nothing"),
-            ],
-        )
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_status_does_not_depend_on_timing() {
+        let (_server, url, _lists) = serve_headers(Duration::from_millis(50)).await;
+        let unknown = request("vendor/slow", json!({}), "2026-07-28");
+        let capability = request("tools/call", json!({"name": "ask"}), "2026-07-28");
+        let mismatch = request(
+            "tools/call",
+            json!({"name": "sql", "arguments": {"region": "us-west1"}}),
+            "2026-07-28",
+        );
+        let posts = (0..50).flat_map(|_| {
+            [
+                (&unknown, 404, -32601),
+                (&capability, 400, -32021),
+                (&mismatch, 400, -32020),
+            ]
+        });
+        join_all(posts.map(async |(body, status, code)| {
+            let (got, _, messages) = post(&url, body, &mirrored(body)).await;
+            assert_eq!(got, status, "{messages:?}");
+            assert_eq!(messages[0]["error"]["code"], code);
+        }))
         .await;
-        assert_eq!(status, 404);
-        assert_eq!(messages[0]["error"]["code"], -32601);
+    }
+
+    #[tokio::test]
+    async fn a_loopback_server_refuses_a_rebound_host() {
+        let (server, url) = serve(SupportedProtocolVersions::default()).await;
+        let port = server
+            .bound_addr
+            .as_ref()
+            .unwrap()
+            .rsplit_once(':')
+            .unwrap()
+            .1
+            .to_owned();
+        let discover = request("server/discover", json!({}), "2026-07-28");
+        for (name, status) in [
+            ("evil.example.com", 403),
+            ("127.0.0.1.evil.example.com", 403),
+            ("192.0.2.1", 403),
+            ("127.0.0.1", 200),
+            ("LocalHost", 200),
+            ("[::1]", 200),
+        ] {
+            for host in [name.to_owned(), format!("{name}:{port}")] {
+                let origin = format!("http://{host}");
+                let mut headers = mirrored(&discover);
+                headers.push(("Host", &host));
+                let (got, _, _) = post(&url, &discover, &headers).await;
+                assert_eq!(got, status, "{host}");
+                headers.push(("Origin", &origin));
+                let (got, _, _) = post(&url, &discover, &headers).await;
+                assert_eq!(got, status, "{host} with an Origin");
+            }
+        }
+        let mut headers = mirrored(&discover);
+        headers.push(("Origin", "http://evil.example.com"));
+        assert_eq!(post(&url, &discover, &headers).await.0, 403);
     }
 
     #[tokio::test]
@@ -355,6 +655,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(get.status().as_u16(), 405);
+        let delete = HttpClient::new().delete(&url).send().await.unwrap();
+        assert_eq!(delete.status().as_u16(), 405);
 
         let initialize = json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -374,21 +676,118 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closing_the_stream_cancels_the_request() {
+    async fn closing_the_post_cancels_the_request() {
         let (events_tx, mut events) = mpsc::unbounded_channel();
         let (_server, url) =
             serve_with(SupportedProtocolVersions::default(), Some(events_tx)).await;
         let client = connect(&url, SupportedProtocolVersions::default()).await;
-        let request = CustomRequest::new("test/wait", ())
+        let custom = CustomRequest::new("test/wait", ())
             .unwrap()
             .without_timeout();
-        let mut send = Box::pin(client.send_request::<Value>(request));
-        tokio::select! {
+        let mut send = Box::pin(client.send_request::<Value>(custom));
+        select! {
             result = &mut send => panic!("the server answered: {result:?}"),
             started = events.recv() => assert_eq!(started, Some("started")),
         }
         drop(send);
-        assert_eq!(events.recv().await, Some("cancelled"));
+        let ended = timeout(Duration::from_secs(5), events.recv()).await;
+        assert_eq!(ended, Ok(Some("cancelled")));
+
+        // The same holds once the response is a stream.
+        let log_level = json!({"_meta": {"io.modelcontextprotocol/logLevel": "info"}});
+        let wait = request("test/wait", log_level, "2026-07-28");
+        let mut stream = open(&url, &wait).await;
+        let logged = read_messages(&mut stream, 1).await;
+        assert_eq!(logged[0]["method"], "notifications/message");
+        assert_eq!(events.recv().await, Some("started"));
+        drop(stream);
+        let ended = timeout(Duration::from_secs(5), events.recv()).await;
+        assert_eq!(ended, Ok(Some("cancelled")));
+    }
+
+    /// Read from a response body until it has `count` messages, or ends.
+    async fn read_messages(response: &mut reqwest::Response, count: usize) -> Vec<Value> {
+        let mut text = String::new();
+        loop {
+            let messages: Vec<Value> = text
+                .split_inclusive("\n\n")
+                .filter(|event| event.ends_with("\n\n"))
+                .filter_map(|event| event.strip_prefix("data: "))
+                .map(|data| serde_json::from_str(data).unwrap())
+                .collect();
+            if messages.len() >= count {
+                return messages;
+            }
+            match response.chunk().await.expect("a clean body") {
+                Some(chunk) => text.push_str(str::from_utf8(&chunk).unwrap()),
+                None => return messages,
+            }
+        }
+    }
+
+    /// Send a modern request, and return its response before its body.
+    async fn open(url: &str, body: &Value) -> reqwest::Response {
+        let mut request = HttpClient::new().post(url).json(body);
+        for (name, value) in mirrored(body) {
+            request = request.header(name, value);
+        }
+        request.send().await.expect("post")
+    }
+
+    #[tokio::test]
+    async fn stopping_the_server_ends_a_subscription_with_its_result() {
+        let (server, url) = serve(SupportedProtocolVersions::default()).await;
+        let listen = request(
+            "subscriptions/listen",
+            json!({"notifications": {"toolsListChanged": true}}),
+            "2026-07-28",
+        );
+        let mut stream = open(&url, &listen).await;
+        let acknowledged = read_messages(&mut stream, 1).await;
+        assert_eq!(
+            acknowledged[0]["method"],
+            "notifications/subscriptions/acknowledged"
+        );
+
+        let (stopped, rest) = timeout(Duration::from_secs(5), async {
+            join!(server.stop(), read_messages(&mut stream, usize::MAX))
+        })
+        .await
+        .expect("the server stops while a subscription is open");
+        stopped.unwrap();
+        assert_eq!(rest.len(), 1, "{rest:?}");
+        assert_eq!(rest[0]["id"], 1);
+        assert_eq!(rest[0]["result"]["resultType"], "complete");
+        assert_eq!(
+            rest[0]["result"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_the_server_cancels_the_running_requests() {
+        for versions in [
+            SupportedProtocolVersions::modern_only(),
+            SupportedProtocolVersions::legacy_only(),
+        ] {
+            let (events_tx, mut events) = mpsc::unbounded_channel();
+            let (server, url) = serve_with(versions.clone(), Some(events_tx)).await;
+            let client = connect(&url, versions).await;
+            let request = CustomRequest::new("test/wait", ())
+                .unwrap()
+                .without_timeout();
+            let stop = async {
+                assert_eq!(events.recv().await, Some("started"));
+                server.stop().await.unwrap();
+                assert_eq!(events.recv().await, Some("cancelled"));
+            };
+            let (result, ()) = timeout(Duration::from_secs(5), async {
+                join!(client.send_request::<Value>(request), stop)
+            })
+            .await
+            .expect("the server stops while a request runs");
+            result.unwrap_err();
+        }
     }
 
     /// A server with a tool that mirrors `region` into a header, and a tool
@@ -396,6 +795,8 @@ mod tests {
     struct HeaderServer {
         /// How many times the server listed its tools.
         lists: Arc<AtomicUsize>,
+        /// How long the server takes before it refuses anything.
+        delay: Duration,
     }
 
     #[async_trait]
@@ -410,6 +811,7 @@ mod tests {
             _cursor: Option<schema::Cursor>,
         ) -> Result<ListToolsResult> {
             self.lists.fetch_add(1, Ordering::SeqCst);
+            sleep(self.delay).await;
             let sql = ToolSchema(json!({
                 "type": "object",
                 "properties": {
@@ -425,12 +827,27 @@ mod tests {
                 .with_tools(vec![Tool::new("sql", sql), Tool::new("bad", bad)]))
         }
 
-        async fn call_tool(
+        async fn custom_request(
             &self,
             _ctx: &ServerCtx,
-            _name: String,
+            method: &str,
+            _params: Option<Value>,
+        ) -> Result<Value> {
+            sleep(self.delay).await;
+            Err(tmcp::Error::MethodNotFound(method.to_owned()))
+        }
+
+        async fn call_tool(
+            &self,
+            ctx: &ServerCtx,
+            name: String,
             arguments: Option<Arguments>,
         ) -> Result<CallToolResponse> {
+            if name == "ask" {
+                sleep(self.delay).await;
+                ctx.elicit(ElicitRequestParams::form("name?", ElicitSchema::new()))
+                    .await?;
+            }
             let region = arguments
                 .and_then(|arguments| arguments.get::<String>("region"))
                 .unwrap_or_default();
@@ -441,11 +858,12 @@ mod tests {
     }
 
     /// Serve the header test server, and return its URL and list counter.
-    async fn serve_headers() -> (ServerHandle, String, Arc<AtomicUsize>) {
+    async fn serve_headers(delay: Duration) -> (ServerHandle, String, Arc<AtomicUsize>) {
         let lists = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&lists);
         let handle = Server::new(move || HeaderServer {
             lists: Arc::clone(&counter),
+            delay,
         })
         .serve_http("127.0.0.1:0")
         .await
@@ -456,7 +874,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_client_mirrors_annotated_arguments_into_headers() {
-        let (_server, url, lists) = serve_headers().await;
+        let (_server, url, lists) = serve_headers(Duration::ZERO).await;
         let client = connect(&url, SupportedProtocolVersions::default()).await;
         let call = || client.call_tool("sql", json!({"region": "Hello, 世界", "query": "x"}));
 
@@ -479,7 +897,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_server_checks_parameter_headers_against_the_body() {
-        let (_server, url, _lists) = serve_headers().await;
+        let (_server, url, _lists) = serve_headers(Duration::ZERO).await;
         let standard = [
             ("MCP-Protocol-Version", "2026-07-28"),
             ("Mcp-Method", "tools/call"),
@@ -507,6 +925,14 @@ mod tests {
             ),
             (&region, with(&[]), 400),
             (&region, with(&[("Mcp-Param-Region", "eu-west1")]), 400),
+            (
+                &region,
+                with(&[
+                    ("Mcp-Param-Region", "eu-west1"),
+                    ("Mcp-Param-Region", "us-west1"),
+                ]),
+                400,
+            ),
             (
                 &region,
                 with(&[("Mcp-Param-Region", "=?base64?!!!?=")]),

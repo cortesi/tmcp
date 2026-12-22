@@ -8,13 +8,23 @@ pub fn is_loopback_http_url(value: &str) -> bool {
         if !matches!(url.scheme(), "http" | "https") {
             return false;
         }
-        match url.host() {
-            Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-            Some(Host::Ipv4(address)) => address.is_loopback(),
-            Some(Host::Ipv6(address)) => address.is_loopback(),
-            None => false,
-        }
+        url.host().is_some_and(|host| is_loopback(&host))
     })
+}
+
+/// Return whether a host name, as in a URL, means the local loopback
+/// interface.
+pub fn is_loopback_host(host: &str) -> bool {
+    Host::parse(host).is_ok_and(|host| is_loopback(&host))
+}
+
+/// Return whether a parsed host means the local loopback interface.
+fn is_loopback<S: AsRef<str>>(host: &Host<S>) -> bool {
+    match host {
+        Host::Domain(domain) => domain.as_ref().eq_ignore_ascii_case("localhost"),
+        Host::Ipv4(address) => address.is_loopback(),
+        Host::Ipv6(address) => address.is_loopback(),
+    }
 }
 
 #[cfg(test)]

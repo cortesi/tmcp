@@ -2,3 +2,4 @@
 //! and the standing GET stream with its replay.
 
 pub mod client;
+pub mod server;
