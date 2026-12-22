@@ -19,12 +19,14 @@ use axum::{
 };
 use futures::{FutureExt as _, Stream};
 use tmcp::{
-    Error, ModernEndpoint, ParamHeaders, RequestContext, RequestPrincipal, SubscriptionSink,
-    error_response, notification_message,
+    Error, RequestContext, RequestPrincipal,
     schema::{
-        Era, HEADER_MISMATCH, JSONRPCMessage, JSONRPCRequest, JSONRPCResponse,
-        MCP_PARAM_HEADER_PREFIX, METHOD_NOT_FOUND, MISSING_REQUIRED_CLIENT_CAPABILITY,
-        ProtocolVersion, ServerNotification, UNSUPPORTED_PROTOCOL_VERSION,
+        HEADER_MISMATCH, JSONRPCMessage, JSONRPCRequest, JSONRPCResponse, MCP_PARAM_HEADER_PREFIX,
+        METHOD_NOT_FOUND, MISSING_REQUIRED_CLIENT_CAPABILITY, ProtocolVersion, ServerNotification,
+        UNSUPPORTED_PROTOCOL_VERSION,
+    },
+    transport::{
+        ModernEndpoint, ModernRequest, ParamHeaders, error_response, notification_message,
     },
 };
 use tokio::{sync::mpsc, task::yield_now};
@@ -156,35 +158,6 @@ fn notification_event(notification: &ServerNotification) -> Event {
     event(&notification_message(notification))
 }
 
-/// Turn one notification of a request into the events of its own stream.
-///
-/// A change notification goes to the subscriptions that asked for it, not to
-/// the stream of the request that emitted it. An acknowledgment opens its
-/// subscription and goes to its own stream.
-fn forward(endpoint: &ModernEndpoint, notification: &ServerNotification) -> Vec<Event> {
-    if matches!(
-        notification,
-        ServerNotification::ToolListChanged { .. }
-            | ServerNotification::PromptListChanged { .. }
-            | ServerNotification::ResourceListChanged { .. }
-            | ServerNotification::ResourceUpdated { .. }
-    ) {
-        endpoint.route_notification(notification);
-        return Vec::new();
-    }
-    if matches!(
-        notification,
-        ServerNotification::SubscriptionsAcknowledged { .. }
-    ) {
-        return endpoint
-            .route_notification(notification)
-            .iter()
-            .map(notification_event)
-            .collect();
-    }
-    vec![notification_event(notification)]
-}
-
 /// The future that serves one request.
 type Serving = Pin<Box<dyn Future<Output = JSONRPCResponse> + Send>>;
 
@@ -194,7 +167,7 @@ pub async fn serve(
     headers: &HeaderMap,
     request: JSONRPCRequest,
     routed: Result<RequestContext, Error>,
-    mut extensions: http::Extensions,
+    extensions: http::Extensions,
     principal: Option<String>,
     keep_alive: Duration,
 ) -> Response {
@@ -207,52 +180,31 @@ pub async fn serve(
                 Error::MethodNotFound(_) => StatusCode::NOT_FOUND,
                 _ => StatusCode::BAD_REQUEST,
             };
-            return json(status, error_response(Era::Modern, id, error));
+            return json(status, error_response(id, error));
         }
     };
-    match param_headers(headers) {
-        // The endpoint checks the parameter headers of a tool call against
-        // the tool's annotations.
-        Ok(params) if request.request.method == "tools/call" => {
-            extensions.insert(params);
-        }
-        Ok(_) => {}
-        Err(error) => {
-            return json(
-                StatusCode::BAD_REQUEST,
-                error_response(Era::Modern, id, error),
-            );
-        }
-    }
-    if let Some(principal) = principal {
-        extensions.insert(RequestPrincipal(principal));
-    }
-    let (subscription_tx, subscription_rx) = mpsc::unbounded_channel();
-    let listens = request.request.method == "subscriptions/listen";
-    if listens {
-        extensions.insert(SubscriptionSink(subscription_tx));
-    }
+    let param_headers = match param_headers(headers) {
+        Ok(param_headers) => param_headers,
+        Err(error) => return json(StatusCode::BAD_REQUEST, error_response(id, error)),
+    };
     let (notification_tx, mut notification_rx) = mpsc::channel(NOTIFICATION_BUFFER);
     let cancel = CancellationToken::new();
     let guard = cancel.clone().drop_guard();
+    let request = ModernRequest {
+        request,
+        context: request_context,
+        principal: principal.map(RequestPrincipal),
+        param_headers,
+        extensions,
+        cancel,
+        notifications: notification_tx,
+    };
     // The request runs on its own task, as on a stream transport, so that a
     // closed stream cancels it and the handler can finish its cleanup.
-    let serving_endpoint = Arc::clone(&endpoint);
-    let task = tokio::spawn(async move {
-        serving_endpoint
-            .serve(
-                request,
-                request_context,
-                extensions,
-                cancel,
-                notification_tx,
-            )
-            .await
-    });
+    let task = tokio::spawn(async move { endpoint.serve(request).await });
     let mut serving: Serving = Box::pin(async move {
         task.await.unwrap_or_else(|error| {
             error_response(
-                Era::Modern,
                 id,
                 Error::InternalError(format!("the request failed: {error}")),
             )
@@ -268,7 +220,7 @@ pub async fn serve(
             response = Some(ready);
         }
         while let Ok(notification) = notification_rx.try_recv() {
-            first.extend(forward(&endpoint, &notification));
+            first.push(notification_event(&notification));
         }
         if response.is_some() || !first.is_empty() || turn == PROMPT_TURNS {
             break;
@@ -282,15 +234,7 @@ pub async fn serve(
         return json(status_of(response), response.clone());
     }
 
-    let stream = sse_stream(
-        endpoint,
-        first,
-        response,
-        serving,
-        notification_rx,
-        subscription_rx,
-        guard,
-    );
+    let stream = sse_stream(first, response, serving, notification_rx, guard);
     let mut sse = Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(keep_alive))
         .into_response();
@@ -300,17 +244,15 @@ pub async fn serve(
 }
 
 /// Return the SSE stream of a request: its first events, its later
-/// notifications and subscription copies, and its response, which ends it.
+/// notifications, and its response, which ends it.
 ///
 /// Dropping the stream, when the client closes it, drops `guard`, which
 /// cancels the request.
 fn sse_stream(
-    endpoint: Arc<ModernEndpoint>,
     first: Vec<Event>,
     response: Option<JSONRPCResponse>,
     mut serving: Serving,
     mut notification_rx: mpsc::Receiver<ServerNotification>,
-    mut subscription_rx: mpsc::UnboundedReceiver<ServerNotification>,
     guard: DropGuard,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     async_stream::stream! {
@@ -326,18 +268,11 @@ fn sse_stream(
             tokio::select! {
                 biased;
                 Some(notification) = notification_rx.recv() => {
-                    for event in forward(&endpoint, &notification) {
-                        yield Ok(event);
-                    }
-                }
-                Some(notification) = subscription_rx.recv() => {
                     yield Ok(notification_event(&notification));
                 }
                 response = &mut serving => {
                     while let Ok(notification) = notification_rx.try_recv() {
-                        for event in forward(&endpoint, &notification) {
-                            yield Ok(event);
-                        }
+                        yield Ok(notification_event(&notification));
                     }
                     yield Ok(event(&JSONRPCMessage::Response(response)));
                     return;

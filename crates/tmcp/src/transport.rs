@@ -20,6 +20,16 @@ use crate::{
     codec::{Frame, JsonRpcCodec},
     schema::JSONRPCMessage,
 };
+/// The hooks of a transport whose requests each arrive on their own, for the
+/// HTTP transport of `tmcp-http`. Not a stable API.
+#[doc(hidden)]
+pub use crate::{
+    jsonrpc::{error_response, notification_message},
+    server::{
+        NotificationFanout,
+        endpoint::{ModernEndpoint, ModernRequest, ParamHeaders},
+    },
+};
 
 /// A received JSON-RPC message plus transport-specific metadata.
 ///

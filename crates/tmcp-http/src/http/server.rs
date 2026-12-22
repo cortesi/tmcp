@@ -37,8 +37,11 @@ use axum::{
 use dashmap::DashMap;
 use futures::{Sink, SinkExt, Stream, StreamExt, channel::mpsc};
 use tmcp::{
-    Error, ModernEndpoint, NotificationFanout, Result, Server, ServerHandle, error_response,
-    transport::{IncomingMessage, Transport, TransportStream},
+    Error, Result, Server, ServerHandle,
+    transport::{
+        IncomingMessage, ModernEndpoint, NotificationFanout, Transport, TransportStream,
+        error_response,
+    },
 };
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::interval};
 use tokio_util::sync::CancellationToken;
@@ -424,7 +427,7 @@ impl HttpServer {
             }
             // The subscriptions of modern clients receive their copies on
             // their own streams.
-            endpoint.route_notification(notification);
+            endpoint.notify(notification);
         })
     }
 
@@ -445,6 +448,7 @@ impl HttpServer {
 
         info!("HTTP server listening on {}", bound_addr);
         let shutdown = self.state.shutdown.clone();
+        let endpoint = Arc::clone(&self.state.endpoint);
         let task = tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
@@ -454,6 +458,8 @@ impl HttpServer {
             {
                 error!("HTTP server error: {}", e);
             }
+            // The watchdog stops the endpoint; the listener ends after it.
+            endpoint.shutdown().await;
         });
 
         Ok((task, bound_addr))
@@ -507,9 +513,11 @@ fn spawn_session_cleanup(state: &HttpServerState) {
     });
 }
 
-/// Stop all sessions when the master shutdown token fires.
+/// Stop all sessions and the modern endpoint when the master shutdown token
+/// fires.
 fn spawn_shutdown_watchdog(state: &HttpServerState) {
     let sessions = state.sessions.clone();
+    let endpoint = Arc::clone(&state.endpoint);
     let shutdown = state.shutdown.clone();
     tokio::spawn(async move {
         shutdown.cancelled().await;
@@ -517,6 +525,7 @@ fn spawn_shutdown_watchdog(state: &HttpServerState) {
             entry.value().handle.signal_stop();
         }
         sessions.clear();
+        endpoint.shutdown().await;
     });
 }
 
@@ -716,7 +725,7 @@ fn modern_only_post(state: &HttpServerState, message: &JSONRPCMessage) -> Respon
             "the request has no io.modelcontextprotocol/protocolVersion in _meta".to_owned(),
         )
     };
-    let response = error_response(Era::Modern, request.id.clone(), error);
+    let response = error_response(request.id.clone(), error);
     (
         StatusCode::BAD_REQUEST,
         Json(JSONRPCMessage::Response(response)),

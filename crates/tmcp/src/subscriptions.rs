@@ -1,11 +1,10 @@
-//! Subscriptions: change notifications on a long-lived `subscriptions/listen`
-//! request.
+//! Subscriptions of a client: change notifications on a long-lived
+//! `subscriptions/listen` request.
 //!
-//! A modern server sends list changes and resource updates only to the
-//! subscriptions that asked for them, each tagged with its subscription ID,
-//! and only after the acknowledgment that opens the subscription. A legacy
-//! connection has no subscriptions: the client emulates one from the
-//! notifications of the connection.
+//! A modern server tags each notification with its subscription, and sends the
+//! acknowledgment that opens the subscription first. A legacy connection has
+//! no subscriptions: the client emulates one from the notifications of the
+//! connection.
 
 use std::{
     collections::HashMap,
@@ -25,203 +24,13 @@ use tokio::{runtime::Handle, sync::mpsc};
 
 use crate::{
     Result,
-    jsonrpc::create_jsonrpc_notification,
     request_handler::{Pending, RequestHandler, error_from_response},
     schema::{
-        ClientRequest, EmptyResult, JSONRPCMessage, JSONRPCResponse, RequestId, ServerCapabilities,
-        ServerNotification, SubscriptionFilter, TASKS_EXTENSION, subscription_id,
-        subscription_meta,
+        ClientRequest, EmptyResult, JSONRPCResponse, RequestId, ServerNotification,
+        SubscriptionFilter, subscription_id,
     },
+    server::subscriptions::matches,
 };
-
-/// Return the subset of `requested` that a server with `capabilities`
-/// honors.
-pub fn accept(
-    requested: &SubscriptionFilter,
-    capabilities: &ServerCapabilities,
-) -> SubscriptionFilter {
-    let listed = |requested: Option<bool>, list_changed: Option<bool>| {
-        (requested == Some(true) && list_changed == Some(true)).then_some(true)
-    };
-    let subscribe = capabilities
-        .resources
-        .as_ref()
-        .and_then(|resources| resources.subscribe)
-        == Some(true);
-    SubscriptionFilter {
-        tools_list_changed: listed(
-            requested.tools_list_changed,
-            capabilities
-                .tools
-                .as_ref()
-                .and_then(|tools| tools.list_changed),
-        ),
-        prompts_list_changed: listed(
-            requested.prompts_list_changed,
-            capabilities
-                .prompts
-                .as_ref()
-                .and_then(|prompts| prompts.list_changed),
-        ),
-        resources_list_changed: listed(
-            requested.resources_list_changed,
-            capabilities
-                .resources
-                .as_ref()
-                .and_then(|resources| resources.list_changed),
-        ),
-        resource_subscriptions: requested
-            .resource_subscriptions
-            .clone()
-            .filter(|uris| subscribe && !uris.is_empty()),
-        task_ids: requested
-            .task_ids
-            .clone()
-            .filter(|ids| !ids.is_empty() && capabilities.supports_extension(TASKS_EXTENSION)),
-        _extra: requested._extra.clone(),
-    }
-}
-
-/// Return whether a subscription with `filter` receives `notification`.
-pub fn matches(filter: &SubscriptionFilter, notification: &ServerNotification) -> bool {
-    match notification {
-        ServerNotification::ToolListChanged { .. } => filter.tools_list_changed == Some(true),
-        ServerNotification::PromptListChanged { .. } => filter.prompts_list_changed == Some(true),
-        ServerNotification::ResourceListChanged { .. } => {
-            filter.resources_list_changed == Some(true)
-        }
-        ServerNotification::ResourceUpdated { uri, .. } => filter
-            .resource_subscriptions
-            .as_ref()
-            .is_some_and(|uris| uris.iter().any(|subscribed| subscribed == uri)),
-        ServerNotification::TaskStatus { params } => filter
-            .task_ids
-            .as_ref()
-            .is_some_and(|ids| ids.contains(&params.task_id)),
-        _ => false,
-    }
-}
-
-/// Return `notification` with the subscription ID `id` in its `_meta`.
-fn tagged(notification: &ServerNotification, id: &RequestId) -> ServerNotification {
-    let mut notification = notification.clone();
-    let meta = match &mut notification {
-        ServerNotification::ToolListChanged { _meta }
-        | ServerNotification::PromptListChanged { _meta }
-        | ServerNotification::ResourceListChanged { _meta }
-        | ServerNotification::ResourceUpdated { _meta, .. } => _meta,
-        ServerNotification::TaskStatus { params } => &mut params._meta,
-        _ => return notification,
-    };
-    meta.get_or_insert_with(Map::new)
-        .extend(subscription_meta(id));
-    notification
-}
-
-/// One subscription of a server connection.
-struct Entry {
-    /// The notification types that the server agreed to send.
-    filter: SubscriptionFilter,
-    /// Whether the acknowledgment has gone out; no notification goes before
-    /// it.
-    acknowledged: bool,
-    /// The stream of a subscription that has its own, such as the response
-    /// stream of an HTTP request; `None` on a stream transport, whose
-    /// connection carries the notifications.
-    sink: Option<mpsc::UnboundedSender<ServerNotification>>,
-}
-
-/// The stream of one subscription, for a transport whose requests each have
-/// their own response stream.
-///
-/// A transport puts it into the extensions of a `subscriptions/listen`
-/// request; the change notifications of the subscription then go to it. A
-/// hook for the HTTP transport of `tmcp-http`. Not a stable API.
-#[doc(hidden)]
-#[derive(Clone)]
-pub struct SubscriptionSink(pub mpsc::UnboundedSender<ServerNotification>);
-
-/// The open subscriptions of a server connection.
-#[derive(Default)]
-pub struct SubscriptionHub {
-    /// The subscriptions, keyed by the ID of their `subscriptions/listen`
-    /// request.
-    entries: Mutex<HashMap<RequestId, Entry>>,
-}
-
-impl SubscriptionHub {
-    /// Open the subscription `id` with the accepted `filter`, delivered to
-    /// `sink` or to the connection. It receives no notification before its
-    /// acknowledgment goes out.
-    pub fn open(
-        &self,
-        id: RequestId,
-        filter: SubscriptionFilter,
-        sink: Option<mpsc::UnboundedSender<ServerNotification>>,
-    ) {
-        self.entries.lock().expect("subscription hub lock").insert(
-            id,
-            Entry {
-                filter,
-                acknowledged: false,
-                sink,
-            },
-        );
-    }
-
-    /// Close the subscription `id`.
-    pub fn close(&self, id: &RequestId) {
-        self.entries
-            .lock()
-            .expect("subscription hub lock")
-            .remove(id);
-    }
-
-    /// Return the resource URIs that the open subscriptions follow.
-    pub fn resource_uris(&self) -> Vec<String> {
-        let entries = self.entries.lock().expect("subscription hub lock");
-        let mut uris: Vec<String> = entries
-            .values()
-            .flat_map(|entry| entry.filter.resource_subscriptions.iter().flatten())
-            .cloned()
-            .collect();
-        uris.sort();
-        uris.dedup();
-        uris
-    }
-
-    /// Route a notification to the open subscriptions, and return the copies
-    /// for the connection: the acknowledgment of one subscription, or a
-    /// change notification tagged for each acknowledged subscription that
-    /// asked for it. A subscription with its own sink receives its copy
-    /// there.
-    pub fn route(&self, notification: &ServerNotification) -> Vec<ServerNotification> {
-        let mut entries = self.entries.lock().expect("subscription hub lock");
-        if let ServerNotification::SubscriptionsAcknowledged { _meta, .. } = notification {
-            return match subscription_id(_meta.as_ref())
-                .and_then(|id| entries.get_mut(&id).map(|entry| (id, entry)))
-            {
-                Some((_, entry)) => {
-                    entry.acknowledged = true;
-                    vec![notification.clone()]
-                }
-                None => Vec::new(),
-            };
-        }
-        let mut copies = Vec::new();
-        for (id, entry) in entries.iter() {
-            if !entry.acknowledged || !matches(&entry.filter, notification) {
-                continue;
-            }
-            let copy = tagged(notification, id);
-            match &entry.sink {
-                Some(sink) => drop(sink.send(copy)),
-                None => copies.push(copy),
-            }
-        }
-        copies
-    }
-}
 
 /// The delivery of one subscription in a client.
 struct Delivery {
@@ -456,66 +265,5 @@ impl Drop for Subscription {
                 }
             });
         }
-    }
-}
-
-/// Return the wire message of a server notification. A hook for the HTTP
-/// transport of `tmcp-http`. Not a stable API.
-#[doc(hidden)]
-pub fn notification_message(notification: &ServerNotification) -> JSONRPCMessage {
-    JSONRPCMessage::Notification(create_jsonrpc_notification(notification))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn caps() -> ServerCapabilities {
-        ServerCapabilities::default()
-            .with_tools_list_changed()
-            .with_resources_subscribe()
-    }
-
-    #[test]
-    fn the_server_accepts_what_it_supports() {
-        let requested = SubscriptionFilter::default()
-            .with_tools_list_changed()
-            .with_prompts_list_changed()
-            .with_resource("file:///a");
-        let accepted = accept(&requested, &caps());
-        assert_eq!(accepted.tools_list_changed, Some(true));
-        assert_eq!(accepted.prompts_list_changed, None);
-        assert_eq!(
-            accepted.resource_subscriptions,
-            Some(vec!["file:///a".to_owned()])
-        );
-    }
-
-    #[test]
-    fn nothing_goes_before_the_acknowledgment() {
-        let hub = SubscriptionHub::default();
-        let id = RequestId::Number(4);
-        hub.open(
-            id.clone(),
-            SubscriptionFilter::default().with_tools_list_changed(),
-            None,
-        );
-        let change = ServerNotification::tool_list_changed();
-        assert!(hub.route(&change).is_empty());
-        let ack = ServerNotification::SubscriptionsAcknowledged {
-            notifications: SubscriptionFilter::default(),
-            _meta: Some(subscription_meta(&id)),
-        };
-        assert_eq!(hub.route(&ack).len(), 1);
-        let routed = hub.route(&change);
-        assert_eq!(routed.len(), 1);
-        let ServerNotification::ToolListChanged { _meta } = &routed[0] else {
-            panic!("not a list change")
-        };
-        assert_eq!(subscription_id(_meta.as_ref()), Some(id));
-        assert!(
-            hub.route(&ServerNotification::prompt_list_changed())
-                .is_empty()
-        );
     }
 }

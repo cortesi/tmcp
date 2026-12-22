@@ -3045,16 +3045,19 @@ name = "tmcp"
 version = "0.6.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "dashmap",
  "futures",
  "getrandom 0.3.4",
+ "hmac 0.13.0",
  "http",
  "rmcp",
  "schemars",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tmcp-core",
  "tmcp-macros",
  "tokio",
@@ -3069,7 +3072,6 @@ name = "tmcp-core"
 version = "0.6.0"
 dependencies = [
  "base64 0.23.1",
- "hmac 0.13.0",
  "jsonschema",
  "mime_guess",
  "owo-colors",

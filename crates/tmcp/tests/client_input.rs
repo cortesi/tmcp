@@ -74,8 +74,8 @@ mod tests {
                 // Explicit input-required result: the handler runs again.
                 "explicit" => match ctx.input::<ElicitResult>("name")? {
                     Some(answer) => {
-                        let state = ctx.request_state().unwrap_or("none");
-                        format!("Hi, {} ({state})", name_of(&answer))
+                        let state = ctx.input_state::<String>()?;
+                        format!("Hi, {} ({})", name_of(&answer), state.unwrap_or_default())
                     }
                     None => {
                         return Err(InputRequiredResult::new()
@@ -123,7 +123,7 @@ mod tests {
                     .elicit("name", name_form())
                     .with_state(&"step-1")?)?
             };
-            let state = ctx.request_state().unwrap_or("none");
+            let state = ctx.input_state::<String>()?.unwrap_or_default();
             Ok(CallToolResult::new()
                 .with_text_content(format!("Hi, {} ({state})", name_of(&answer))))
         }
@@ -227,7 +227,7 @@ mod tests {
                 .call_tool("explicit", json!({}))
                 .await
                 .expect("explicit");
-            assert_eq!(result.text(), Some("Hi, octocat (\"step-1\")"));
+            assert_eq!(result.text(), Some("Hi, octocat (step-1)"));
         }
     }
 
@@ -240,7 +240,7 @@ mod tests {
             let (client, _server) = connect_to(Server::new(|| AskingTools), versions).await;
             for (tool, text) in [
                 ("greet", "Hello, octocat"),
-                ("explicit", "Hi, octocat (\"step-1\")"),
+                ("explicit", "Hi, octocat (step-1)"),
             ] {
                 let result = client.call_tool(tool, json!({})).await.expect(tool);
                 assert_eq!(result.text(), Some(text));
@@ -304,7 +304,7 @@ mod tests {
             .unwrap();
         assert_eq!(request["method"], "elicitation/create");
         let state = result["requestState"].as_str().unwrap().to_owned();
-        assert!(state.starts_with("tmcp1."));
+        assert!(state.contains('.'), "a payload and its tag: {state}");
 
         // A retry without the answer asks again.
         call(
@@ -347,7 +347,7 @@ mod tests {
             &mut conn,
             1,
             json!({"elicitation": {}}),
-            json!({"requestState": "tmcp1.forged.tag"}),
+            json!({"requestState": "forged.tag"}),
         )
         .await;
         assert_eq!(conn.recv().await["error"]["code"], -32602);

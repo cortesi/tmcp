@@ -115,6 +115,16 @@ where
     }
 }
 
+/// Return the wire message of a server notification.
+pub fn notification_message(notification: &ServerNotification) -> JSONRPCMessage {
+    JSONRPCMessage::Notification(create_jsonrpc_notification(notification))
+}
+
+/// Return the response of a modern request that `error` answers.
+pub fn error_response(id: RequestId, error: Error) -> JSONRPCResponse {
+    jsonrpc_response_in::<()>(Era::Modern, id, Err(error))
+}
+
 /// Trait to identify notification types and their methods
 pub trait NotificationTrait: serde::Serialize {
     /// Return the JSON-RPC method name for this notification.

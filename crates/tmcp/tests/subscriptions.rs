@@ -2,10 +2,12 @@
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use async_trait::async_trait;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use tmcp::{
-        Arguments, Client, Group, Result, Server, ServerCtx, ServerHandle, ServerHandler,
+        Arguments, Client, Error, Group, Result, Server, ServerCtx, ServerHandle, ServerHandler,
         ToolResult, ToolSet, group, mcp_server,
         schema::{
             self, CallToolResponse, CallToolResult, ServerDescription, ServerNotification,
@@ -13,7 +15,7 @@ mod tests {
         },
         testutils::{WireConnection, make_duplex_pair},
     };
-    use tokio::sync::mpsc;
+    use tokio::{sync::mpsc, time::sleep};
 
     /// A server whose `change` tool emits change notifications.
     struct ChangingServer {
@@ -33,9 +35,13 @@ mod tests {
         async fn call_tool(
             &self,
             ctx: &ServerCtx,
-            _name: String,
+            name: String,
             _arguments: Option<Arguments>,
         ) -> Result<CallToolResponse> {
+            if let Some(uri) = name.strip_prefix("update ") {
+                ctx.notify(ServerNotification::resource_updated(uri))?;
+                return Ok(CallToolResult::new().with_text_content("updated").into());
+            }
             ctx.notify(ServerNotification::prompt_list_changed())?;
             ctx.notify(ServerNotification::resource_updated("file:///b"))?;
             ctx.notify(ServerNotification::resource_updated("file:///a"))?;
@@ -50,12 +56,14 @@ mod tests {
             _ctx: &ServerCtx,
             uris: &[String],
         ) -> Result<()> {
+            if uris.iter().any(|uri| uri == "file:///refused") {
+                return Err(Error::InvalidParams("refused".to_owned()));
+            }
+            if uris == ["file:///slow"] {
+                // A second subscription opens meanwhile.
+                sleep(Duration::from_secs(1)).await;
+            }
             drop(self.followed.send(uris.to_vec()));
-            Ok(())
-        }
-
-        async fn subscribe_resource(&self, _ctx: &ServerCtx, uri: String) -> Result<()> {
-            drop(self.followed.send(vec![uri]));
             Ok(())
         }
     }
@@ -170,6 +178,176 @@ mod tests {
             Some(schema::RequestId::String("sub-1".to_owned()))
         );
         assert_eq!(conn.recv().await["id"], 2);
+    }
+
+    /// Start a changing server on the wire, with its reports.
+    async fn wire() -> (WireConnection, mpsc::UnboundedReceiver<Vec<String>>) {
+        let (followed_tx, followed_rx) = mpsc::unbounded_channel();
+        let conn = WireConnection::start_server(Server::new(move || ChangingServer {
+            followed: followed_tx.clone(),
+        }))
+        .await
+        .expect("start server");
+        (conn, followed_rx)
+    }
+
+    /// Return a modern request of `method` with `params`.
+    fn modern(id: i64, method: &str, mut params: Value) -> Value {
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {
+                "extensions": {"io.modelcontextprotocol/tasks": {}}
+            }
+        });
+        json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    }
+
+    /// Return a `subscriptions/listen` request with the filter `notifications`.
+    fn listen(id: i64, notifications: &Value) -> Value {
+        modern(
+            id,
+            "subscriptions/listen",
+            json!({"notifications": notifications}),
+        )
+    }
+
+    /// Return a modern call that updates the resource `uri`.
+    fn update(id: i64, uri: &str) -> Value {
+        modern(id, "tools/call", json!({"name": format!("update {uri}")}))
+    }
+
+    #[tokio::test]
+    async fn the_acknowledgment_names_only_what_the_server_sends() {
+        let (mut conn, _followed) = wire().await;
+        conn.send(&listen(
+            1,
+            &json!({
+                "toolsListChanged": true,
+                "eventsListChanged": true,
+                "taskIds": ["unknown"]
+            }),
+        ))
+        .await;
+        let ack = conn.recv().await;
+        assert_eq!(
+            ack["params"]["notifications"],
+            json!({"toolsListChanged": true})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_subscription_leaves_nothing_behind() {
+        let (mut conn, mut followed) = wire().await;
+        conn.send(&listen(
+            1,
+            &json!({"resourceSubscriptions": ["file:///refused"]}),
+        ))
+        .await;
+        assert_eq!(conn.recv().await["error"]["code"], -32602);
+        conn.send(&listen(2, &json!({"resourceSubscriptions": ["file:///a"]})))
+            .await;
+        assert_eq!(
+            conn.recv().await["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+            2
+        );
+        assert_eq!(followed.recv().await.unwrap(), ["file:///a"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_handler_hears_of_the_followed_resources_in_order() {
+        let (mut conn, mut followed) = wire().await;
+        for (id, uri) in [(1, "file:///slow"), (2, "file:///a")] {
+            conn.send(&listen(id, &json!({"resourceSubscriptions": [uri]})))
+                .await;
+        }
+        for _ in 0..2 {
+            conn.recv().await;
+        }
+        let mut last = followed.recv().await.unwrap();
+        while let Ok(next) = followed.try_recv() {
+            last = next;
+        }
+        assert_eq!(last, ["file:///a", "file:///slow"]);
+    }
+
+    #[tokio::test]
+    async fn stopping_the_server_closes_its_subscriptions() {
+        let (mut conn, _followed) = wire().await;
+        conn.send(&listen(1, &json!({"toolsListChanged": true})))
+            .await;
+        conn.recv().await;
+        conn.server.signal_stop();
+        let notice = conn.recv().await;
+        assert_eq!(notice["method"], "notifications/cancelled");
+        assert_eq!(notice["params"]["requestId"], 1);
+        let closing = conn.recv().await;
+        assert_eq!(closing["id"], 1);
+        assert_eq!(
+            closing["result"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn an_update_of_a_sub_resource_reaches_its_followers() {
+        let (mut conn, _followed) = wire().await;
+        conn.send(&listen(
+            1,
+            &json!({"resourceSubscriptions": ["file:///dir"]}),
+        ))
+        .await;
+        conn.recv().await;
+        conn.send(&update(2, "file:///dirty")).await;
+        assert_eq!(conn.recv().await["id"], 2);
+        conn.send(&update(3, "file:///dir/a")).await;
+        let (first, second) = (conn.recv().await, conn.recv().await);
+        let change = if first["id"] == 3 { second } else { first };
+        assert_eq!(change["params"]["uri"], "file:///dir/a");
+    }
+
+    #[tokio::test]
+    async fn a_legacy_client_receives_the_updates_that_it_subscribed_to() {
+        let (mut conn, mut followed) = wire().await;
+        let legacy = |id: i64, method: &str, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        conn.send(&legacy(
+            0,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "wire", "version": "1"}
+            }),
+        ))
+        .await;
+        conn.recv().await;
+        conn.send(&legacy(
+            1,
+            "resources/subscribe",
+            json!({"uri": "file:///a"}),
+        ))
+        .await;
+        assert_eq!(conn.recv().await["id"], 1);
+        assert_eq!(followed.recv().await.unwrap(), ["file:///a"]);
+        for (id, uri, delivered) in [(2, "file:///b", false), (3, "file:///a", true)] {
+            conn.send(&legacy(
+                id,
+                "tools/call",
+                json!({"name": format!("update {uri}")}),
+            ))
+            .await;
+            if delivered {
+                assert_eq!(conn.recv().await["params"]["uri"], uri);
+            }
+            assert_eq!(conn.recv().await["id"], id);
+        }
+        conn.send(&legacy(
+            4,
+            "resources/unsubscribe",
+            json!({"uri": "file:///a"}),
+        ))
+        .await;
+        assert_eq!(conn.recv().await["id"], 4);
+        assert!(followed.recv().await.unwrap().is_empty());
     }
 
     /// A server whose operator holds a clone of its tools.

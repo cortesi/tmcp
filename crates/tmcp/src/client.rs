@@ -38,7 +38,8 @@ use crate::{
         ModernMeta, Pending, RequestHandler, TransportSink, error_from_response, timeout_millis,
     },
     schema::{legacy::InitializeResult, *},
-    subscriptions::{self, Subscription, SubscriptionRegistry},
+    server::subscriptions::accept,
+    subscriptions::{Subscription, SubscriptionRegistry},
     transport::{
         GenericDuplex, StdioTransport, StreamTransport, TcpClientTransport, Transport,
         TransportStream,
@@ -1454,7 +1455,7 @@ where
             )
             .await;
         }
-        let accepted = subscriptions::accept(&filter, &server.capabilities);
+        let accepted = accept(&filter, &server.capabilities);
         for uri in accepted.resource_subscriptions.iter().flatten() {
             self.subscribe_resource(uri.clone()).await?;
         }
@@ -1734,7 +1735,7 @@ mod tests {
         let (client_transport, server_transport) = TestTransport::create_pair();
 
         let server = Server::new(TestConnection::default);
-        let server_handle = ServerHandle::new(server, server_transport)
+        let server_handle = ServerHandle::from_transport(server, server_transport)
             .await
             .expect("Failed to start server");
 
@@ -1801,7 +1802,7 @@ mod tests {
 
         // Start server - capabilities come from handler's initialize response
         let server = Server::new(DummyServerHandler::default);
-        let server_handle = ServerHandle::new(server, server_transport)
+        let server_handle = ServerHandle::from_transport(server, server_transport)
             .await
             .expect("Failed to start server");
 
@@ -1869,7 +1870,7 @@ mod tests {
 
         // Start server without tools capability
         let server = Server::new(DummyServerHandler::default);
-        let server_handle = ServerHandle::new(server, server_transport)
+        let server_handle = ServerHandle::from_transport(server, server_transport)
             .await
             .expect("Failed to start server");
 
@@ -1951,7 +1952,7 @@ mod tests {
                 tx: tx_clone.clone(),
             })
         };
-        let server_handle = ServerHandle::new(server, server_transport)
+        let server_handle = ServerHandle::from_transport(server, server_transport)
             .await
             .expect("Failed to start server");
 
@@ -2082,7 +2083,7 @@ mod tests {
         let server_duplex = GenericDuplex::new(server_reader, server_writer);
         let server_transport = Box::new(StreamTransport::new(server_duplex));
 
-        let _server_handle = ServerHandle::new(server, server_transport)
+        let _server_handle = ServerHandle::from_transport(server, server_transport)
             .await
             .expect("Failed to start server");
 
@@ -2196,7 +2197,7 @@ mod tests {
 
         // Create a new test server
         let server = Server::new(TestConnection::default);
-        let _server2 = ServerHandle::new(server, server_transport)
+        let _server2 = ServerHandle::from_transport(server, server_transport)
             .await
             .expect("Failed to start second server");
 
@@ -2401,7 +2402,7 @@ mod tests {
 
         let (client_transport, server_transport) = TestTransport::create_pair();
         let server = Server::new(ErrorConnection::default);
-        let _server_handle = ServerHandle::new(server, server_transport)
+        let _server_handle = ServerHandle::from_transport(server, server_transport)
             .await
             .expect("Failed to start server");
 

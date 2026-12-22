@@ -20,8 +20,8 @@
 //!
 //! ## Transport Options
 //!
-//! - **TCP**: `server.listen_tcp("127.0.0.1:3000")`
-//! - **Stdio**: `server.listen_stdio()` for subprocess integration
+//! - **TCP**: `server.serve_tcp("127.0.0.1:3000")`
+//! - **Stdio**: `server.serve_stdio()` for subprocess integration
 //! - **HTTP**: the `tmcp-http` crate, which also adds OAuth
 //!
 //! ## Crates
@@ -116,8 +116,6 @@ mod context;
 mod custom;
 /// Era routing of server connections.
 mod era;
-/// Held handlers: client input on modern requests.
-mod input;
 /// JSON-RPC message definitions.
 mod jsonrpc;
 /// Operations of the legacy era only.
@@ -128,7 +126,7 @@ mod mcp_api_inspect;
 mod request_handler;
 /// Server implementation and handle types.
 mod server;
-/// Subscriptions to change notifications.
+/// Subscriptions of a client.
 mod subscriptions;
 /// The in-memory store of the Tasks extension.
 mod tasks;
@@ -148,22 +146,18 @@ pub use mcp_api_inspect::{
     collect_client_prompts, collect_client_resource_templates, collect_client_resources,
     collect_client_tools, inspect_client, inspect_server, inspect_server_with,
 };
-#[cfg(unix)]
-pub use server::UnixServerHandle;
-#[doc(hidden)]
-pub use server::{ModernEndpoint, NotificationFanout, ParamHeaders, error_response};
 pub use server::{
-    RequestPrincipal, Server, ServerHandle, TcpServerHandle, handle_custom_request, handle_request,
+    RequestPrincipal, Server, ServerHandle,
+    dispatch::{handle_custom_request, handle_request},
+    listener::ListenerHandle,
 };
 pub use subscriptions::Subscription;
-#[doc(hidden)]
-pub use subscriptions::{SubscriptionSink, notification_message};
 pub use tasks::{TaskHandle, TaskStore};
 pub use tmcp_core::{
     Arguments, AuthChallenge, Error, McpApi, McpApiOptions, McpApiRefreshSnapshot,
-    McpApiRefreshState, McpApiRenderOptions, RequestStateCodec, Result, StateBinding,
-    TOOL_ERROR_INTERNAL, TOOL_ERROR_INVALID_INPUT, TOOL_ERROR_NOT_FOUND, TOOL_ERROR_TIMEOUT,
-    ToolError, ToolResponse, ToolResult, render_mcp_api, schema,
+    McpApiRefreshState, McpApiRenderOptions, Result, TOOL_ERROR_INTERNAL, TOOL_ERROR_INVALID_INPUT,
+    TOOL_ERROR_NOT_FOUND, TOOL_ERROR_TIMEOUT, ToolError, ToolResponse, ToolResult, render_mcp_api,
+    schema,
 };
 pub use tmcp_macros::{
     Group, ToolResponse, delegate_server_handler, group, mcp_server, tool, tool_group, tool_params,

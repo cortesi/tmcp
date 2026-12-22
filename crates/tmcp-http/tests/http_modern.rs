@@ -25,7 +25,7 @@ mod tests {
         },
     };
     use tmcp_http::{ClientHttpExt, ServerHttpExt};
-    use tokio::sync::mpsc;
+    use tokio::{sync::mpsc, time::timeout};
 
     /// A server whose tools log, ask for input, and change the tool list.
     #[derive(Default)]
@@ -80,6 +80,8 @@ mod tests {
                 "greet" => {
                     let form = ElicitRequestParams::form("name?", ElicitSchema::new());
                     let answer = ctx.elicit(form).await?;
+                    ctx.send_progress("greeting");
+                    ctx.send_log(LoggingLevel::Error, "greeting")?;
                     match answer
                         .content
                         .and_then(|content| content.get("name").cloned())
@@ -87,6 +89,11 @@ mod tests {
                         Some(ElicitValue::String(name)) => format!("Hello, {name}"),
                         _ => "Hello".to_owned(),
                     }
+                }
+                "panic" => panic!("a tool panics"),
+                "complete" => {
+                    ctx.notify(ServerNotification::elicitation_complete("e"))?;
+                    "complete".to_owned()
                 }
                 "change" => {
                     ctx.notify(ServerNotification::tool_list_changed())?;
@@ -343,6 +350,134 @@ mod tests {
         assert!(content_type.starts_with("text/event-stream"));
         assert_eq!(messages[0]["method"], "notifications/message");
         assert_eq!(messages[1]["result"]["content"][0]["text"], "logged");
+    }
+
+    /// Return a modern call of the tool `name` with extra params.
+    fn tool_call(id: i64, name: &str, extra: &Value) -> Value {
+        let mut request = json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}},
+                "io.modelcontextprotocol/logLevel": "debug",
+                "progressToken": "p"
+            }}
+        });
+        request["params"]
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        request
+    }
+
+    /// Post a modern call of the tool `name`, and return its messages.
+    async fn post_call(url: &str, id: i64, name: &str, extra: &Value) -> Vec<Value> {
+        let headers = [
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", name),
+        ];
+        let (_, _, messages) = post(url, &tool_call(id, name, extra), &headers).await;
+        messages
+    }
+
+    #[tokio::test]
+    async fn the_messages_of_a_resumed_handler_go_to_the_retry() {
+        let (_server, url) = serve(SupportedProtocolVersions::default()).await;
+        let asked = post_call(&url, 1, "greet", &json!({})).await.remove(0);
+        let key = asked["result"]["inputRequests"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let messages = post_call(
+            &url,
+            2,
+            "greet",
+            &json!({
+                "requestState": asked["result"]["requestState"],
+                "inputResponses": {key: {"action": "accept", "content": {"name": "raw"}}}
+            }),
+        )
+        .await;
+        let methods: Vec<_> = messages
+            .iter()
+            .map(|message| message["method"].as_str().unwrap_or("response"))
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "notifications/progress",
+                "notifications/message",
+                "response"
+            ]
+        );
+        assert_eq!(messages[2]["result"]["content"][0]["text"], "Hello, raw");
+    }
+
+    #[tokio::test]
+    async fn a_panic_answers_the_request() {
+        let (_server, url) = serve(SupportedProtocolVersions::default()).await;
+        let messages = timeout(
+            Duration::from_secs(5),
+            post_call(&url, 1, "panic", &json!({})),
+        )
+        .await
+        .expect("a response");
+        assert_eq!(messages[0]["error"]["code"], -32603);
+    }
+
+    #[tokio::test]
+    async fn a_modern_stream_carries_no_elicitation_completion() {
+        let (_server, url) = serve(SupportedProtocolVersions::default()).await;
+        let messages = post_call(&url, 1, "complete", &json!({})).await;
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0]["id"], 1);
+    }
+
+    #[tokio::test]
+    async fn subscriptions_of_two_clients_are_independent() {
+        let (_server, url) = serve(SupportedProtocolVersions::default()).await;
+        let filter = || SubscriptionFilter::default().with_tools_list_changed();
+        let (first, second) = (
+            connect(&url, SupportedProtocolVersions::default()).await,
+            connect(&url, SupportedProtocolVersions::default()).await,
+        );
+        // Both requests have the same ID, since each client numbers its own.
+        let mut one = first.listen(filter()).await.unwrap();
+        let mut other = second.listen(filter()).await.unwrap();
+        assert_eq!(one.id(), other.id());
+        let caller = connect(&url, SupportedProtocolVersions::default()).await;
+        caller.call_tool("change", json!({})).await.unwrap();
+        for subscription in [&mut one, &mut other] {
+            timeout(Duration::from_secs(5), subscription.next())
+                .await
+                .expect("each subscription receives the change")
+                .unwrap();
+        }
+        drop(one);
+        caller.call_tool("change", json!({})).await.unwrap();
+        timeout(Duration::from_secs(5), other.next())
+            .await
+            .expect("the other subscription goes on")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_the_server_closes_its_subscriptions() {
+        let (server, url) = serve(SupportedProtocolVersions::default()).await;
+        let client = connect(&url, SupportedProtocolVersions::default()).await;
+        let mut subscription = client
+            .listen(SubscriptionFilter::default().with_tools_list_changed())
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), server.stop())
+            .await
+            .expect("stop does not wait for the client")
+            .unwrap();
+        assert!(subscription.next().await.is_none());
     }
 
     #[tokio::test]

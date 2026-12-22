@@ -372,7 +372,7 @@ impl Display for BoundedId<'_> {
 
 /// A progress token, used to associate progress notifications with the original
 /// request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged, expecting = "expected a string or an integer")]
 pub enum ProgressToken {
     /// String progress token.

@@ -26,6 +26,8 @@
 //! - `read_resource_fn`: Forward `resources/read` to an async method
 //! - `resource_templates_fn`: Forward `resources/templates/list` to an async
 //!   method
+//! - `connect_fn`: Forward `on_connect`, without the remote address, to an
+//!   async method
 //! - `shutdown_fn`: Forward shutdown handling to an async method
 //! - `get_task_fn`: Forward `tasks/get` to an async method
 //! - `update_task_fn`: Forward `tasks/update` to an async method

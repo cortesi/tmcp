@@ -216,6 +216,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn modern_http_clients_share_one_handler() {
+        let server_impl = LifecycleTestServer::default();
+        let server_clone = server_impl.clone();
+        let http_server = Server::new(move || server_clone.clone())
+            .serve_http("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = http_server.bound_addr.clone().unwrap();
+        for name in ["first", "second"] {
+            let mut client = Client::new(name, "1.0.0")
+                .with_protocol_versions(SupportedProtocolVersions::modern_only());
+            client
+                .connect_http(&format!("http://{addr}"))
+                .await
+                .unwrap();
+            client.list_tools(None).await.unwrap();
+        }
+        assert_eq!(server_impl.connect_count.load(Ordering::SeqCst), 1);
+        assert_eq!(server_impl.shutdown_count.load(Ordering::SeqCst), 0);
+        http_server.stop().await.unwrap();
+        assert_eq!(server_impl.shutdown_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn test_multiple_connections() {
         // Test multiple connections to verify each gets its own lifecycle
         let server_impl = LifecycleTestServer::default();

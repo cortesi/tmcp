@@ -3,11 +3,12 @@
 //! A server that puts state into `requestState` gets it back from a client,
 //! which may change it. The spec requires the server to protect state that
 //! affects authorization or business logic, and to reject state that fails
-//! verification. [`RequestStateCodec`] seals a payload with an HMAC-SHA256
-//! tag, an expiry, the method and a digest of the params of the request, and
-//! an optional principal, and opens only state that matches all of them.
+//! verification. [`StateCodec`] seals a payload with an HMAC-SHA256 tag, an
+//! expiry, the method and a digest of the params of the request, and an
+//! optional principal, and opens only state that matches all of them. The
+//! payload is signed, not encrypted: the client can read it.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Result};
+use crate::{Error, RequestPrincipal, Result};
 
 /// The HMAC of the codec.
 type HmacSha256 = Hmac<Sha256>;
@@ -24,22 +25,33 @@ type HmacSha256 = Hmac<Sha256>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateBinding {
     /// The method of the request.
-    pub method: String,
+    method: String,
     /// The SHA-256 digest of the params of the request, without `_meta`,
     /// `inputResponses`, and `requestState`, in hex.
-    pub params_digest: String,
+    params_digest: String,
     /// The authenticated principal of the request, if any.
-    pub principal: Option<String>,
+    pub principal: Option<RequestPrincipal>,
 }
 
 impl StateBinding {
     /// Bind state to a request of `method` with `params` and `principal`.
-    pub fn new(method: &str, params: Option<&Map<String, Value>>, principal: Option<&str>) -> Self {
+    pub fn new(
+        method: &str,
+        params: Option<&Map<String, Value>>,
+        principal: Option<RequestPrincipal>,
+    ) -> Self {
         Self {
             method: method.to_owned(),
             params_digest: params_digest(params),
-            principal: principal.map(str::to_owned),
+            principal,
         }
+    }
+
+    /// Return the name of the principal.
+    fn principal_name(&self) -> Option<&str> {
+        self.principal
+            .as_ref()
+            .map(|principal| principal.0.as_str())
     }
 }
 
@@ -78,28 +90,24 @@ struct Claims {
 }
 
 /// Seals and opens request state with a secret key.
-#[derive(Clone)]
-pub struct RequestStateCodec {
+pub struct StateCodec {
     /// The secret HMAC key.
     key: [u8; 32],
-    /// How long a sealed state stays valid.
-    ttl: Duration,
 }
 
-impl RequestStateCodec {
-    /// Create a codec with a secret `key`, whose state stays valid for `ttl`.
-    pub fn new(key: [u8; 32], ttl: Duration) -> Self {
-        Self { key, ttl }
+impl StateCodec {
+    /// Create a codec with a secret `key`.
+    pub fn new(key: [u8; 32]) -> Self {
+        Self { key }
     }
 
-    /// Seal `payload` for the request `binding`, valid from `now` for the
-    /// time to live of the codec.
-    pub fn seal(&self, binding: &StateBinding, payload: Value, now: SystemTime) -> String {
+    /// Seal `payload` for the request `binding`, valid until `expiry`.
+    pub fn seal(&self, binding: &StateBinding, payload: Value, expiry: SystemTime) -> String {
         let claims = Claims {
             m: binding.method.clone(),
             d: binding.params_digest.clone(),
-            p: binding.principal.clone(),
-            e: millis(now + self.ttl),
+            p: binding.principal_name().map(str::to_owned),
+            e: millis(expiry),
             s: payload,
         };
         let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).expect("claims encode"));
@@ -136,7 +144,7 @@ impl RequestStateCodec {
         }
         if claims.m != binding.method
             || claims.d != binding.params_digest
-            || claims.p != binding.principal
+            || claims.p.as_deref() != binding.principal_name()
         {
             return Err(rejected("the request state belongs to another request"));
         }
@@ -170,23 +178,32 @@ fn rejected(reason: &str) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use serde_json::json;
 
     use super::*;
 
-    fn codec() -> RequestStateCodec {
-        RequestStateCodec::new([7; 32], Duration::from_secs(60))
+    /// How long the state of a test stays valid.
+    const LIFETIME: Duration = Duration::from_secs(60);
+
+    fn codec() -> StateCodec {
+        StateCodec::new([7; 32])
+    }
+
+    fn principal(name: &str) -> RequestPrincipal {
+        RequestPrincipal(name.to_owned())
     }
 
     fn binding() -> StateBinding {
         let params = json!({"name": "tool", "arguments": {"a": 1}});
-        StateBinding::new("tools/call", params.as_object(), Some("alice"))
+        StateBinding::new("tools/call", params.as_object(), Some(principal("alice")))
     }
 
     #[test]
     fn state_round_trips_for_its_request() {
         let now = SystemTime::now();
-        let state = codec().seal(&binding(), json!({"step": 2}), now);
+        let state = codec().seal(&binding(), json!({"step": 2}), now + LIFETIME);
         assert_eq!(
             codec().open(&binding(), &state, now).unwrap(),
             json!({"step": 2})
@@ -212,7 +229,7 @@ mod tests {
     #[test]
     fn tampered_expired_and_misbound_state_is_rejected() {
         let now = SystemTime::now();
-        let state = codec().seal(&binding(), json!(1), now);
+        let state = codec().seal(&binding(), json!(1), now + LIFETIME);
         let (body, tag) = state.split_once('.').unwrap();
         let mut forged = body.to_owned();
         forged.push('A');
@@ -222,11 +239,10 @@ mod tests {
                 .is_err()
         );
 
-        let later = now + Duration::from_secs(61);
-        assert!(codec().open(&binding(), &state, later).is_err());
+        assert!(codec().open(&binding(), &state, now + LIFETIME).is_err());
 
         let other_principal = StateBinding {
-            principal: Some("mallory".to_owned()),
+            principal: Some(principal("mallory")),
             ..binding()
         };
         assert!(codec().open(&other_principal, &state, now).is_err());
@@ -236,7 +252,7 @@ mod tests {
         };
         assert!(codec().open(&other_method, &state, now).is_err());
 
-        let other_key = RequestStateCodec::new([8; 32], Duration::from_secs(60));
+        let other_key = StateCodec::new([8; 32]);
         assert!(other_key.open(&binding(), &state, now).is_err());
         assert!(codec().open(&binding(), "not-a-state", now).is_err());
     }

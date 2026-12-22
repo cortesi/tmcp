@@ -55,7 +55,8 @@ impl ResultType {
     }
 }
 
-/// The cache hints that a server puts on a cacheable result without its own.
+/// The cache hints that a server puts on a list or discovery result without
+/// its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheHints {
     /// How long the client may treat the result as fresh, in milliseconds.
@@ -105,6 +106,13 @@ pub fn project_modern_result(
         .or_insert_with(|| Value::from("complete"))
         == "complete";
     if complete && is_cacheable_method(method) {
+        // The contents of a resource can depend on the user, so hints for the
+        // whole server do not apply to them.
+        let cache = if method == "resources/read" {
+            CacheHints::default()
+        } else {
+            cache
+        };
         result
             .entry("ttlMs")
             .or_insert_with(|| Value::from(cache.ttl_ms));
@@ -184,5 +192,26 @@ mod tests {
             modern("tools/call", json!({"content": []}), None),
             json!({"content": [], "resultType": "complete"})
         );
+    }
+
+    #[test]
+    fn server_wide_cache_hints_do_not_apply_to_resource_contents() {
+        let hints = CacheHints {
+            ttl_ms: 60_000,
+            scope: CacheScope::Public,
+        };
+        for (method, ttl, scope) in [
+            ("server/discover", 60_000, "public"),
+            ("tools/list", 60_000, "public"),
+            ("prompts/list", 60_000, "public"),
+            ("resources/list", 60_000, "public"),
+            ("resources/templates/list", 60_000, "public"),
+            ("resources/read", 0, "private"),
+        ] {
+            let mut result = Map::new();
+            project_modern_result(method, &mut result, None, hints);
+            assert_eq!(result["ttlMs"], ttl, "{method}");
+            assert_eq!(result["cacheScope"], scope, "{method}");
+        }
     }
 }

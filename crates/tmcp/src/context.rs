@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     future::pending,
     sync::{
         Arc, Mutex,
@@ -13,7 +13,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use tokio::{
     sync::mpsc::{self, error::TrySendError},
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -24,23 +24,36 @@ use crate::{
     connection::ClientHandler,
     custom::{CustomRequest, check_payload},
     era::RequestContext,
-    input::Held,
     legacy::LegacyCtx,
     request_handler::{
-        CancelSender, DEFAULT_TIMEOUT_MS, NO_TIMEOUT_MS, RequestHandler, TransportSink,
-        request_body, timeout_millis,
+        CancelSender, DEFAULT_TIMEOUT_MS, NO_TIMEOUT_MS, RequestHandler, request_body,
+        timeout_millis,
     },
     schema::{self},
+    server::{
+        dispatch::Shared,
+        held::Held,
+        scope::{Outlet, Scope},
+    },
 };
 
 /// Requests in flight on one connection, each with the token that cancels it.
 #[derive(Clone, Default)]
-struct InFlight(Arc<Mutex<HashMap<schema::RequestId, CancellationToken>>>);
+pub struct InFlight(Arc<Mutex<HashMap<schema::RequestId, CancellationToken>>>);
 
 impl InFlight {
-    /// Record that a request has started, and return its cancellation token.
-    fn begin(&self, request_id: &schema::RequestId) -> CancellationToken {
-        self.track(request_id, CancellationToken::new())
+    /// Record that a request has started, and return its cancellation token,
+    /// or `None` when a request with the same ID is in flight.
+    pub fn begin(&self, request_id: &schema::RequestId) -> Option<CancellationToken> {
+        match self
+            .0
+            .lock()
+            .expect("in-flight request lock")
+            .entry(request_id.clone())
+        {
+            Entry::Vacant(slot) => Some(slot.insert(CancellationToken::new()).clone()),
+            Entry::Occupied(_) => None,
+        }
     }
 
     /// Register a request with its cancellation token.
@@ -59,7 +72,7 @@ impl InFlight {
     /// [`Self::cancel`] cancels under the same lock. Thus a cancellation
     /// either comes first and suppresses the response, or comes after and is
     /// ignored.
-    fn finish(&self, request_id: &schema::RequestId) -> bool {
+    pub fn finish(&self, request_id: &schema::RequestId) -> bool {
         self.0
             .lock()
             .expect("in-flight request lock")
@@ -72,7 +85,7 @@ impl InFlight {
     /// Cancellations for requests that are not in flight (already completed,
     /// or never seen) are ignored, so late cancellations cannot grow state
     /// without bound.
-    fn cancel(&self, request_id: &schema::RequestId) {
+    pub fn cancel(&self, request_id: &schema::RequestId) {
         let in_flight = self.0.lock().expect("in-flight request lock");
         if let Some(token) = in_flight.get(request_id) {
             token.cancel();
@@ -206,69 +219,48 @@ impl ClientCtx {
 /// but it stops working once its connection closes.
 #[derive(Clone)]
 pub struct ServerCtx {
-    /// Sender for server notifications
-    pub(crate) notification_tx: mpsc::Sender<schema::ServerNotification>,
+    /// The state of the connection, the endpoint, or the host.
+    pub(crate) shared: Arc<Shared>,
     /// The client that receives the requests of this server.
     peer: ClientPeer,
     /// The current request ID, if this context is handling a request
     request_id: Option<schema::RequestId>,
-    /// Cancellation of the current request, if this context is handling one.
-    cancel: Option<CancellationToken>,
     /// Per-request transport extensions.
     extensions: Extensions,
-    /// Optional progress token attached to the active request.
-    progress_token: Option<schema::ProgressToken>,
     /// Metadata fields the client sent with the active request, other than the
     /// progress token.
     request_meta: Option<Arc<Map<String, Value>>>,
-    /// Shared progress counter for all clones derived from the same request
-    /// context.
-    progress_counter: Option<Arc<AtomicU64>>,
-    /// Requests currently being handled on this connection.
-    in_flight: InFlight,
-    /// Connection input ended or the server stopped this connection.
-    connection_closed: CancellationToken,
-    /// The protocol context of the current request, if this context handles
-    /// one.
-    request: Option<Arc<RequestContext>>,
-    /// The held handler of a modern request that may ask for client input.
+    /// The protocol context, the cancellation, and the messages of the
+    /// current request.
+    pub(crate) scope: Scope,
+    /// The held handler of a modern request that may ask for client input. It
+    /// moves from one request to the next, so its scope replaces `scope`.
     held: Option<Arc<Held>>,
-    /// The answers that a retry of the current request carries.
-    input_responses: Option<Arc<schema::InputResponses>>,
-    /// The request state that a retry of the current request carries.
-    request_state: Option<Arc<str>>,
-    /// Where server-wide notifications go when the context's own channel
-    /// ends with its request, as on the shared modern endpoint.
-    broadcast: Option<Broadcast>,
+    /// What a retry of the current request carries for an explicit
+    /// input-required result.
+    input: Option<Arc<Input>>,
 }
 
-/// Delivers a server-wide notification to the subscriptions of a server.
-pub type Broadcast = Arc<dyn Fn(&schema::ServerNotification) + Send + Sync>;
-
-/// Return whether a notification concerns the whole server, not one request:
-/// a list change, a resource update, or a task status.
-fn is_server_wide(notification: &schema::ServerNotification) -> bool {
-    matches!(
-        notification,
-        schema::ServerNotification::ToolListChanged { .. }
-            | schema::ServerNotification::PromptListChanged { .. }
-            | schema::ServerNotification::ResourceListChanged { .. }
-            | schema::ServerNotification::ResourceUpdated { .. }
-            | schema::ServerNotification::TaskStatus { .. }
-    )
+/// What a retry carries for a handler that asked with an explicit
+/// input-required result.
+struct Input {
+    /// The answers.
+    responses: schema::InputResponses,
+    /// The state, as JSON text.
+    state: Option<String>,
 }
 
 /// The client that receives the requests of a server.
 #[derive(Clone)]
-enum ClientPeer {
+pub enum ClientPeer {
     /// A client across a transport. A notification-only context has no
     /// transport.
     Remote {
         /// The requests of the server to the client.
         requests: RequestHandler,
-        /// The control queue of the connection loop, which sends the
+        /// The queue of the connection's writer, which sends the
         /// cancellation notice of each abandoned custom request. A context
-        /// without a connection loop has none.
+        /// without a connection has none.
         cancellations: Option<CancelSender>,
     },
     /// A client handler in the same process as the server.
@@ -276,13 +268,23 @@ enum ClientPeer {
 }
 
 /// A client handler that a host runs in the same process as a server.
-struct InProcessClient {
+pub struct InProcessClient {
     /// The handler that answers each server request.
     handler: Arc<dyn ClientHandler>,
     /// The connection context of the handler. It cannot notify the server.
     context: ClientCtx,
     /// Next request ID counter.
     next_request_id: AtomicU64,
+}
+
+impl ClientPeer {
+    /// Return the peer of a context that cannot send requests.
+    pub(crate) fn absent() -> Self {
+        Self::Remote {
+            requests: RequestHandler::new(None, "srv-req".to_string()),
+            cancellations: None,
+        }
+    }
 }
 
 impl InProcessClient {
@@ -331,14 +333,7 @@ impl ServerCtx {
     /// Create a context that can emit notifications but cannot request client
     /// actions.
     pub fn notification_only(notification_tx: mpsc::Sender<schema::ServerNotification>) -> Self {
-        let requests = RequestHandler::new(None, "srv-req".to_string());
-        Self::with_peer(
-            notification_tx,
-            ClientPeer::Remote {
-                requests,
-                cancellations: None,
-            },
-        )
+        Self::hosted(notification_tx, ClientPeer::absent())
     }
 
     /// Create the connection context of a server that a host drives in its
@@ -365,77 +360,72 @@ impl ServerCtx {
             context: ClientCtx::new(client_notification_tx),
             next_request_id: AtomicU64::new(1),
         };
-        Self::with_peer(notification_tx, ClientPeer::InProcess(Arc::new(client)))
+        Self::hosted(notification_tx, ClientPeer::InProcess(Arc::new(client)))
     }
 
-    /// Create the connection context of a server on a transport.
-    ///
-    /// The server sends its requests to the client over `transport_tx`. The
-    /// connection loop receives the ID of each abandoned custom request from
-    /// `cancellations`, and sends its cancellation notice to the client.
-    pub(crate) fn connected(
-        notification_tx: mpsc::Sender<schema::ServerNotification>,
-        transport_tx: TransportSink,
-        cancellations: CancelSender,
-    ) -> Self {
-        let requests = RequestHandler::new(Some(transport_tx), "srv-req".to_string());
-        requests.set_cancellations(Some(cancellations.clone()));
-        Self::with_peer(
-            notification_tx,
-            ClientPeer::Remote {
-                requests,
-                cancellations: Some(cancellations),
-            },
-        )
+    /// Create the context of a host whose notifications go to
+    /// `notification_tx`.
+    fn hosted(notification_tx: mpsc::Sender<schema::ServerNotification>, peer: ClientPeer) -> Self {
+        let outlet = Outlet::Channel(notification_tx);
+        Self::new(Shared::host(outlet.clone()), peer, outlet)
     }
 
-    /// Create a connection context for one client.
-    fn with_peer(
-        notification_tx: mpsc::Sender<schema::ServerNotification>,
-        peer: ClientPeer,
-    ) -> Self {
+    /// Create a context for the client `peer`. The progress and the log
+    /// messages of its requests go to `outlet`.
+    pub(crate) fn new(shared: Arc<Shared>, peer: ClientPeer, outlet: Outlet) -> Self {
         Self {
-            notification_tx,
+            shared,
             peer,
             request_id: None,
-            cancel: None,
             extensions: Extensions::new(),
-            progress_token: None,
             request_meta: None,
-            progress_counter: None,
-            in_flight: InFlight::default(),
-            connection_closed: CancellationToken::new(),
-            request: None,
+            scope: Scope::new(outlet),
             held: None,
-            input_responses: None,
-            request_state: None,
-            broadcast: None,
+            input: None,
         }
     }
 
-    /// Send server-wide notifications through `broadcast`, instead of the
-    /// context's own channel.
-    pub(crate) fn with_broadcast(mut self, broadcast: Broadcast) -> Self {
-        self.broadcast = Some(broadcast);
-        self
+    /// Return the scope of the request that the handler answers now. A held
+    /// handler has none while it waits for a retry.
+    fn current_scope(&self) -> Option<Scope> {
+        match &self.held {
+            Some(held) => held.current(),
+            None => Some(self.scope.clone()),
+        }
     }
 
     /// Send a notification to the client
     ///
-    /// A server-wide notification, such as a list change or a task status,
-    /// reaches the subscriptions that ask for it, even from a context that
-    /// outlives its request.
+    /// Progress and log messages belong to the current request. They stop when
+    /// the request is answered or cancelled, and a log message goes out only
+    /// when the server declares the `logging` capability and the client asked
+    /// for its level: with the log level of a modern request, or with
+    /// `logging/setLevel` in the legacy era, where no level admits every
+    /// message.
+    ///
+    /// Any other notification, such as a list change or a task status,
+    /// concerns the whole server. It reaches the modern subscriptions that ask
+    /// for it, and a legacy client, even from a context that outlives its
+    /// request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the notification queue is full or closed. A
+    /// notification that the client does not receive is not an error.
     pub fn notify(&self, notification: schema::ServerNotification) -> Result<()> {
-        if let Some(broadcast) = &self.broadcast
-            && is_server_wide(&notification)
-        {
-            broadcast(&notification);
-            return Ok(());
+        if !matches!(
+            notification,
+            schema::ServerNotification::Progress { .. }
+                | schema::ServerNotification::LoggingMessage { .. }
+        ) {
+            return self.shared.announce(&notification);
         }
-        self.notification_tx
-            .try_send(notification)
-            .map_err(|err| notification_send_error(&err))?;
-        Ok(())
+        match self.current_scope() {
+            Some(scope) if self.shared.admits_log(&scope, &notification) => {
+                scope.send(notification)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Return the ID of the current request.
@@ -457,20 +447,35 @@ impl ServerCtx {
     pub fn for_request(&self, request_id: schema::RequestId, cancel: CancellationToken) -> Self {
         let mut ctx = self.clone();
         ctx.request_id = Some(request_id);
-        ctx.cancel = Some(cancel);
-        ctx.progress_token = None;
-        ctx.progress_counter = None;
+        ctx.scope = self.scope.for_request(cancel);
         ctx.request_meta = None;
-        ctx.request = None;
         ctx.held = None;
-        ctx.input_responses = None;
-        ctx.request_state = None;
+        ctx.input = None;
         ctx
     }
 
-    /// Return the cancellation token of the current request.
-    pub(crate) fn cancel_token(&self) -> Option<CancellationToken> {
-        self.cancel.clone()
+    /// Create the context of one dispatch of the current request, with the
+    /// progress token and the other fields of its `_meta`.
+    pub(crate) fn for_dispatch(&self, meta: Option<&schema::RequestMeta>) -> Self {
+        let mut ctx = self.clone();
+        ctx.scope = self.scope.reopened();
+        if let Some(meta) = meta {
+            if let Some(token) = &meta.progress_token {
+                ctx.scope.set_progress_token(token.clone());
+            }
+            if !meta.other.is_empty() {
+                ctx.request_meta = Some(Arc::new(meta.other.clone()));
+            }
+        }
+        ctx
+    }
+
+    /// Drop the log level of the current request, so that it receives no log
+    /// messages.
+    pub(crate) fn without_logs(&mut self) {
+        if let Some(request) = &mut self.scope.request {
+            Arc::make_mut(request).log_level = None;
+        }
     }
 
     /// Create a new context whose asks for client input go to `held`.
@@ -480,46 +485,58 @@ impl ServerCtx {
         ctx
     }
 
-    /// Create a new context that carries the answers and the request state of
-    /// a retry.
-    #[must_use]
-    pub fn with_input(
+    /// Create a new context that carries the answers and the state of a retry.
+    pub(crate) fn with_input(
         &self,
-        responses: Option<schema::InputResponses>,
-        request_state: Option<String>,
+        responses: schema::InputResponses,
+        state: Option<String>,
     ) -> Self {
         let mut ctx = self.clone();
-        ctx.input_responses = responses.map(Arc::new);
-        ctx.request_state = request_state.map(Arc::from);
+        ctx.input = Some(Arc::new(Input { responses, state }));
         ctx
     }
 
-    /// Return the answers that a retry of the current request carries, for a
-    /// handler that asked with an explicit input-required result.
-    #[must_use]
-    pub fn input_responses(&self) -> Option<&schema::InputResponses> {
-        self.input_responses.as_deref()
-    }
-
-    /// Return the request state that a retry of the current request carries,
-    /// for a handler that asked with an explicit input-required result.
-    #[must_use]
-    pub fn request_state(&self) -> Option<&str> {
-        self.request_state.as_deref()
-    }
-
-    /// Decode the answer under `key` of a retry of the current request, or
-    /// return `None` without one.
+    /// Decode the answer to the input request `key`, or return `None` when
+    /// the current request carries none.
+    ///
+    /// A handler of `tools/call`, `prompts/get`, or `resources/read` that
+    /// keeps nothing between the rounds asks for input with an
+    /// [`InputRequiredResult`](schema::InputRequiredResult), which converts
+    /// into an [`Error`]. The client then sends the request again, with the
+    /// answers and with the state of [`Self::input_state`], and the handler
+    /// runs from its start.
     ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidParams`] when the answer does not decode as
     /// `T`.
     pub fn input<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
-        self.input_responses()
-            .and_then(|responses| responses.get::<T>(key))
+        self.input
+            .as_ref()
+            .and_then(|input| input.responses.get::<T>(key))
             .transpose()
             .map_err(|error| Error::InvalidParams(format!("input response `{key}`: {error}")))
+    }
+
+    /// Decode the state that the handler gave to its input-required result
+    /// with [`with_state`](schema::InputRequiredResult::with_state), or return
+    /// `None` when the current request carries none.
+    ///
+    /// The state passes through the client, which can read it but not change
+    /// it: tmcp refuses a request whose state was changed, has expired, or
+    /// belongs to another method, other params, or another principal. A client
+    /// can leave the state out, so a handler must not trust its absence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidParams`] when the state does not decode as `S`.
+    pub fn input_state<S: DeserializeOwned>(&self) -> Result<Option<S>> {
+        self.input
+            .as_ref()
+            .and_then(|input| input.state.as_deref())
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|error| Error::InvalidParams(format!("request state: {error}")))
     }
 
     /// Create a new context for a request with the protocol context
@@ -530,7 +547,7 @@ impl ServerCtx {
     #[must_use]
     pub fn with_request_context(&self, request: RequestContext) -> Self {
         let mut ctx = self.clone();
-        ctx.request = Some(Arc::new(request));
+        ctx.scope.request = Some(Arc::new(request));
         ctx
     }
 
@@ -538,25 +555,23 @@ impl ServerCtx {
     /// the client capabilities and identity that apply to it.
     #[must_use]
     pub fn request_context(&self) -> Option<&RequestContext> {
-        self.request.as_deref()
+        self.scope.request.as_deref()
     }
 
     /// Return the era of the current request. A context without a request
-    /// context, such as a connection context or an in-process host that sets
-    /// none, is legacy.
+    /// context has the era of its connection; for an in-process host that sets
+    /// none, that is legacy.
     #[must_use]
     pub fn era(&self) -> schema::Era {
-        self.request
-            .as_ref()
-            .map_or(schema::Era::Legacy, |request| request.era())
+        self.request_context()
+            .map_or_else(|| self.shared.era(), RequestContext::era)
     }
 
     /// Return the capabilities that the client declared for the current
     /// request, if known.
     #[must_use]
     pub fn client_capabilities(&self) -> Option<&schema::ClientCapabilities> {
-        self.request
-            .as_ref()
+        self.request_context()
             .map(|request| &request.client_capabilities)
     }
 
@@ -582,13 +597,8 @@ impl ServerCtx {
     /// Returns [`Error::MissingClientCapability`] with the capabilities that
     /// the client lacks. A context without a request context lacks nothing.
     pub fn require_client_capability(&self, required: &schema::ClientCapabilities) -> Result<()> {
-        match self
-            .client_capabilities()
-            .and_then(|capabilities| capabilities.missing(required))
-        {
-            Some(missing) => Err(Error::MissingClientCapability(Box::new(missing))),
-            None => Ok(()),
-        }
+        self.request_context()
+            .map_or(Ok(()), |request| request.require_capability(required))
     }
 
     /// Return the legacy-only operations of this context, or `None` on a
@@ -602,43 +612,43 @@ impl ServerCtx {
         (self.era() == schema::Era::Legacy).then(|| LegacyCtx::new(self))
     }
 
-    /// Create a new context with a specific request ID that cannot be
-    /// cancelled.
-    pub(crate) fn with_request_id(&self, request_id: schema::RequestId) -> Self {
-        let mut ctx = self.clone();
-        ctx.request_id = Some(request_id);
-        ctx.cancel = None;
-        ctx
-    }
-
     /// Return whether the current request has been cancelled.
     ///
     /// A handler that asked for client input on a modern request follows the
-    /// retry that it answers now.
+    /// retry that it answers now. It counts as cancelled when no retry can
+    /// come any more.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        if let Some(held) = &self.held {
-            return held
-                .current()
-                .is_some_and(|current| current.cancel.is_cancelled());
+        match &self.held {
+            Some(held) => held.is_cancelled(),
+            None => self.scope.is_cancelled(),
         }
-        self.cancel
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
     }
 
     /// Wait until the current request is cancelled.
     ///
-    /// A client cancels a request with `notifications/cancelled`. A host
-    /// without a transport cancels the token of [`Self::for_request`]. A
-    /// context without a request never resolves this future.
+    /// A client cancels a request with `notifications/cancelled`, or over HTTP
+    /// when it closes the response stream. A host without a transport cancels
+    /// the token of [`Self::for_request`]. A context without a request never
+    /// resolves this future.
+    ///
+    /// Cancellation does not drop the handler: a handler with long work waits
+    /// for this future beside it, and returns early. Its result then goes
+    /// nowhere.
     pub async fn cancelled(&self) {
-        if let Some(held) = &self.held {
-            return held.cancelled().await;
+        match &self.held {
+            Some(held) => held.cancelled().await,
+            None => self.scope.cancelled().await,
         }
-        match &self.cancel {
-            Some(token) => token.cancelled().await,
-            None => pending().await,
+    }
+
+    /// Return the error of a request that was cancelled.
+    pub(crate) fn cancelled_error(&self) -> Error {
+        Error::Cancelled {
+            request_id: self
+                .request_id
+                .as_ref()
+                .map_or_else(String::new, ToString::to_string),
         }
     }
 
@@ -650,15 +660,14 @@ impl ServerCtx {
     /// can still finish and respond after EOF. Notification-only and
     /// in-process contexts have no connection and never resolve this future.
     pub async fn connection_closed(&self) {
-        self.connection_closed.cancelled().await;
+        self.shared.closed.cancelled().await;
     }
 
     /// Create a new context with a specific progress token.
     #[must_use]
     pub fn with_progress_token(&self, token: schema::ProgressToken) -> Self {
         let mut ctx = self.clone();
-        ctx.progress_token = Some(token);
-        ctx.progress_counter = Some(Arc::new(AtomicU64::new(0)));
+        ctx.scope.set_progress_token(token);
         ctx
     }
 
@@ -673,21 +682,6 @@ impl ServerCtx {
         ctx
     }
 
-    /// Create a new context with the progress token and the other fields of
-    /// the `_meta` of a request.
-    pub(crate) fn with_meta(&self, meta: Option<&schema::RequestMeta>) -> Self {
-        let mut ctx = self.clone();
-        if let Some(token) = meta.and_then(|meta| meta.progress_token.clone()) {
-            ctx = ctx.with_progress_token(token);
-        }
-        if let Some(meta) = meta
-            && !meta.other.is_empty()
-        {
-            ctx = ctx.with_request_meta(meta.other.clone());
-        }
-        ctx
-    }
-
     /// Return one `_meta` field the client sent with the active request.
     #[must_use]
     pub fn request_meta(&self, key: &str) -> Option<&Value> {
@@ -696,8 +690,8 @@ impl ServerCtx {
 
     /// Return the progress token for this request, if present.
     #[must_use]
-    pub fn progress_token(&self) -> Option<&schema::ProgressToken> {
-        self.progress_token.as_ref()
+    pub fn progress_token(&self) -> Option<schema::ProgressToken> {
+        self.current_scope()?.progress_token().cloned()
     }
 
     /// Send an informational progress notification for the current request.
@@ -708,47 +702,22 @@ impl ServerCtx {
         self.send_progress_update(None, Some(message));
     }
 
-    /// Send an informational progress notification with a known total.
-    ///
-    /// Progress is best-effort: missing tokens and bounded-queue failures are
-    /// ignored.
-    pub fn send_progress_with_total(&self, message: &str, total: f64) {
-        self.send_progress_update(Some(total), Some(message));
-    }
-
     /// Send a progress notification for the current request.
     ///
     /// Each call increments the request-local progress counter. Missing
     /// progress tokens and bounded-queue failures are ignored because MCP
     /// progress is advisory.
     pub fn send_progress_update(&self, total: Option<f64>, message: Option<&str>) {
-        // A held handler reports the progress of the retry that it answers
-        // now, and none while it waits for one.
-        let current = self.held.as_ref().map(|held| held.current());
-        let (token, counter) = match &current {
-            Some(Some(current)) => (
-                current.progress_token.as_ref(),
-                Some(&current.progress_counter),
-            ),
-            Some(None) => return,
-            None => (self.progress_token.as_ref(), self.progress_counter.as_ref()),
-        };
-        let (Some(token), Some(counter)) = (token, counter) else {
-            return;
-        };
-        let progress = counter.fetch_add(1, Ordering::Relaxed) + 1;
-        drop(self.notify(schema::ServerNotification::progress(
-            token.clone(),
-            progress as f64,
-            total,
-            message.map(str::to_owned),
-        )));
+        if let Some(scope) = self.current_scope()
+            && let Err(error) = scope.send_progress(total, message)
+        {
+            debug!("Progress was not sent: {error}");
+        }
     }
 
     /// Send a structured logging notification without a logger name.
     ///
-    /// Unlike progress, logging is not request-scoped. Serialization and
-    /// notification queue failures are returned to the caller.
+    /// [`Self::notify`] says which messages the client receives.
     ///
     /// # Errors
     ///
@@ -774,27 +743,12 @@ impl ServerCtx {
     }
 
     /// Serialize and emit one structured logging notification.
-    ///
-    /// A modern request receives log messages only at or above the log level
-    /// that it set, and none without one. The connection filters a legacy
-    /// connection by its `logging/setLevel` level.
     fn send_log_inner(
         &self,
         level: schema::LoggingLevel,
         logger: Option<String>,
         data: impl Serialize,
     ) -> Result<()> {
-        if let Some(request) = &self.request
-            && request.era() == schema::Era::Modern
-        {
-            let minimum = match &self.held {
-                Some(held) => held.current().and_then(|current| current.log_level),
-                None => request.log_level,
-            };
-            if minimum.is_none_or(|minimum| level < minimum) {
-                return Ok(());
-            }
-        }
         let data = serde_json::to_value(data).map_err(|err| Error::JsonParse {
             message: err.to_string(),
         })?;
@@ -819,32 +773,6 @@ impl ServerCtx {
         ctx
     }
 
-    /// Create the context of one request, and track the request so that a
-    /// cancellation notification reaches it. The request keeps the protocol
-    /// context of this context.
-    pub(crate) fn begin_request(&self, request_id: &schema::RequestId) -> Self {
-        let cancel = self.in_flight.begin(request_id);
-        let mut ctx = self.for_request(request_id.clone(), cancel);
-        ctx.request.clone_from(&self.request);
-        ctx
-    }
-
-    /// Stop tracking the request of this context, and return whether the
-    /// client cancelled it. A cancelled request gets no response.
-    pub(crate) fn finish_request(&self) -> bool {
-        self.request_id
-            .as_ref()
-            .is_some_and(|request_id| self.in_flight.finish(request_id))
-    }
-
-    /// Cancel one request that is in flight on this connection.
-    ///
-    /// Cancellations for requests that are not in flight (already completed,
-    /// or never seen) are ignored.
-    pub(crate) fn mark_cancelled(&self, request_id: &schema::RequestId) {
-        self.in_flight.cancel(request_id);
-    }
-
     /// Send a request to the client and wait for response
     async fn request<T>(&self, request: schema::ServerRequest) -> Result<T>
     where
@@ -865,7 +793,13 @@ impl ServerCtx {
         T: DeserializeOwned + Send + 'static,
     {
         if self.era() == schema::Era::Modern {
-            return self.ask(request, timeout).await;
+            let input = input_request(&request)?;
+            let ClientPeer::InProcess(client) = &self.peer else {
+                return self.ask(input, timeout).await;
+            };
+            self.require_client_capability(&input.required_capabilities())?;
+            let response = client.dispatch(request_body(&request)?, timeout).await?;
+            return RequestHandler::decode_response(request.method(), false, response);
         }
         match &self.peer {
             ClientPeer::Remote { requests, .. } => {
@@ -881,43 +815,55 @@ impl ServerCtx {
         }
     }
 
+    /// Return whether tmcp can send a request for input to the client, so that
+    /// an explicit input-required result needs no retry.
+    pub(crate) fn can_ask_directly(&self) -> bool {
+        self.era() == schema::Era::Legacy || matches!(self.peer, ClientPeer::InProcess(_))
+    }
+
     /// Ask the client for input on a modern request, through the held handler
     /// of the request, and wait for the answer.
-    async fn ask<T>(&self, request: schema::ServerRequest, deadline: Option<Duration>) -> Result<T>
+    async fn ask<T>(&self, input: schema::InputRequest, deadline: Option<Duration>) -> Result<T>
     where
         T: DeserializeOwned + Send + 'static,
     {
-        let method = request.method();
-        let input = match request {
-            schema::ServerRequest::Elicit(params) => schema::InputRequest::Elicit(params),
-            schema::ServerRequest::CreateMessage(params) => {
-                schema::InputRequest::CreateMessage(params)
-            }
-            schema::ServerRequest::ListRoots { _meta } => {
-                schema::InputRequest::ListRoots(_meta.map(|meta| meta.other))
-            }
-            _ => return Err(Error::RequiresLegacy(method.to_owned())),
-        };
+        let method = input.method();
         let Some(held) = &self.held else {
             return Err(Error::InputNotAllowed {
                 method: method.to_owned(),
             });
         };
-        self.require_client_capability(&input.required_capabilities())?;
-        let answer = held.ask(input);
+        if self.shared.closed.is_cancelled() {
+            return Err(Error::ConnectionClosed);
+        }
+        if let Some(scope) = held.current()
+            && let Some(request) = &scope.request
+        {
+            request.require_capability(&input.required_capabilities())?;
+        }
         let timeout_ms = deadline.map_or(DEFAULT_TIMEOUT_MS, timeout_millis);
-        let answer = if timeout_ms == NO_TIMEOUT_MS {
-            answer.await
-        } else {
-            timeout(Duration::from_millis(timeout_ms), answer)
+        // A deadline past the range of `Instant` is no deadline in practice.
+        let deadline = (timeout_ms != NO_TIMEOUT_MS)
+            .then(|| Instant::now().checked_add(Duration::from_millis(timeout_ms)))
+            .flatten();
+        let answer = held.ask(input, deadline);
+        let answer = match deadline {
+            None => answer.await,
+            Some(deadline) => timeout_at(deadline, answer)
                 .await
                 .map_err(|_| Error::Timeout {
                     request_id: format!("{method} input"),
                     timeout_ms,
-                })?
+                })?,
         };
-        let answer = answer.map_err(|_| Error::Cancelled {
-            request_id: format!("{method} input"),
+        let answer = answer.map_err(|_| {
+            if self.shared.closed.is_cancelled() {
+                Error::ConnectionClosed
+            } else {
+                Error::Cancelled {
+                    request_id: format!("{method} input"),
+                }
+            }
         })?;
         serde_json::from_value(answer)
             .map_err(|error| Error::InvalidParams(format!("answer to {method}: {error}")))
@@ -971,36 +917,6 @@ impl ServerCtx {
         RequestHandler::decode_response(&method, false, response)
     }
 
-    /// Handle a response from the client
-    pub(crate) async fn handle_client_response(&self, response: schema::JSONRPCResponse) {
-        if let ClientPeer::Remote { requests, .. } = &self.peer {
-            requests.handle_response(response).await;
-        }
-    }
-
-    /// Notify handlers of connection closure and stop server-to-client
-    /// requests.
-    pub(crate) fn shutdown_requests(&self) {
-        self.connection_closed.cancel();
-        if let ClientPeer::Remote { requests, .. } = &self.peer {
-            requests.shutdown();
-        }
-    }
-
-    /// Send a cancellation notification for the current request
-    pub fn cancel(&self, reason: Option<String>) -> Result<()> {
-        if let Some(request_id) = &self.request_id {
-            self.notify(schema::ServerNotification::cancelled(
-                Some(request_id.clone()),
-                reason,
-            ))
-        } else {
-            Err(Error::InternalError(
-                "No request ID available to cancel".into(),
-            ))
-        }
-    }
-
     // --- MCP protocol methods for client interaction ---
     //
     // These methods allow a server to make requests to the connected client.
@@ -1050,6 +966,24 @@ impl ServerCtx {
     }
 }
 
+/// Return `request` as a request for client input of a modern request.
+fn input_request(request: &schema::ServerRequest) -> Result<schema::InputRequest> {
+    Ok(match request {
+        schema::ServerRequest::Elicit(params) => schema::InputRequest::Elicit(params.clone()),
+        schema::ServerRequest::CreateMessage(params) => {
+            schema::InputRequest::CreateMessage(params.clone())
+        }
+        schema::ServerRequest::ListRoots { _meta } => {
+            schema::InputRequest::ListRoots(_meta.clone().map(|meta| meta.other))
+        }
+        schema::ServerRequest::Ping { .. } => {
+            return Err(Error::InputNotAllowed {
+                method: request.method().to_owned(),
+            });
+        }
+    })
+}
+
 /// Convert a bounded notification queue error into the crate error type.
 fn notification_send_error<T>(err: &TrySendError<T>) -> Error {
     match err {
@@ -1090,7 +1024,7 @@ mod tests {
         let ctx = ServerCtx::notification_only(notification_tx)
             .with_progress_token(ProgressToken::String("progress-1".to_owned()));
 
-        ctx.send_progress_with_total("halfway", 2.0);
+        ctx.send_progress_update(Some(2.0), Some("halfway"));
 
         let notification = notification_rx.recv().await.expect("notification");
         let ServerNotification::Progress {
@@ -1158,35 +1092,38 @@ mod tests {
     #[tokio::test]
     async fn cancellation_wakes_current_and_late_waiters() {
         let (notification_tx, _notification_rx) = mpsc::channel(1);
-        let connection = ServerCtx::notification_only(notification_tx);
+        let in_flight = InFlight::default();
         let request_id = schema::RequestId::String("waiters".to_owned());
-        let ctx = connection.begin_request(&request_id);
+        let cancel = in_flight.begin(&request_id).expect("a new request");
+        let ctx =
+            ServerCtx::notification_only(notification_tx).for_request(request_id.clone(), cancel);
 
         timeout(Duration::from_millis(100), async {
             tokio::join!(ctx.cancelled(), ctx.cancelled(), async {
                 yield_now().await;
-                connection.mark_cancelled(&request_id);
+                in_flight.cancel(&request_id);
             });
             ctx.cancelled().await;
         })
         .await
         .expect("all cancellation waiters wake");
         assert!(ctx.is_cancelled());
-        assert!(ctx.finish_request());
+        assert!(in_flight.finish(&request_id));
     }
 
     #[test]
-    fn late_cancellation_is_ignored() {
-        let (notification_tx, _notification_rx) = mpsc::channel(1);
-        let connection = ServerCtx::notification_only(notification_tx);
+    fn a_late_cancellation_is_ignored_and_a_repeated_id_refused() {
+        let in_flight = InFlight::default();
         let request_id = schema::RequestId::Number(7);
-        let ctx = connection.begin_request(&request_id);
-        assert!(!ctx.finish_request());
+        let cancel = in_flight.begin(&request_id).expect("a new request");
+        assert!(in_flight.begin(&request_id).is_none());
+        assert!(!in_flight.finish(&request_id));
 
-        connection.mark_cancelled(&request_id);
+        in_flight.cancel(&request_id);
 
-        assert!(!ctx.is_cancelled());
-        assert!(connection.in_flight.0.lock().expect("lock").is_empty());
+        assert!(!cancel.is_cancelled());
+        assert!(in_flight.0.lock().expect("lock").is_empty());
+        assert!(in_flight.begin(&request_id).is_some());
     }
 
     #[tokio::test]
@@ -1232,19 +1169,18 @@ mod tests {
     async fn connection_shutdown_wakes_current_and_late_waiters_without_cancelling_requests() {
         let (tx, _rx) = mpsc::channel(1);
         let id = schema::RequestId::String("pending".into());
-        let ctx = ServerCtx::notification_only(tx).begin_request(&id);
-        let stop = ctx.clone();
+        let ctx = ServerCtx::notification_only(tx).for_request(id, CancellationToken::new());
+        let closed = ctx.shared.closed.clone();
         timeout(Duration::from_secs(1), async {
             tokio::join!(ctx.connection_closed(), ctx.connection_closed(), async {
                 yield_now().await;
-                stop.shutdown_requests();
+                closed.cancel();
             });
             ctx.connection_closed().await;
         })
         .await
         .expect("all connection waiters wake");
         assert!(!ctx.is_cancelled());
-        assert!(!ctx.finish_request());
     }
 
     /// The rounds of the race between a cancellation and the finish of a
@@ -1256,17 +1192,16 @@ mod tests {
         // A response is suppressed exactly when the cancellation reached the
         // handler. Each round races one cancellation against the finish of
         // its request on two threads.
-        let (notification_tx, _notification_rx) = mpsc::channel(1);
-        let connection = ServerCtx::notification_only(notification_tx);
+        let in_flight = InFlight::default();
         let (ids_tx, ids_rx) = channel::<schema::RequestId>();
         let barrier = Arc::new(Barrier::new(2));
         let canceller = thread::spawn({
-            let connection = connection.clone();
+            let in_flight = in_flight.clone();
             let barrier = Arc::clone(&barrier);
             move || {
                 for request_id in ids_rx {
                     barrier.wait();
-                    connection.mark_cancelled(&request_id);
+                    in_flight.cancel(&request_id);
                     barrier.wait();
                 }
             }
@@ -1275,14 +1210,14 @@ mod tests {
         let mut suppressed_rounds = 0;
         for round in 0..RACE_ROUNDS {
             let request_id = schema::RequestId::Number(round);
-            let ctx = connection.begin_request(&request_id);
-            ids_tx.send(request_id).expect("canceller");
+            let cancel = in_flight.begin(&request_id).expect("a new request");
+            ids_tx.send(request_id.clone()).expect("canceller");
             barrier.wait();
-            let suppressed = ctx.finish_request();
+            let suppressed = in_flight.finish(&request_id);
             barrier.wait();
             assert_eq!(
                 suppressed,
-                ctx.is_cancelled(),
+                cancel.is_cancelled(),
                 "round {round}: the response and the cancellation disagree"
             );
             suppressed_rounds += usize::from(suppressed);

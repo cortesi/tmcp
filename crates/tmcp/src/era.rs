@@ -1,14 +1,11 @@
-//! Era routing of a server connection: classify each request as legacy or
-//! modern, validate a modern request, and keep the state of a legacy
-//! connection.
-
-use std::sync::Mutex;
+//! Era routing of the requests of a server: classify each request as legacy
+//! or modern, and validate a modern request.
 
 use crate::{
     Error, Result,
     schema::{
         ClientCapabilities, Era, Implementation, JSONRPCRequest, LoggingLevel, ProtocolVersion,
-        RequestMeta, ServerCapabilities, SupportedProtocolVersions, legacy::is_legacy_method,
+        RequestMeta, SupportedProtocolVersions, legacy::is_legacy_method,
     },
 };
 
@@ -50,6 +47,14 @@ impl RequestContext {
         self.protocol_version.era()
     }
 
+    /// Check that the client declared `required`.
+    pub(crate) fn require_capability(&self, required: &ClientCapabilities) -> Result<()> {
+        match self.client_capabilities.missing(required) {
+            Some(missing) => Err(Error::MissingClientCapability(Box::new(missing))),
+            None => Ok(()),
+        }
+    }
+
     /// Return the context of a modern request from its `_meta`, or `None`
     /// when the request carries no modern protocol version.
     pub fn from_meta(meta: &RequestMeta) -> Option<Result<Self>> {
@@ -66,48 +71,6 @@ impl RequestContext {
             client_info: meta.client_info.as_deref().cloned(),
             log_level: meta.log_level,
         }))
-    }
-}
-
-/// The state of a legacy connection, from its `initialize` handshake.
-#[derive(Debug)]
-pub struct LegacySession {
-    /// The negotiated protocol version.
-    pub protocol_version: ProtocolVersion,
-    /// The capabilities that the client declared.
-    pub client_capabilities: ClientCapabilities,
-    /// The client software.
-    pub client_info: Implementation,
-    /// The capabilities that the server advertised, which gate the
-    /// notifications of the connection.
-    pub server_capabilities: ServerCapabilities,
-    /// The level that the client set with `logging/setLevel`.
-    pub log_level: Mutex<Option<LoggingLevel>>,
-}
-
-impl LegacySession {
-    /// Return the request context of a request on this connection.
-    pub fn request_context(&self) -> RequestContext {
-        RequestContext {
-            protocol_version: self.protocol_version.clone(),
-            client_capabilities: self.client_capabilities.clone(),
-            client_info: Some(self.client_info.clone()),
-            log_level: *self.log_level.lock().expect("legacy log level lock"),
-        }
-    }
-
-    /// Record the level of a `logging/setLevel` request.
-    pub fn set_log_level(&self, level: LoggingLevel) {
-        *self.log_level.lock().expect("legacy log level lock") = Some(level);
-    }
-
-    /// Return whether a log message of `level` passes the level that the
-    /// client set. Without a level, every message passes.
-    pub fn admits_log(&self, level: LoggingLevel) -> bool {
-        self.log_level
-            .lock()
-            .expect("legacy log level lock")
-            .is_none_or(|minimum| level >= minimum)
     }
 }
 
@@ -129,57 +92,64 @@ fn modern_only_method(method: &str) -> bool {
     )
 }
 
-/// Route one request of a connection.
+/// Return the protocol context of a modern request, or the error that answers
+/// it, and `None` for a legacy request.
 ///
 /// A request whose `_meta` names a protocol version is modern: the version
 /// must be a modern version that the server supports, and the request must
-/// declare its client capabilities. Any other request is legacy: `initialize`
-/// starts the handshake, and the rest need it first.
+/// declare its client capabilities. A server without modern versions is a
+/// legacy server: like a server of 2025-11-25, it ignores the modern `_meta`
+/// and knows no modern method, so a probing client falls back to
+/// `initialize`.
+pub fn modern_context(
+    request: &JSONRPCRequest,
+    versions: &SupportedProtocolVersions,
+) -> Option<Result<RequestContext>> {
+    let meta = request.request.params.as_ref()?._meta.as_ref()?;
+    let version = meta.protocol_version.as_ref()?;
+    if !versions.supports_era(Era::Modern) {
+        return None;
+    }
+    if version.era() != Era::Modern || !versions.contains(version) {
+        return Some(Err(unsupported_version(versions, version.as_str())));
+    }
+    let method = request.request.method.as_str();
+    if is_legacy_method(method) {
+        return Some(Err(Error::MethodNotFound(method.to_owned())));
+    }
+    RequestContext::from_meta(meta)
+}
+
+/// Route one request of a connection whose legacy session, if any, has the
+/// request context `session`: `initialize` starts the legacy handshake, and
+/// every other legacy request needs it first.
 ///
 /// # Errors
 ///
 /// Returns the error that answers a request that cannot be served.
 pub fn route(
     request: &JSONRPCRequest,
-    legacy: Option<&LegacySession>,
+    session: Option<RequestContext>,
     versions: &SupportedProtocolVersions,
 ) -> Result<Routed> {
-    let method = request.request.method.as_str();
-    // A server without modern versions is a legacy server: like a server of
-    // 2025-11-25, it ignores the modern `_meta` and knows no modern method,
-    // so a probing client falls back to `initialize`.
-    let modern = versions.supports_era(Era::Modern);
-    let meta = request
-        .request
-        .params
-        .as_ref()
-        .and_then(|params| params._meta.as_ref())
-        .filter(|_| modern);
-    if let Some(version) = meta.and_then(|meta| meta.protocol_version.as_ref())
-        && (version.era() != Era::Modern || !versions.contains(version))
-    {
-        return Err(unsupported_version(versions, version.as_str()));
-    }
-    if let Some(context) = meta.and_then(RequestContext::from_meta) {
-        if is_legacy_method(method) {
-            return Err(Error::MethodNotFound(method.to_owned()));
-        }
+    if let Some(context) = modern_context(request, versions) {
         return Ok(Routed::Request(Box::new(context?)));
     }
+    let method = request.request.method.as_str();
     if method == "initialize" {
         return Ok(Routed::Initialize);
     }
-    if modern_only_method(method) && (legacy.is_some() || !modern) {
+    if modern_only_method(method) && (session.is_some() || !versions.supports_era(Era::Modern)) {
         return Err(Error::MethodNotFound(method.to_owned()));
     }
-    let Some(session) = legacy else {
+    let Some(context) = session else {
         return Err(Error::InvalidParams(
             "the request has no io.modelcontextprotocol/protocolVersion in _meta, and the \
              connection has no initialize handshake"
                 .to_owned(),
         ));
     };
-    Ok(Routed::Request(Box::new(session.request_context())))
+    Ok(Routed::Request(Box::new(context)))
 }
 
 /// Return the error for a request of an unsupported version, naming the
@@ -192,27 +162,6 @@ pub fn unsupported_version(versions: &SupportedProtocolVersions, requested: &str
             .map(|version| version.as_str().to_owned())
             .collect(),
         requested: requested.to_owned(),
-    }
-}
-
-/// Negotiate the legacy version of an `initialize` request: the requested
-/// version when the server supports it, and else the newest legacy version.
-///
-/// # Errors
-///
-/// Returns an unsupported-version error, naming the supported versions, when
-/// the server has no legacy version.
-pub fn negotiate_legacy(
-    requested: &ProtocolVersion,
-    versions: &SupportedProtocolVersions,
-) -> Result<ProtocolVersion> {
-    let Some(legacy) = versions.of_era(Era::Legacy) else {
-        return Err(unsupported_version(versions, requested.as_str()));
-    };
-    if requested.era() == Era::Legacy && legacy.contains(requested) {
-        Ok(requested.clone())
-    } else {
-        Ok(legacy.preferred().clone())
     }
 }
 
@@ -309,17 +258,12 @@ mod tests {
             route(&unmarked, None, &SupportedProtocolVersions::default()),
             Err(Error::InvalidParams(_))
         ));
-        let session = LegacySession {
-            protocol_version: ProtocolVersion::V2025_11_25,
-            client_capabilities: ClientCapabilities::default(),
-            client_info: Implementation::new("c", "1"),
-            server_capabilities: ServerCapabilities::default(),
-            log_level: Mutex::new(None),
-        };
+        let session =
+            RequestContext::modern(ProtocolVersion::V2025_11_25, ClientCapabilities::default());
         assert!(matches!(
             route(
                 &unmarked,
-                Some(&session),
+                Some(session.clone()),
                 &SupportedProtocolVersions::default()
             ),
             Ok(Routed::Request(_))
@@ -328,52 +272,10 @@ mod tests {
         assert!(matches!(
             route(
                 &discover,
-                Some(&session),
+                Some(session),
                 &SupportedProtocolVersions::default()
             ),
             Err(Error::MethodNotFound(_))
         ));
-    }
-
-    #[test]
-    fn legacy_negotiation_falls_back_to_the_newest_legacy_version() {
-        assert_eq!(
-            negotiate_legacy(
-                &ProtocolVersion::V2025_11_25,
-                &SupportedProtocolVersions::default()
-            )
-            .unwrap(),
-            ProtocolVersion::V2025_11_25
-        );
-        assert_eq!(
-            negotiate_legacy(
-                &ProtocolVersion::V2026_07_28,
-                &SupportedProtocolVersions::default()
-            )
-            .unwrap(),
-            ProtocolVersion::V2025_11_25
-        );
-        assert!(
-            negotiate_legacy(
-                &ProtocolVersion::V2025_11_25,
-                &SupportedProtocolVersions::modern_only()
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn legacy_log_level_filters_messages() {
-        let session = LegacySession {
-            protocol_version: ProtocolVersion::V2025_11_25,
-            client_capabilities: ClientCapabilities::default(),
-            client_info: Implementation::new("c", "1"),
-            server_capabilities: ServerCapabilities::default(),
-            log_level: Mutex::new(None),
-        };
-        assert!(session.admits_log(LoggingLevel::Debug));
-        session.set_log_level(LoggingLevel::Warning);
-        assert!(!session.admits_log(LoggingLevel::Info));
-        assert!(session.admits_log(LoggingLevel::Error));
     }
 }

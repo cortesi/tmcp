@@ -639,15 +639,15 @@ mod tests {
     }
 
     /// The number of `hold` calls of the saturation test: more than the
-    /// response queue of a connection holds.
+    /// write queue of a connection holds.
     const HOLDS: usize = 80;
 
     /// A server that abandons a custom request while the queues of its
     /// connection are full.
     ///
     /// Its `hold` calls wait for `release`. Its `abandon` call sends
-    /// `test/wait`, waits for `abandon`, fills the notification queue, and
-    /// then drops the request.
+    /// `test/wait`, waits for `abandon`, sends notifications until one finds
+    /// no space, and then drops the request.
     #[derive(Clone)]
     struct Saturator {
         /// Events of the server, in order.
@@ -710,7 +710,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_cancellation_reaches_the_client_when_the_queues_are_full() {
         // The buffer from the server to the client holds about two responses,
-        // so the connection loop stalls while the test does not read.
+        // so the writer stalls while the test does not read.
         let (server_reader, mut client_writer) = duplex(64 * 1024);
         let (client_reader, server_writer) = duplex(256);
         let mut lines = BufReader::new(client_reader).lines();
@@ -774,16 +774,16 @@ mod tests {
         for _ in 0..HOLDS {
             assert_eq!(next_event(&mut event_rx).await, "held");
         }
-        // The responses fill the transport buffer and then the response
-        // queue. Paused time advances only when every task waits, so the
-        // sleep ends when the loop has stalled.
+        // The responses fill the transport buffer and then the write queue.
+        // Paused time advances only when every task waits, so the
+        // sleep ends when the writer has stalled.
         release.cancel();
         sleep(Duration::from_millis(10)).await;
-        // The abandon call fills the notification queue, and then drops its
-        // request.
+        // The abandon call finds no space for a notification, and then drops
+        // its request.
         abandon.cancel();
         let queued = next_event(&mut event_rx).await;
-        assert_ne!(queued, "queued 0", "the notification queue had space");
+        assert_eq!(queued, "queued 0", "the write queue had space");
 
         loop {
             let message = next_message().await;

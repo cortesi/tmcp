@@ -18,15 +18,18 @@ workspace = true
 
 [dependencies]
 async-trait = "0.1"
+base64 = "0.23"
 bytes = "1.11"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dashmap = "6.1"
 futures = "0.3"
 getrandom = "0.3"
+hmac = "0.13"
 http = "1.4"
 schemars = "1.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.11.0"
 tmcp-core = { path = "../tmcp-core", version = "0.6.0" }
 tmcp-macros = { path = "../tmcp-macros", version = "0.6.0" }
 tokio = { version = "1.48", features = ["io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }

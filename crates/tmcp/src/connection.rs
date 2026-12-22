@@ -176,16 +176,31 @@ pub trait ClientHandler: Send + Sync {
 /// - Fine-grained control over error handling
 #[async_trait]
 pub trait ServerHandler: Send + Sync {
-    /// Called after the client has completed the initialize handshake.
+    /// Called once for each handler, before its first request.
     ///
-    /// # Arguments
-    /// * `context` - The server context
-    /// * `remote_addr` - The remote address ("stdio" for stdio connections)
+    /// The context is that of the first modern request, or of the legacy
+    /// `initialize` handshake, so it gives the version, the capabilities, and
+    /// the identity of the client. The request waits for this method: an
+    /// error answers it, and then closes the connection.
+    ///
+    /// In the legacy era, the method may send requests to the client, but some
+    /// clients refuse them until the handshake is over. React to
+    /// [`ClientNotification::Initialized`](schema::ClientNotification) in
+    /// [`Self::notification`] to ask later. A modern client gets input requests
+    /// only from `tools/call`, `prompts/get`, and `resources/read`.
+    ///
+    /// The modern requests of an HTTP server share one handler, which sees the
+    /// first request of any client. An error then answers that request, and the
+    /// next request creates another handler.
+    ///
+    /// `remote_addr` is the address of the client: "stdio" for a stdio
+    /// connection, and "http" for the shared HTTP handler.
     async fn on_connect(&self, _context: &ServerCtx, _remote_addr: &str) -> Result<()> {
         Ok(())
     }
 
-    /// Called when the server is shutting down
+    /// Called once when the connection has ended, or when the HTTP server of
+    /// a shared handler stops, after the last request.
     async fn on_shutdown(&self) -> Result<()> {
         Ok(())
     }
@@ -198,17 +213,6 @@ pub trait ServerHandler: Send + Sync {
     /// request context of `context` gives the version and the client
     /// capabilities of the request that asks.
     async fn describe(&self, context: &ServerCtx) -> Result<ServerDescription>;
-
-    /// Called during the legacy `initialize` handshake, after
-    /// [`Self::describe`] and before the response.
-    ///
-    /// The request context of `context` holds the negotiated version and the
-    /// client capabilities and identity. An error fails the handshake. The
-    /// modern era has no handshake, so this hook goes away with the legacy
-    /// era.
-    async fn on_legacy_initialize(&self, _context: &ServerCtx) -> Result<()> {
-        Ok(())
-    }
 
     /// List available tools
     async fn list_tools(
@@ -254,18 +258,6 @@ pub trait ServerHandler: Send + Sync {
     /// Read a resource
     async fn read_resource(&self, _context: &ServerCtx, uri: String) -> Result<ReadResourceResult> {
         Err(Error::ResourceNotFound { uri })
-    }
-
-    /// Subscribe to resource updates. Legacy only: a modern client
-    /// subscribes with `subscriptions/listen` (see
-    /// [`Self::resource_subscriptions_changed`]).
-    async fn subscribe_resource(&self, _context: &ServerCtx, _uri: String) -> Result<()> {
-        Ok(())
-    }
-
-    /// Unsubscribe from resource updates. Legacy only.
-    async fn unsubscribe_resource(&self, _context: &ServerCtx, _uri: String) -> Result<()> {
-        Ok(())
     }
 
     /// List available prompts
@@ -348,13 +340,17 @@ pub trait ServerHandler: Send + Sync {
         Ok(())
     }
 
-    /// Called when the resources that the subscriptions of a modern client
-    /// follow change, with all of them.
+    /// Called when the set of resources that the client follows changes, with
+    /// all of them.
     ///
-    /// A server that watches its resources only while someone follows them
-    /// uses it to start and stop watching. A legacy connection calls
-    /// [`Self::subscribe_resource`] and [`Self::unsubscribe_resource`]
-    /// instead.
+    /// The set is the union over the open `subscriptions/listen` requests of
+    /// the connection, or of all modern HTTP clients, and the
+    /// `resources/subscribe` requests of a legacy client. A followed URI also
+    /// covers the resources below it. The calls come one at a time, in order,
+    /// and the last one before [`Self::on_shutdown`] has an empty set, so a
+    /// server can watch its resources only while someone follows them.
+    ///
+    /// An error refuses the subscription that made the change.
     async fn resource_subscriptions_changed(
         &self,
         _context: &ServerCtx,
@@ -401,23 +397,23 @@ pub trait ServerHandler: Send + Sync {
     ///
     /// The default implementation answers `ping` and `logging/setLevel`: the
     /// connection keeps the level and filters its log messages by it. For
-    /// each other request it calls the trait method, with a context that
-    /// carries the progress token and the other `_meta` fields of the
-    /// request. You can override this to implement
-    /// global behaviors (middleware, logging) or to handle custom request
-    /// types before delegating to the default logic.
+    /// each other request it calls the trait method. The context carries the
+    /// progress token and the other `_meta` fields of the request. You can
+    /// override this to implement global behaviors (middleware, logging) or to
+    /// handle custom request types before delegating to the default logic.
     async fn handle_request(
         &self,
         context: &ServerCtx,
         request: ClientRequest,
     ) -> Result<serde_json::Value> {
-        let context = &context.with_meta(request.meta());
         match request {
             // The connection answers the handshake, discovery, and
             // subscriptions itself; they never reach this dispatch.
             ClientRequest::Initialize { .. }
             | ClientRequest::Discover { .. }
-            | ClientRequest::SubscriptionsListen { .. } => Err(Error::InvalidRequest(format!(
+            | ClientRequest::SubscriptionsListen { .. }
+            | ClientRequest::Subscribe { .. }
+            | ClientRequest::Unsubscribe { .. } => Err(Error::InvalidRequest(format!(
                 "{} is handled by the connection",
                 request.method()
             ))),
@@ -442,12 +438,6 @@ pub trait ServerHandler: Send + Sync {
             }
             ClientRequest::ReadResource { uri, .. } => {
                 serialize_result(self.read_resource(context, uri).await)
-            }
-            ClientRequest::Subscribe { uri, _meta: _ } => {
-                empty_result(self.subscribe_resource(context, uri).await)
-            }
-            ClientRequest::Unsubscribe { uri, _meta: _ } => {
-                empty_result(self.unsubscribe_resource(context, uri).await)
             }
             ClientRequest::ListPrompts { cursor, _meta: _ } => {
                 serialize_result(self.list_prompts(context, cursor).await)

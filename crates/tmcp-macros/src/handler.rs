@@ -29,10 +29,6 @@ fn methods() -> Vec<Signature> {
                 &self,
                 context: &::tmcp::ServerCtx,
             ) -> ::tmcp::Result<::tmcp::schema::ServerDescription>;
-            async fn on_legacy_initialize(
-                &self,
-                context: &::tmcp::ServerCtx,
-            ) -> ::tmcp::Result<()>;
             async fn list_tools(
                 &self,
                 context: &::tmcp::ServerCtx,
@@ -59,16 +55,6 @@ fn methods() -> Vec<Signature> {
                 context: &::tmcp::ServerCtx,
                 uri: String,
             ) -> ::tmcp::Result<::tmcp::schema::ReadResourceResult>;
-            async fn subscribe_resource(
-                &self,
-                context: &::tmcp::ServerCtx,
-                uri: String,
-            ) -> ::tmcp::Result<()>;
-            async fn unsubscribe_resource(
-                &self,
-                context: &::tmcp::ServerCtx,
-                uri: String,
-            ) -> ::tmcp::Result<()>;
             async fn list_prompts(
                 &self,
                 context: &::tmcp::ServerCtx,
@@ -207,6 +193,7 @@ pub enum CallbackCap {
 /// method that calls the named function, and the capability it implies.
 const CALLBACKS: &[(&str, &str, CallbackCap)] = &[
     ("describe_fn", "describe", CallbackCap::None),
+    ("connect_fn", "on_connect", CallbackCap::None),
     ("shutdown_fn", "on_shutdown", CallbackCap::None),
     (
         "resources_fn",
@@ -273,8 +260,19 @@ impl Callback {
     ) -> Result<TokenStream> {
         let signature = method(self.method);
         let function = &self.function;
-        check_callback(impl_block, self.arg, function, &signature)?;
-        let mut forwarded = forward(&signature, &quote! { self.#function });
+        let target = quote! { self.#function };
+        let mut forwarded = if self.method == "on_connect" {
+            // The function takes the context alone: the remote address is of
+            // little use to a server that can run over any transport.
+            let expected = syn::parse_quote! {
+                async fn on_connect(&self, context: &::tmcp::ServerCtx) -> ::tmcp::Result<()>
+            };
+            check_callback(impl_block, self.arg, function, &expected)?;
+            syn::parse_quote! { #signature { #target(context).await } }
+        } else {
+            check_callback(impl_block, self.arg, function, &signature)?;
+            forward(&signature, &target)
+        };
         let body = &forwarded.block.stmts;
         forwarded.block = syn::parse_quote! { { #prologue #(#body)* } };
         Ok(quote! { #forwarded })

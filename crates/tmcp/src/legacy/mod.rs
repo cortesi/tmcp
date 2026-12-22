@@ -6,6 +6,9 @@
 //! legacy era, so code that uses it is easy to find and remove. Rehearse that
 //! removal with `SupportedProtocolVersions::modern_only()`.
 
+/// The state of a legacy connection.
+pub(crate) mod session;
+
 use serde::de::DeserializeOwned;
 
 use crate::{Result, context::ServerCtx, custom::CustomRequest};

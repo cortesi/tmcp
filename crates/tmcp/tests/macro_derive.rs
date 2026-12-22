@@ -2,14 +2,23 @@
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, marker::PhantomData};
+    use std::{
+        collections::HashMap,
+        marker::PhantomData,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
     use tmcp::{
         Error, Result, ServerCtx, ServerHandler, ToolGroup, ToolResponse, ToolResult, ToolSet,
-        delegate_server_handler, mcp_server, schema::*, testutils::TestServerContext, tool,
-        tool_group,
+        delegate_server_handler, mcp_server,
+        schema::*,
+        testutils::{TestServerContext, connected_client_and_server},
+        tool, tool_group,
     };
 
     #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -1177,5 +1186,39 @@ mod tests {
             result.structured_content,
             Some(serde_json::json!({ "message": "hello" }))
         );
+    }
+
+    /// A server that counts its connections with a callback.
+    #[derive(Clone, Default)]
+    struct ConnectServer {
+        /// The number of `on_connect` calls.
+        connections: Arc<AtomicUsize>,
+    }
+
+    #[mcp_server(connect_fn = connected)]
+    impl ConnectServer {
+        async fn connected(&self, ctx: &ServerCtx) -> Result<()> {
+            assert!(ctx.client_capabilities().is_some());
+            self.connections.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        #[tool]
+        async fn noop(&self) -> ToolResult {
+            Ok(CallToolResult::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connect_callback_runs_once_for_each_connection() {
+        let server = ConnectServer::default();
+        let connections = Arc::clone(&server.connections);
+        let (mut client, _server) = connected_client_and_server(move || server.clone())
+            .await
+            .expect("connect");
+        client.init().await.expect("init");
+        client.call_tool("noop", ()).await.expect("call");
+        client.call_tool("noop", ()).await.expect("call");
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
     }
 }
