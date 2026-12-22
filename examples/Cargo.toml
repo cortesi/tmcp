@@ -63,10 +63,6 @@ name = "oauth_server"
 path = "oauth_server.rs"
 
 [[example]]
-name = "process_spawn"
-path = "process_spawn.rs"
-
-[[example]]
 name = "progressive_server"
 path = "progressive_server.rs"
 
