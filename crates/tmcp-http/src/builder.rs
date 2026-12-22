@@ -5,10 +5,12 @@ use std::time::Duration;
 
 use axum::Router;
 use tmcp::{Error, Result, Server, ServerHandle};
+use tokio::net::TcpListener;
+use tracing::info;
 
 use crate::{
     auth::server::{AuthConfig, BearerAuthLayer, protected_resource_handler},
-    http::{CorsPolicy, EmbeddedHttpRoutes, HttpServer, normalize_endpoint_path},
+    http::{CorsPolicy, EmbeddedHttpRoutes, HttpConfig, HttpServer, normalize_endpoint_path},
 };
 
 /// Serves a [`Server`] over the streamable HTTP transport.
@@ -59,14 +61,9 @@ pub struct HttpBuilder {
     middleware: Option<Box<dyn FnOnce(Router) -> Router + Send>>,
     /// Additional routes merged outside the middleware scope.
     routes: Option<Router>,
-    /// Cross-origin policy for the MCP routes.
-    cors: CorsPolicy,
-    /// How often a long-lived modern response stream sends a keep-alive.
-    keep_alive: Duration,
+    /// Settings of the MCP routes.
+    config: HttpConfig,
 }
-
-/// The default keep-alive interval of a long-lived modern response stream.
-const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(15);
 
 /// Result of embedding tmcp HTTP routes into an existing Axum application.
 pub struct EmbeddedHttpServer {
@@ -75,7 +72,9 @@ pub struct EmbeddedHttpServer {
     /// Merge this router into the host application at the root.
     pub router: Router,
     /// Live tmcp server handle that must be shut down with the host
-    /// application.
+    /// application. Stop it before you wait for a graceful shutdown of the
+    /// host: that ends the open subscriptions and sessions, which the host
+    /// would otherwise wait for.
     pub handle: ServerHandle,
 }
 
@@ -88,19 +87,37 @@ impl HttpBuilder {
             endpoint_path: "/".to_string(),
             middleware: None,
             routes: None,
-            cors: CorsPolicy::default(),
-            keep_alive: DEFAULT_KEEP_ALIVE,
+            config: HttpConfig::default(),
         }
     }
 
-    /// Set how often a long-lived modern response stream sends a keep-alive
+    /// Set how often a silent modern response stream sends a keep-alive
     /// comment. The default is 15 seconds.
     ///
-    /// A server learns that a client closed its stream, which cancels the
-    /// request, when a write fails, so the interval also bounds how long a
-    /// cancelled request runs on.
+    /// The comments stop a proxy from closing a quiet stream. They also find
+    /// a client that is gone without closing its connection, which cancels
+    /// its request.
     pub fn with_keep_alive(mut self, interval: Duration) -> Self {
-        self.keep_alive = interval;
+        self.config.keep_alive = interval;
+        self
+    }
+
+    /// Accept MCP requests for these hosts, each a name such as
+    /// `mcp.example.com`, with a port to accept only that port.
+    ///
+    /// A server that listens on a loopback address accepts only the loopback
+    /// names `localhost`, `127.0.0.1` and `[::1]` in the `Host` header, so
+    /// that a web page cannot reach it under a name of its own. Behind a
+    /// proxy that keeps the public `Host`, list the public name here. A
+    /// server on another address, or embedded in a host application, accepts
+    /// every host until this method lists some. Any other host gets a 403.
+    pub fn with_allowed_hosts(
+        mut self,
+        hosts: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.config
+            .allowed_hosts
+            .extend(hosts.into_iter().map(Into::into));
         self
     }
 
@@ -136,7 +153,7 @@ impl HttpBuilder {
     /// The default is [`CorsPolicy::SameOrigin`], which rejects cross-origin
     /// browser requests and emits no CORS headers.
     pub fn with_cors(mut self, cors: CorsPolicy) -> Self {
-        self.cors = cors;
+        self.config.cors = cors;
         self
     }
 
@@ -157,17 +174,22 @@ impl HttpBuilder {
             )
         })?;
 
-        let http = HttpServer::new(self.server, self.cors).with_keep_alive(self.keep_alive);
+        let listener = TcpListener::bind(&bind_addr)
+            .await
+            .map_err(|e| Error::Transport(format!("Failed to bind to {bind_addr}: {e}")))?;
+        let bound_addr = listener
+            .local_addr()
+            .map_err(|e| Error::Transport(format!("Failed to get local address: {e}")))?;
+        info!("HTTP server listening on {bound_addr}");
+
+        let loopback = bound_addr.ip().to_canonical().is_loopback();
+        let http = HttpServer::new(self.server, self.config, loopback);
         let EmbeddedHttpRoutes {
             mcp_router,
             aux_routes,
         } = http.routes(&self.endpoint_path, self.middleware, self.routes);
-        let router = mcp_router.merge(aux_routes);
-
-        let (task, bound_addr) = http.listen(&bind_addr, router).await?;
-        let mut handle =
-            ServerHandle::listener(task, http.shutdown_token(), http.notification_fanout());
-        handle.set_http_endpoint(Some(bound_addr), self.endpoint_path);
+        let mut handle = http.serve(listener, mcp_router.merge(aux_routes));
+        handle.set_http_endpoint(Some(bound_addr.to_string()), self.endpoint_path);
         Ok(handle)
     }
 
@@ -175,19 +197,14 @@ impl HttpBuilder {
     pub async fn into_router(self) -> Result<EmbeddedHttpServer> {
         let endpoint_path = self.endpoint_path;
 
-        let http = HttpServer::new(self.server, self.cors).with_keep_alive(self.keep_alive);
+        let http = HttpServer::new(self.server, self.config, false);
         let EmbeddedHttpRoutes {
             mcp_router,
             aux_routes,
         } = http.routes("/", self.middleware, self.routes);
         let router = mount_embedded_router(&endpoint_path, mcp_router, aux_routes);
 
-        let shutdown_token = http.shutdown_token();
-        let watch_token = shutdown_token.clone();
-        let task = tokio::spawn(async move {
-            watch_token.cancelled().await;
-        });
-        let mut handle = ServerHandle::listener(task, shutdown_token, http.notification_fanout());
+        let mut handle = http.embed();
         handle.set_http_endpoint(None, endpoint_path);
         Ok(EmbeddedHttpServer { router, handle })
     }

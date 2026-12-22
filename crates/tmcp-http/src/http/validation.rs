@@ -5,13 +5,17 @@ use std::{error::Error as StdError, result::Result as StdResult};
 use axum::{
     Json,
     body::{self, Body},
+    extract::Request,
     http::{HeaderMap, StatusCode, header, uri::Authority},
     response::{IntoResponse, Response},
 };
-use tmcp::schema::{JSONRPCMessage, JSONRPCResponse, ProtocolVersion};
+use tmcp::schema::{
+    ErrorObject, INVALID_REQUEST, JSONRPC_VERSION, JSONRPCErrorResponse, JSONRPCMessage,
+    JSONRPCResponse,
+};
 use url::Url;
 
-use super::CorsPolicy;
+use super::{CorsPolicy, endpoint::is_loopback_host};
 
 /// Maximum accepted HTTP request body size.
 const MAX_HTTP_BODY_SIZE: usize = 2 * 1024 * 1024;
@@ -24,11 +28,61 @@ fn forbidden_origin() -> Box<Response> {
     Box::new((StatusCode::FORBIDDEN, "Invalid Origin").into_response())
 }
 
-/// Validate the Origin header according to the configured CORS policy.
-pub(super) fn validate_origin(headers: &HeaderMap, policy: &CorsPolicy) -> OriginResult {
+/// Return the host that a request names, from the target of an HTTP/2
+/// request or from the `Host` header.
+pub(super) fn request_host(request: &Request) -> Option<Authority> {
+    request.uri().authority().cloned().or_else(|| {
+        let host = request.headers().get(header::HOST)?;
+        host.to_str().ok()?.parse().ok()
+    })
+}
+
+/// The hosts that a server answers for.
+///
+/// A web page can point its own name at the address of a local server. Its
+/// requests then come from the same origin, and only the name in `Host`
+/// gives them away.
+pub(super) struct AllowedHosts {
+    /// Whether the server listens on a loopback address, and so answers for
+    /// the loopback names.
+    loopback: bool,
+    /// The other hosts, each a name with or without a port.
+    names: Vec<String>,
+}
+
+impl AllowedHosts {
+    /// Create the hosts of a server.
+    pub(super) fn new(loopback: bool, names: Vec<String>) -> Self {
+        Self { loopback, names }
+    }
+
+    /// Return whether the server answers for `host`. A server that does not
+    /// listen on a loopback address answers for every host, unless it lists
+    /// its own.
+    pub(super) fn allows(&self, host: Option<&Authority>) -> bool {
+        if !self.loopback && self.names.is_empty() {
+            return true;
+        }
+        host.is_some_and(|host| {
+            (self.loopback && is_loopback_host(host.host()))
+                || self.names.iter().any(|name| {
+                    name.eq_ignore_ascii_case(host.host())
+                        || name.eq_ignore_ascii_case(host.as_str())
+                })
+        })
+    }
+}
+
+/// Validate the Origin header of a request to `host` according to the
+/// configured CORS policy.
+pub(super) fn validate_origin(
+    headers: &HeaderMap,
+    host: Option<&Authority>,
+    policy: &CorsPolicy,
+) -> OriginResult {
     match policy {
         CorsPolicy::Permissive => Ok(()),
-        CorsPolicy::SameOrigin => validate_same_origin(headers),
+        CorsPolicy::SameOrigin => validate_same_origin(headers, host),
         CorsPolicy::AllowList(origins) => {
             let Some(origin) = headers.get(header::ORIGIN) else {
                 return Ok(());
@@ -47,7 +101,7 @@ pub(super) fn validate_origin(headers: &HeaderMap, policy: &CorsPolicy) -> Origi
 }
 
 /// Validate the Origin header against the request Host when present.
-fn validate_same_origin(headers: &HeaderMap) -> OriginResult {
+fn validate_same_origin(headers: &HeaderMap, host: Option<&Authority>) -> OriginResult {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return Ok(());
     };
@@ -62,14 +116,7 @@ fn validate_same_origin(headers: &HeaderMap) -> OriginResult {
         return Err(forbidden_origin());
     }
 
-    let host_header = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(forbidden_origin)?;
-    let authority = host_header
-        .parse::<Authority>()
-        .map_err(|_| forbidden_origin())?;
-
+    let authority = host.ok_or_else(forbidden_origin)?;
     let origin_host = origin_url.host_str().ok_or_else(forbidden_origin)?;
     if !origin_host.eq_ignore_ascii_case(authority.host()) {
         return Err(forbidden_origin());
@@ -84,30 +131,6 @@ fn validate_same_origin(headers: &HeaderMap) -> OriginResult {
     }
 
     Ok(())
-}
-
-/// Check the MCP-Protocol-Version header of session traffic against the
-/// negotiated version of the session.
-///
-/// A missing header is accepted, per the streamable HTTP specification.
-pub(super) fn validate_protocol_version(
-    headers: &HeaderMap,
-    expected: Option<&ProtocolVersion>,
-) -> StdResult<(), Box<Response>> {
-    let (Some(version), Some(expected)) = (headers.get("MCP-Protocol-Version"), expected) else {
-        return Ok(());
-    };
-    if version == expected.as_str() {
-        Ok(())
-    } else {
-        Err(Box::new(
-            (
-                StatusCode::BAD_REQUEST,
-                "Protocol version does not match session",
-            )
-                .into_response(),
-        ))
-    }
 }
 
 /// Ensure the request Content-Type is JSON.
@@ -168,8 +191,8 @@ pub(super) async fn read_json_body(body: Body) -> StdResult<bytes::Bytes, Box<Re
         })
 }
 
-/// Parse a JSON-RPC message body into a typed value. A malformed request gets
-/// a JSON-RPC error, with its ID when that is readable.
+/// Parse a JSON-RPC message body into a typed value. A malformed message gets
+/// a JSON-RPC error, with its request ID when that is readable.
 pub(super) fn parse_jsonrpc_body(body: &[u8]) -> StdResult<JSONRPCMessage, Box<Response>> {
     JSONRPCMessage::from_slice(body).map_err(|malformed| {
         Box::new(match malformed.response {
@@ -178,9 +201,23 @@ pub(super) fn parse_jsonrpc_body(body: &[u8]) -> StdResult<JSONRPCMessage, Box<R
                 Json(JSONRPCResponse::Error(*response)),
             )
                 .into_response(),
-            None => (StatusCode::BAD_REQUEST, malformed.reason).into_response(),
+            None => unanswerable(malformed.reason),
         })
     })
+}
+
+/// Refuse a message that has no request ID with a JSON-RPC error without one.
+pub(super) fn unanswerable(reason: impl Into<String>) -> Response {
+    let response = JSONRPCErrorResponse {
+        jsonrpc: JSONRPC_VERSION.to_owned(),
+        id: None,
+        error: ErrorObject {
+            code: INVALID_REQUEST,
+            message: reason.into(),
+            data: None,
+        },
+    };
+    (StatusCode::BAD_REQUEST, Json(response)).into_response()
 }
 
 #[cfg(test)]
@@ -196,9 +233,9 @@ mod tests {
             header::ORIGIN,
             HeaderValue::from_static("http://localhost:8080"),
         );
-        headers.insert(header::HOST, HeaderValue::from_static("localhost:8080"));
+        let host = Authority::from_static("localhost:8080");
 
-        assert!(validate_origin(&headers, &CorsPolicy::SameOrigin).is_ok());
+        assert!(validate_origin(&headers, Some(&host), &CorsPolicy::SameOrigin).is_ok());
     }
 
     #[test]
@@ -208,9 +245,9 @@ mod tests {
             header::ORIGIN,
             HeaderValue::from_static("http://example.com"),
         );
-        headers.insert(header::HOST, HeaderValue::from_static("localhost:8080"));
+        let host = Authority::from_static("localhost:8080");
 
-        let response = validate_origin(&headers, &CorsPolicy::SameOrigin).unwrap_err();
+        let response = validate_origin(&headers, Some(&host), &CorsPolicy::SameOrigin).unwrap_err();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
@@ -218,9 +255,9 @@ mod tests {
     fn test_permissive_policy_allows_any_origin() {
         let mut headers = HeaderMap::new();
         headers.insert(header::ORIGIN, HeaderValue::from_static("http://evil.com"));
-        headers.insert(header::HOST, HeaderValue::from_static("localhost:8080"));
+        let host = Authority::from_static("localhost:8080");
 
-        assert!(validate_origin(&headers, &CorsPolicy::Permissive).is_ok());
+        assert!(validate_origin(&headers, Some(&host), &CorsPolicy::Permissive).is_ok());
     }
 
     #[test]
@@ -232,36 +269,38 @@ mod tests {
             header::ORIGIN,
             HeaderValue::from_static("https://app.example.com"),
         );
-        assert!(validate_origin(&headers, &policy).is_ok());
+        assert!(validate_origin(&headers, None, &policy).is_ok());
 
         let mut headers = HeaderMap::new();
         headers.insert(
             header::ORIGIN,
             HeaderValue::from_static("https://other.example.com"),
         );
-        let response = validate_origin(&headers, &policy).unwrap_err();
+        let response = validate_origin(&headers, None, &policy).unwrap_err();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[test]
-    fn test_protocol_version_validation() {
-        let headers = HeaderMap::new();
-        assert!(validate_protocol_version(&headers, None).is_ok());
+    fn a_public_server_can_list_its_hosts() {
+        let host = |value: &str| value.parse::<Authority>().unwrap();
+        let open = AllowedHosts::new(false, Vec::new());
+        assert!(open.allows(Some(&host("anything.example.com"))));
+        assert!(open.allows(None));
 
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "MCP-Protocol-Version",
-            HeaderValue::from_static("2025-06-18"),
+        let listed = AllowedHosts::new(
+            false,
+            vec!["mcp.example.com".to_owned(), "Local.test:8080".to_owned()],
         );
-        assert!(validate_protocol_version(&headers, None).is_ok());
-
-        assert!(validate_protocol_version(&headers, Some(&ProtocolVersion::V2025_06_18)).is_ok());
-
-        let expected = ProtocolVersion::V2025_11_25;
-        for version in ["2025-06-18", "not-a-version"] {
-            headers.insert("MCP-Protocol-Version", HeaderValue::from_static(version));
-            let response = validate_protocol_version(&headers, Some(&expected)).unwrap_err();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        for (value, allowed) in [
+            ("MCP.example.com", true),
+            ("mcp.example.com:443", true),
+            ("local.test:8080", true),
+            ("local.test:8081", false),
+            ("evil.example.com", false),
+            ("localhost", false),
+        ] {
+            assert_eq!(listed.allows(Some(&host(value))), allowed, "{value}");
         }
+        assert!(!listed.allows(None));
     }
 }

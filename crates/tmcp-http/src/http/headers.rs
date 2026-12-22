@@ -5,6 +5,11 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tmcp::schema::{JSONRPCNotification, JSONRPCRequest, RequestId};
 
+/// The header that states the protocol version of a message.
+pub const PROTOCOL_VERSION: &str = "MCP-Protocol-Version";
+/// The header that names the session of a legacy message.
+pub const SESSION_ID: &str = "Mcp-Session-Id";
+
 /// The prefix of a Base64-encoded header value.
 const SENTINEL_PREFIX: &str = "=?base64?";
 /// The suffix of a Base64-encoded header value.

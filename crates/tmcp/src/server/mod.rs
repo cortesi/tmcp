@@ -116,6 +116,11 @@ impl Server {
         self
     }
 
+    /// Return the protocol versions that the server accepts.
+    pub fn protocol_versions(&self) -> &SupportedProtocolVersions {
+        &self.protocol_versions
+    }
+
     /// Set the cache hints of `server/discover` and of the lists, when their
     /// results set none.
     ///

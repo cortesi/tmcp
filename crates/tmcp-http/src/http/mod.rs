@@ -1,9 +1,8 @@
 //! Streamable HTTP transport for MCP.
 //!
-//! This module contains both halves of the HTTP transport: the client
-//! transport ([`client::HttpClientTransport`]) used by [`crate::Client`] to
-//! talk to remote MCP servers, and the server transport
-//! ([`server::HttpServerTransport`]) that exposes an MCP server over axum.
+//! This module contains both halves of the HTTP transport:
+//! [`HttpClientTransport`] connects a client to a remote MCP server, and
+//! [`HttpServer`] exposes an MCP server over axum.
 
 /// The tool catalog of the HTTP client.
 mod catalog;
@@ -18,7 +17,7 @@ mod validation;
 
 pub use client::HttpClientTransport;
 pub use endpoint::is_loopback_http_url;
-pub use server::{CorsPolicy, EmbeddedHttpRoutes, HttpServer};
+pub use server::{CorsPolicy, EmbeddedHttpRoutes, HttpConfig, HttpServer};
 
 /// Normalize an HTTP endpoint path to a canonical form.
 ///

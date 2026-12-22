@@ -2,13 +2,14 @@
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use async_trait::async_trait;
     use axum::{
         Router,
+        body::Body,
         extract::Request,
-        http::{HeaderName, HeaderValue, StatusCode},
+        http::{HeaderName, HeaderValue, Method, StatusCode},
         middleware::{self, Next},
         response::Response,
         routing::get,
@@ -20,13 +21,14 @@ mod tests {
         TOOL_ERROR_INVALID_INPUT,
         schema::{self, *},
     };
-    use tmcp_http::{ClientHttpExt, ServerHttpExt};
+    use tmcp_http::{ClientHttpExt, CorsPolicy, ServerHttpExt, auth::server::AuthInfo};
     use tokio::{
         net::TcpListener,
         sync::mpsc,
-        time::{Duration, sleep, timeout},
+        time::{Duration, timeout},
     };
     use tokio_util::sync::CancellationToken;
+    use tower::ServiceExt;
     use tracing_subscriber::fmt;
 
     #[derive(Clone)]
@@ -159,7 +161,6 @@ mod tests {
             .unwrap();
 
         let bound_addr = server_handle.bound_addr.as_ref().unwrap();
-        sleep(Duration::from_millis(100)).await;
 
         let mut client = Client::new("http-test-client", "0.1.0")
             .with_protocol_versions(versions(&["2025-11-25", "2025-06-18"]));
@@ -450,17 +451,24 @@ mod tests {
             "2025-06-18"
         );
 
-        // A version that does not match the session is rejected.
-        let response = http
-            .post(&base)
-            .header("Content-Type", "application/json")
-            .header("MCP-Protocol-Version", "1999-01-01")
-            .header("Mcp-Session-Id", &session_id)
-            .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // A version that does not match the session is rejected, and a
+        // missing one is accepted.
+        for (version, status) in [
+            (Some("1999-01-01"), StatusCode::BAD_REQUEST),
+            (Some("not-a-version"), StatusCode::BAD_REQUEST),
+            (Some("2025-06-18"), StatusCode::OK),
+            (None, StatusCode::OK),
+        ] {
+            let mut request = http
+                .post(&base)
+                .header("Mcp-Session-Id", &session_id)
+                .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+            if let Some(version) = version {
+                request = request.header("MCP-Protocol-Version", version);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), status, "{version:?}");
+        }
 
         // GET with an Accept header that excludes SSE is rejected.
         let response = http
@@ -550,6 +558,212 @@ mod tests {
 
         drop(client1);
         drop(client2);
+        handle.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_allowed_host_reaches_a_loopback_server() {
+        let handle = Server::new(EchoConnection::default)
+            .http("127.0.0.1:0")
+            .with_allowed_hosts(["mcp.example.com"])
+            .serve()
+            .await
+            .unwrap();
+        let base = format!("http://{}", handle.bound_addr.as_ref().unwrap());
+        for (host, status) in [
+            ("mcp.example.com", StatusCode::OK),
+            ("localhost", StatusCode::OK),
+            ("other.example.com", StatusCode::FORBIDDEN),
+        ] {
+            let response = HttpClient::new()
+                .post(&base)
+                .header("Host", host)
+                .json(&initialize_payload())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{host}");
+        }
+        handle.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_embedded_server_takes_every_host_until_it_lists_some() {
+        for (hosts, status) in [
+            (vec![], StatusCode::OK),
+            (vec!["mcp.example.com"], StatusCode::FORBIDDEN),
+        ] {
+            let embedded = Server::new(EchoConnection::default)
+                .http_embed()
+                .with_allowed_hosts(hosts)
+                .into_router()
+                .await
+                .unwrap();
+            let request = || {
+                Request::post("http://app.example.com/")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(initialize_payload().to_string()))
+                    .unwrap()
+            };
+            let response = embedded.router.clone().oneshot(request()).await.unwrap();
+            assert_eq!(response.status(), status);
+
+            // The host application can outlive the server.
+            embedded.handle.stop().await.unwrap();
+            let response = embedded.router.oneshot(request()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+
+    #[tokio::test]
+    async fn browsers_can_send_and_read_the_authorization_headers() {
+        const ORIGIN: &str = "https://app.example.com";
+        for cors in [
+            CorsPolicy::AllowList(vec![ORIGIN.to_owned()]),
+            CorsPolicy::Permissive,
+        ] {
+            let handle = Server::new(EchoConnection::default)
+                .http("127.0.0.1:0")
+                .with_middleware(|router| {
+                    router.layer(middleware::from_fn(|_: Request, _: Next| async {
+                        (StatusCode::UNAUTHORIZED, [("WWW-Authenticate", "Bearer")])
+                    }))
+                })
+                .with_cors(cors)
+                .serve()
+                .await
+                .unwrap();
+            let base = format!("http://{}", handle.bound_addr.as_ref().unwrap());
+            let header = |response: &reqwest::Response, name: &str| {
+                response.headers()[name]
+                    .to_str()
+                    .unwrap()
+                    .to_ascii_lowercase()
+            };
+
+            let preflight = HttpClient::new()
+                .request(Method::OPTIONS, &base)
+                .header("Origin", ORIGIN)
+                .header("Access-Control-Request-Method", "POST")
+                .header(
+                    "Access-Control-Request-Headers",
+                    "authorization,mcp-protocol-version",
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(preflight.status(), StatusCode::OK);
+            assert_eq!(
+                header(&preflight, "access-control-allow-headers"),
+                "authorization,mcp-protocol-version"
+            );
+
+            let refused = HttpClient::new()
+                .post(&base)
+                .header("Origin", ORIGIN)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+            let exposed = header(&refused, "access-control-expose-headers");
+            assert!(
+                exposed == "*" || exposed == "www-authenticate,mcp-session-id,mcp-protocol-version",
+                "{exposed}"
+            );
+            handle.stop().await.unwrap();
+        }
+    }
+
+    /// A server whose tool asks for a name.
+    struct AskingServer;
+
+    #[async_trait]
+    impl ServerHandler for AskingServer {
+        async fn describe(&self, _context: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("asking-server").with_tools())
+        }
+
+        async fn call_tool(
+            &self,
+            context: &ServerCtx,
+            _name: String,
+            _arguments: Option<Arguments>,
+        ) -> Result<CallToolResponse> {
+            let form = ElicitRequestParams::form("name?", ElicitSchema::new());
+            let answer = context.elicit(form).await?;
+            Ok(CallToolResult::new()
+                .with_text_content(format!("{:?}", answer.action))
+                .into())
+        }
+    }
+
+    /// Record the `x-user` header as the authenticated subject.
+    async fn authenticate(mut request: Request, next: Next) -> Response {
+        let subject = request.headers()["x-user"].to_str().unwrap().to_owned();
+        request.extensions_mut().insert(AuthInfo {
+            subject,
+            audiences: Vec::new(),
+            scopes: HashSet::new(),
+            extra: json!({}),
+        });
+        next.run(request).await
+    }
+
+    #[tokio::test]
+    async fn only_the_same_subject_resumes_a_modern_request() {
+        let handle = Server::new(|| AskingServer)
+            .http("127.0.0.1:0")
+            .with_middleware(|router| router.layer(middleware::from_fn(authenticate)))
+            .serve()
+            .await
+            .unwrap();
+        let base = format!("http://{}", handle.bound_addr.as_ref().unwrap());
+        let call = async |user: &str, retry: serde_json::Value| {
+            let mut params = json!({
+                "name": "ask",
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}},
+                },
+            });
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(retry.as_object().unwrap().clone());
+            HttpClient::new()
+                .post(&base)
+                .header("x-user", user)
+                .header("MCP-Protocol-Version", "2026-07-28")
+                .header("Mcp-Method", "tools/call")
+                .header("Mcp-Name", "ask")
+                .json(&json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params,
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        };
+
+        let asked = call("alice", json!({})).await;
+        let result = &asked["result"];
+        assert_eq!(result["resultType"], "input_required", "{asked}");
+        let name = result["inputRequests"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap();
+        let retry = json!({
+            "inputResponses": {name: {"action": "decline"}},
+            "requestState": result["requestState"],
+        });
+        let stolen = call("bob", retry.clone()).await;
+        assert_eq!(stolen["error"]["code"], -32602, "{stolen}");
+        let answered = call("alice", retry).await;
+        assert_eq!(answered["result"]["content"][0]["text"], "Decline");
         handle.stop().await.unwrap();
     }
 }
