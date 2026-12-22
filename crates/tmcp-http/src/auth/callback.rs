@@ -88,7 +88,7 @@ impl AuthorizationFlow {
             (Some(iss), Some(issuer)) => Err(Error::authorization_failed(format!(
                 "the authorization response comes from issuer `{iss}`, not `{issuer}`"
             ))),
-            (Some(iss), None) => Err(Error::authorization_failed(format!(
+            (Some(iss), None) => Err(Error::InvalidConfiguration(format!(
                 "the authorization response names issuer `{iss}`, but the flow recorded none: \
                  set OAuth2Config::issuer from the authorization server metadata"
             ))),
@@ -116,6 +116,14 @@ pub struct AuthorizationCallback {
     iss: Option<String>,
     /// The authorization code, or a description of the error.
     outcome: Result<String, String>,
+}
+
+impl AuthorizationCallback {
+    /// Return the issuer that the response names, which nobody has checked
+    /// yet.
+    pub fn issuer(&self) -> Option<&str> {
+        self.iss.as_deref()
+    }
 }
 
 impl fmt::Debug for AuthorizationCallback {

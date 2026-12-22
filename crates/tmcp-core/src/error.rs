@@ -127,10 +127,13 @@ pub enum Error {
     },
 
     /// Request timed out.
-    #[error("Request timed out after {timeout_ms}ms: {request_id}")]
+    #[error(
+        "Request timed out after {timeout_ms}ms{}",
+        .request_id.as_ref().map(|id| format!(": {id}")).unwrap_or_default()
+    )]
     Timeout {
-        /// The request ID that timed out.
-        request_id: String,
+        /// The request ID that timed out, if the request had one.
+        request_id: Option<String>,
         /// Timeout duration in milliseconds.
         timeout_ms: u64,
     },

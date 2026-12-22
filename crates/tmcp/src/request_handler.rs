@@ -6,7 +6,7 @@
 
 use std::{
     fmt,
-    future::Future,
+    future::{self, Future},
     pin::Pin,
     sync::{
         Arc, Mutex as StdMutex,
@@ -178,7 +178,7 @@ impl Deadline {
     fn error(&self, id: &RequestId) -> Error {
         tracing::warn!("Request {id} timed out after {}ms", self.timeout_ms);
         Error::Timeout {
-            request_id: id.to_string(),
+            request_id: Some(id.to_string()),
             timeout_ms: self.timeout_ms,
         }
     }
@@ -194,8 +194,6 @@ pub struct PendingRequest<T> {
     slot: Slot,
     /// Receives the outcome of the request.
     outcome: oneshot::Receiver<Outcome>,
-    /// When the request started, before its send.
-    started: Instant,
     /// The deadline of the request, or `None` without one.
     deadline: Option<Deadline>,
     /// The method of the request.
@@ -212,14 +210,9 @@ impl<T> PendingRequest<T> {
         &self.slot.id
     }
 
-    /// Set the deadline of the request, in place of the default of the
-    /// client.
-    ///
-    /// The deadline counts from the start of the request, before its send. A
-    /// request past its deadline is cancelled, and fails with
-    /// [`Error::Timeout`]. A zero duration disables the deadline.
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.deadline = Deadline::after(self.started, timeout_millis(timeout));
+    /// Wait for the response without a deadline from now on.
+    pub(crate) fn without_deadline(mut self) -> Self {
+        self.deadline = None;
         self
     }
 }
@@ -268,24 +261,41 @@ impl<T> UnsentRequest<T> {
         self.pending.id()
     }
 
-    /// Send the request. The deadline ends a send that the transport blocks.
+    /// Send the request. The deadline, or the end of the connection, ends a
+    /// send that the transport blocks. A request whose connection has ended is
+    /// not sent, also when the client has connected again.
     pub async fn send(self) -> Result<PendingRequest<T>> {
         let Self { body, mut pending } = self;
         let id = pending.id().clone();
-        tracing::info!("Sending request with ID: {id} method: {}", body.method);
+        tracing::debug!("Sending request with ID: {id} method: {}", body.method);
         let handler = pending.slot.handler.clone();
         let send = handler.send_message(JSONRPCMessage::Request(JSONRPCRequest {
             jsonrpc: JSONRPC_VERSION.to_string(),
             id: id.clone(),
             request: body,
         }));
-        let sent = match &mut pending.deadline {
-            None => send.await,
-            Some(deadline) => tokio::select! {
-                biased;
-                sent = send => sent,
-                () = &mut deadline.timer => return Err(deadline.error(&id)),
-            },
+        let deadline = &mut pending.deadline;
+        let expired = async {
+            match deadline {
+                Some(deadline) => {
+                    deadline.timer.as_mut().await;
+                    deadline.error(&id)
+                }
+                None => future::pending().await,
+            }
+        };
+        let sent = tokio::select! {
+            biased;
+            outcome = &mut pending.outcome => {
+                let response = outcome.unwrap_or(Err(Error::ConnectionClosed))?;
+                // The peer answered before it read the whole request.
+                let (sender, outcome) = oneshot::channel();
+                sender.send(Ok(response)).ok();
+                pending.outcome = outcome;
+                return Ok(pending);
+            }
+            sent = send => sent,
+            error = expired => return Err(error),
         };
         if let Err(error) = sent {
             // The transport failed, so the peer has no request to cancel.
@@ -504,7 +514,6 @@ impl RequestHandler {
                     .clone(),
             },
             outcome,
-            started,
             deadline: Deadline::after(started, timeout_ms),
             method: body.method.clone(),
             accepts_task: modern.is_some_and(|modern| {
@@ -846,7 +855,7 @@ mod tests {
         .expect("the deadline ends the send");
 
         assert!(
-            matches!(result, Err(Error::Timeout { ref request_id, timeout_ms: 1000 }) if request_id == "test-1"),
+            matches!(result, Err(Error::Timeout { request_id: Some(ref id), timeout_ms: 1000 }) if id == "test-1"),
             "Expected timeout error, got {result:?}"
         );
         assert!(handler.inner.pending_requests.is_empty());
@@ -873,6 +882,27 @@ mod tests {
             cancel_rx.try_recv().expect("a cancellation notice"),
             RequestId::String("test-1".into())
         );
+    }
+
+    #[tokio::test]
+    async fn a_request_does_not_outlive_its_connection() {
+        let (handler, _peer) = handler_over(64 * 1024);
+        let next = || {
+            handler_over(64 * 1024)
+                .0
+                .inner
+                .transport_tx
+                .lock()
+                .unwrap()
+                .clone()
+        };
+        let prepared = handler.prepare_raw(large_request(), None);
+        handler.shutdown();
+        handler.set_transport(next().expect("a transport"));
+        // The handler has a new connection, which gets nothing of the old one.
+        let error = prepared.send().await.expect_err("the connection ended");
+        assert!(matches!(error, Error::ConnectionClosed), "{error:?}");
+        assert!(handler.is_connected());
     }
 
     #[tokio::test]

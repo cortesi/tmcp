@@ -222,3 +222,33 @@ async fn a_refused_resource_leaves_no_legacy_subscription() {
     let unsubscribe = peer.serve("resources/unsubscribe", json!({})).await;
     assert_eq!(unsubscribe["params"]["uri"], "file:///a");
 }
+
+#[tokio::test]
+async fn a_dropped_listen_leaves_the_resource_to_another_one() {
+    let (client, mut peer) = connected(Era::Legacy).await;
+    let filter = || SubscriptionFilter::default().with_resource("test://a");
+    let mut first = Box::pin(client.listen(filter()));
+    let mut second = Box::pin(client.listen(filter()));
+    let subscribe = tokio::select! {
+        biased;
+        _ = &mut first => panic!("nobody answered"),
+        _ = &mut second => panic!("nobody answered"),
+        request = peer.recv() => request,
+    };
+    assert_eq!(subscribe["method"], "resources/subscribe");
+    drop(first);
+    // The server sees no cancellation: the second subscription needs the
+    // request.
+    peer.answer(&subscribe["id"], json!({})).await;
+    let mut second = timeout(PROMPT, second)
+        .await
+        .expect("a prompt answer")
+        .expect("listen");
+    peer.notify(
+        "notifications/resources/updated",
+        json!({"uri": "test://a"}),
+    )
+    .await;
+    assert!(matches!(next(&mut second).await, Some(Ok(_))));
+    ping(&client, &mut peer).await;
+}

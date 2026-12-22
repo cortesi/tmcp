@@ -66,6 +66,49 @@ enum Probe {
     Legacy(Error),
 }
 
+/// What a client finds out about a server before any handshake.
+enum Discovery {
+    /// The server is modern, and the connection is established.
+    Modern(Box<Established>),
+    /// The client must use the legacy handshake. The error is what the server
+    /// answered to the probe, if the client sent one and the answer named no
+    /// versions.
+    Legacy(Option<Error>),
+}
+
+/// A server process that is killed when it drops, until
+/// [`release`](Self::release) gives it to the caller.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    /// Give the process away.
+    fn release(mut self) -> Child {
+        self.0.take().expect("only `release` takes the process")
+    }
+
+    /// Kill the process, and wait for its end.
+    async fn kill(mut self) {
+        // It stays in the guard, in case the caller drops this future.
+        if let Some(process) = &mut self.0
+            && let Err(error) = process.kill().await
+        {
+            warn!("Failed to kill the server process: {error}");
+        }
+        self.0 = None;
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        // The process can have ended already.
+        if let Some(process) = &mut self.0
+            && let Err(error) = process.start_kill()
+        {
+            debug!("Failed to kill the server process: {error}");
+        }
+    }
+}
+
 /// Configures a command for an MCP connection over child standard streams.
 fn configure_process_stdio(command: &mut Command) {
     command
@@ -114,7 +157,8 @@ impl<C: ClientHandler + 'static> Client<C> {
     ///
     /// An answer that no modern server gives, or none within the discovery
     /// timeout (see [`Self::with_discovery_timeout`]), also leads to
-    /// `initialize` when the client offers a legacy version.
+    /// `initialize` when the client offers a legacy version. A failure of the
+    /// transport does not: it says nothing about the server.
     ///
     /// The [`ClientHandler::on_connect`] callback runs once the era is
     /// established. On a connection that is already initialized, `init` only
@@ -123,22 +167,46 @@ impl<C: ClientHandler + 'static> Client<C> {
         if let Some(server) = self.server() {
             return Ok(server.clone());
         }
-        let modern = self.discover().await;
-        self.establish(modern).await
+        let timeout = self.discovery_timeout.or_else(|| {
+            // A client that waits less for each request also waits less here.
+            let request = self.requests.timeout();
+            Some(request.map_or(DEFAULT_DISCOVERY_TIMEOUT, |request| {
+                request.min(DEFAULT_DISCOVERY_TIMEOUT)
+            }))
+        });
+        let (established, reason) = self.negotiate(timeout).await;
+        self.establish(established.map_err(|error| explain(error, reason)))
+            .await
     }
 
-    /// Establish the connection from the outcome of [`Self::discover`], with
-    /// the legacy handshake when it found no modern server. A failure ends the
-    /// connection.
-    async fn establish(
-        &mut self,
-        modern: Result<Option<Established>>,
-    ) -> Result<ServerDescription> {
+    /// Agree on the protocol with the server: probe for a modern one, for at
+    /// most `timeout`, and run the legacy handshake when there is none. The
+    /// second value is what a server without a modern answer said to the
+    /// probe.
+    async fn negotiate(&self, timeout: Option<Duration>) -> (Result<Established>, Option<Error>) {
+        let reason = match self.discover(timeout).await {
+            Ok(Discovery::Modern(established)) => return (Ok(*established), None),
+            Ok(Discovery::Legacy(reason)) => reason,
+            Err(error) => return (Err(error), None),
+        };
+        let mut established = self.handshake().await;
+        // A modern server that was too slow for the probe answers now.
+        if let Err(Error::UnsupportedProtocolVersion { supported, .. }) = &established
+            && self
+                .shared_version(Era::Modern, &versions_of(supported))
+                .is_some()
+            && let Ok(Discovery::Modern(modern)) = self.discover(timeout).await
+        {
+            established = Ok(*modern);
+        }
+        (established, reason)
+    }
+
+    /// Finish the connection once the client and the server agree on the
+    /// protocol. A failure ends the connection.
+    async fn establish(&mut self, established: Result<Established>) -> Result<ServerDescription> {
         let result = async {
-            let established = match modern? {
-                Some(established) => established,
-                None => self.handshake().await?,
-            };
+            let established = established?;
             let server = established.server.clone();
             let connection = self.connection.as_mut().ok_or(Error::ConnectionClosed)?;
             connection.established = Some(established);
@@ -152,7 +220,8 @@ impl<C: ClientHandler + 'static> Client<C> {
         result
     }
 
-    /// Run the legacy handshake.
+    /// Run the legacy handshake. A server that has closed its input gives
+    /// [`Error::ConnectionClosed`].
     async fn handshake(&self) -> Result<Established> {
         let versions = self
             .protocol_versions
@@ -162,7 +231,8 @@ impl<C: ClientHandler + 'static> Client<C> {
             requests: &self.requests,
         }
         .handshake(&versions, self.capabilities.clone(), self.info.clone())
-        .await?;
+        .await
+        .map_err(closed_input)?;
         let version = result.protocol_version.clone();
         Ok(Established {
             server: result.into(),
@@ -172,24 +242,25 @@ impl<C: ClientHandler + 'static> Client<C> {
     }
 
     /// Look for a modern server, and make the connection modern when there is
-    /// one. Return `None` when the client must use the legacy handshake.
+    /// one. A client with a legacy fallback waits at most `timeout` for each
+    /// answer, or the default deadline of a request for `None`.
     ///
     /// This is the one place that decides the era of a connection.
-    async fn discover(&self) -> Result<Option<Established>> {
+    async fn discover(&self, timeout: Option<Duration>) -> Result<Discovery> {
         let Some(modern) = self.protocol_versions.of_era(Era::Modern) else {
-            return Ok(None);
+            return Ok(Discovery::Legacy(None));
         };
         let mut version = modern.preferred().clone();
         let mut retried = false;
         loop {
-            match self.probe(&version).await? {
+            match self.probe(&version, timeout).await? {
                 Probe::Modern(mut result) => {
                     let supported = mem::take(&mut result.supported_versions);
-                    return Ok(Some(Established {
+                    return Ok(Discovery::Modern(Box::new(Established {
                         server: ServerDescription::from(*result),
                         version,
                         supported,
-                    }));
+                    })));
                 }
                 Probe::Refused(supported) => match self.shared_version(Era::Modern, &supported) {
                     Some(shared) if !retried => {
@@ -203,68 +274,67 @@ impl<C: ClientHandler + 'static> Client<C> {
                         )));
                     }
                     None if self.shared_version(Era::Legacy, &supported).is_some() => {
-                        return Ok(None);
+                        return Ok(Discovery::Legacy(None));
                     }
                     None => return Err(self.no_shared_version(&supported)),
                 },
-                Probe::Legacy(_) if self.protocol_versions.supports_era(Era::Legacy) => {
-                    return Ok(None);
+                Probe::Legacy(error) if self.protocol_versions.supports_era(Era::Legacy) => {
+                    return Ok(Discovery::Legacy(Some(error)));
                 }
-                Probe::Legacy(error) => {
+                Probe::Legacy(Error::MethodNotFound(message)) => {
                     return Err(Error::Protocol(format!(
                         "the server does not speak a modern MCP version, and this client offers \
-                         no legacy version: {error}"
+                         no legacy version: {message}"
                     )));
                 }
+                // The server can also refuse this client.
+                Probe::Legacy(error) => return Err(error),
             }
         }
     }
 
     /// Send a `server/discover` probe as a modern client of `version`. An
     /// error is a failure that no fallback repairs.
-    async fn probe(&self, version: &ProtocolVersion) -> Result<Probe> {
+    async fn probe(&self, version: &ProtocolVersion, timeout: Option<Duration>) -> Result<Probe> {
         self.requests.set_modern(Some(ModernMeta {
             protocol_version: version.clone(),
             client_capabilities: self.capabilities.clone(),
             client_info: Some(self.info.clone()),
             log_level: None,
         }));
-        // A client with a legacy fallback waits for the probe at most the
-        // discovery timeout; one without sends it as any other request.
+        // Without a fallback, the probe is a request like any other.
         let fallback = self.protocol_versions.supports_era(Era::Legacy);
-        let timeout = fallback.then(|| {
-            self.requests
-                .timeout()
-                .map_or(self.discovery_timeout, |timeout| {
-                    timeout.min(self.discovery_timeout)
-                })
-        });
         let result: Result<DiscoverResult> = self
             .requests
-            .request(&ClientRequest::discover(), timeout)
-            .await;
+            .request(&ClientRequest::discover(), timeout.filter(|_| fallback))
+            .await
+            .map_err(closed_input);
         let probe = match result {
             Ok(result) if result.supported_versions.contains(version) => {
                 return Ok(Probe::Modern(Box::new(result)));
             }
             Ok(result) => Ok(Probe::Refused(result.supported_versions)),
-            Err(Error::UnsupportedProtocolVersion { supported, .. }) => Ok(Probe::Refused(
-                supported
-                    .iter()
-                    .map(|version| ProtocolVersion::from(version.as_str()))
-                    .collect(),
-            )),
-            // The server closed its input before it read the probe.
-            Err(Error::Io { .. }) => Err(Error::ConnectionClosed),
-            // The caller must authorize before any request, of either era.
+            Err(Error::UnsupportedProtocolVersion { supported, .. }) => {
+                Ok(Probe::Refused(versions_of(&supported)))
+            }
+            // The caller must authorize before any request, of either era, and
+            // a failed transport says nothing about the era.
             Err(
                 error @ (Error::HeaderMismatch(_)
                 | Error::MissingClientCapability(_)
                 | Error::ConnectionClosed
+                | Error::Transport(_)
                 | Error::AuthorizationFailed { .. }),
             ) => Err(error),
+            Err(error @ Error::Timeout { .. }) if fallback => {
+                warn!(
+                    "The server did not answer `server/discover`, so the client treats it as a \
+                     legacy server. A slow server needs a longer discovery timeout: {error}"
+                );
+                Ok(Probe::Legacy(error))
+            }
             // Without a fallback, a slow server is not a legacy one.
-            Err(error @ Error::Timeout { .. }) if !fallback => Err(error),
+            Err(error @ Error::Timeout { .. }) => Err(error),
             Err(error) => Ok(Probe::Legacy(error)),
         };
         self.requests.set_modern(None);
@@ -367,46 +437,56 @@ impl<C: ClientHandler + 'static> Client<C> {
     ///
     /// Some legacy servers exit on any request before `initialize`, so they do
     /// not survive the probe of [`Self::init`]. When the process closes its
-    /// output on the probe, a client that offers a legacy version starts the
-    /// command once more, and uses the legacy handshake.
+    /// output on the probe or after it, a client that offers a legacy version
+    /// starts the command once more, and uses the legacy handshake.
+    ///
+    /// The probe waits as long as any other request, because a command can
+    /// take long to start. [`Self::with_discovery_timeout`] sets another time.
+    ///
+    /// Dropping the future kills the process.
     pub async fn connect_process(&mut self, mut command: Command) -> Result<SpawnedServer> {
         let mut process = self.spawn_attached(&mut command).await?;
-        let mut modern = self.discover().await;
-        if self.probe_ended_server(&modern) {
+        let (mut established, reason) = self.negotiate(self.discovery_timeout).await;
+        if self.probe_ended_server(&established) {
             debug!("The server process ended on the probe; starting it again as a legacy server");
-            kill(&mut process).await;
+            process.kill().await;
             process = self.spawn_attached(&mut command).await?;
-            modern = Ok(None);
+            established = self.handshake().await;
         }
-        self.establish_child(process, modern).await
+        let established = established.map_err(|error| explain(error, reason));
+        self.establish_child(process, established).await
     }
 
     /// Connect to an already-spawned child and initialize the connection.
     ///
     /// The child must have piped standard input and output. This method takes
     /// ownership of those pipes. It kills the child if pipe attachment or
-    /// initialization fails.
+    /// initialization fails, or if the future drops.
     ///
-    /// Unlike [`Self::connect_process`], it cannot start a legacy server
-    /// again that exits on the probe of [`Self::init`].
+    /// The probe of [`Self::init`] waits as in [`Self::connect_process`].
+    /// Unlike that method, this one cannot start a legacy server again that
+    /// exits on the probe.
     pub async fn connect_child(&mut self, process: Child) -> Result<SpawnedServer> {
-        let process = self.attach_child(process).await?;
-        let mut modern = self.discover().await;
-        if self.probe_ended_server(&modern) {
-            modern = Err(Error::Transport(
+        let process = self.attach_child(ChildGuard(Some(process))).await?;
+        let (established, reason) = self.negotiate(self.discovery_timeout).await;
+        let ended = self.probe_ended_server(&established);
+        let established = established.map_err(|error| match explain(error, reason) {
+            Error::ConnectionClosed if ended => Error::Transport(
                 "the server process closed its output on `server/discover`, as some legacy \
                  servers do; connect with `connect_process`, which can start it again, or offer \
                  only legacy versions"
                     .to_owned(),
-            ));
-        }
-        self.establish_child(process, modern).await
+            ),
+            error => error,
+        });
+        self.establish_child(process, established).await
     }
 
-    /// Return whether the server closed the connection on the probe, and may
-    /// be a legacy server.
-    fn probe_ended_server(&self, modern: &Result<Option<Established>>) -> bool {
-        matches!(modern, Err(Error::ConnectionClosed))
+    /// Return whether the server closed the connection on the probe or after
+    /// it, and may be a legacy server.
+    fn probe_ended_server(&self, established: &Result<Established>) -> bool {
+        matches!(established, Err(Error::ConnectionClosed))
+            && self.protocol_versions.supports_era(Era::Modern)
             && self.protocol_versions.supports_era(Era::Legacy)
     }
 
@@ -414,13 +494,16 @@ impl<C: ClientHandler + 'static> Client<C> {
     /// that fails.
     async fn establish_child(
         &mut self,
-        mut process: Child,
-        modern: Result<Option<Established>>,
+        process: ChildGuard,
+        established: Result<Established>,
     ) -> Result<SpawnedServer> {
-        match self.establish(modern).await {
-            Ok(server) => Ok(SpawnedServer { process, server }),
+        match self.establish(established).await {
+            Ok(server) => Ok(SpawnedServer {
+                process: process.release(),
+                server,
+            }),
             Err(error) => {
-                kill(&mut process).await;
+                process.kill().await;
                 Err(error)
             }
         }
@@ -439,47 +522,66 @@ impl<C: ClientHandler + 'static> Client<C> {
     /// Returns the spawned Child process handle, allowing you to manage the
     /// process lifecycle (e.g., wait for completion, kill it, etc.)
     pub async fn connect_process_raw(&mut self, mut command: Command) -> Result<Child> {
-        self.spawn_attached(&mut command).await
+        let process = self.spawn_attached(&mut command).await?;
+        Ok(process.release())
     }
 
     /// Spawn a process and attach its standard streams, without
     /// initialization.
-    async fn spawn_attached(&mut self, command: &mut Command) -> Result<Child> {
+    async fn spawn_attached(&mut self, command: &mut Command) -> Result<ChildGuard> {
         configure_process_stdio(command);
         let child = command
             .spawn()
             .map_err(|error| Error::Transport(format!("Failed to spawn process: {error}")))?;
-        self.attach_child(child).await
+        self.attach_child(ChildGuard(Some(child))).await
     }
 
     /// Attaches a child's piped standard streams without initialization.
-    async fn attach_child(&mut self, mut child: Child) -> Result<Child> {
-        let result =
-            async {
-                let stdin = child.stdin.take().ok_or_else(|| {
-                    Error::Transport("Failed to capture process stdin".to_string())
-                })?;
-                let stdout = child.stdout.take().ok_or_else(|| {
-                    Error::Transport("Failed to capture process stdout".to_string())
-                })?;
-
-                self.connect_stream_raw(stdout, stdin).await
-            }
-            .await;
-
-        match result {
+    async fn attach_child(&mut self, mut child: ChildGuard) -> Result<ChildGuard> {
+        let pipes = child
+            .0
+            .as_mut()
+            .map(|child| (child.stdin.take(), child.stdout.take()));
+        let attached = match pipes {
+            Some((Some(stdin), Some(stdout))) => self.connect_stream_raw(stdout, stdin).await,
+            _ => Err(Error::Transport(
+                "the server process has no piped stdin and stdout".to_owned(),
+            )),
+        };
+        match attached {
             Ok(()) => Ok(child),
             Err(error) => {
-                kill(&mut child).await;
+                child.kill().await;
                 Err(error)
             }
         }
     }
 }
 
-/// Kill a server process that failed to connect, and wait for its end.
-async fn kill(process: &mut Child) {
-    if let Err(error) = process.kill().await {
-        warn!("Failed to kill the server process: {error}");
+/// Return the versions with the names `names`.
+fn versions_of(names: &[String]) -> Vec<ProtocolVersion> {
+    let version = |name: &String| ProtocolVersion::from(name.as_str());
+    names.iter().map(version).collect()
+}
+
+/// Map the failure to write to a server that closed its input: it is the end
+/// of the connection.
+fn closed_input(error: Error) -> Error {
+    match error {
+        Error::Io { .. } => Error::ConnectionClosed,
+        error => error,
+    }
+}
+
+/// Return the error of a failed connection, given what the server answered to
+/// the probe. A server that refuses a client says why in its first answer, and
+/// closes the connection.
+fn explain(error: Error, reason: Option<Error>) -> Error {
+    match (error, reason) {
+        (Error::ConnectionClosed, Some(Error::Timeout { .. } | Error::MethodNotFound(_))) => {
+            Error::ConnectionClosed
+        }
+        (Error::ConnectionClosed, Some(reason)) => reason,
+        (error, _) => error,
     }
 }

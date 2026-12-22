@@ -3,6 +3,7 @@
 use std::fmt;
 
 use tmcp::Error;
+use url::Url;
 
 use super::{discovery::AuthorizationServerMetadata, registration::ClientMetadata};
 
@@ -18,6 +19,12 @@ pub(super) const AUTH_POST: &str = "client_secret_post";
 /// [`Self::new`] and [`Self::register`] fill it from the metadata of the
 /// authorization server, and check what MCP requires of the server. Write the
 /// fields yourself only for a server that publishes no metadata.
+///
+/// An application that keeps a sign-in for later must store every field,
+/// beside the token. A refresh in a new process fails without the client ID,
+/// the secret, its place ([`Self::client_secret_in_body`]), the token URL, the
+/// resource, and the issuer, which each stored token must name too. The other
+/// fields serve the next authorization flow.
 #[derive(Clone, Default)]
 pub struct OAuth2Config {
     /// OAuth client identifier.
@@ -116,7 +123,8 @@ impl OAuth2Config {
     ///
     /// # Errors
     ///
-    /// Fails when the server does not advertise PKCE with `S256`, and when it
+    /// Fails when the server does not advertise PKCE with `S256`, when the URL
+    /// of the document is not an HTTPS URL with a path, and when the server
     /// supports neither way to identify the client. The client then needs a
     /// pre-registered ID: see [`Self::new`].
     pub async fn register(
@@ -137,6 +145,7 @@ impl OAuth2Config {
         if let Some(client_id) = &client.client_id
             && server.client_id_metadata_document_supported == Some(true)
         {
+            require_document_url(client_id)?;
             return Ok(Self::new(server, client_id, redirect_url, resource)?.with_scopes(scopes));
         }
         let Some(endpoint) = &server.registration_endpoint else {
@@ -211,6 +220,19 @@ fn require_s256(server: &AuthorizationServerMetadata) -> Result<(), Error> {
         Err(Error::authorization_failed(format!(
             "the authorization server `{}` does not advertise PKCE with S256",
             server.issuer
+        )))
+    }
+}
+
+/// Refuse a client ID that cannot be the URL of a metadata document: it needs
+/// HTTPS and a path.
+fn require_document_url(client_id: &str) -> Result<(), Error> {
+    if Url::parse(client_id).is_ok_and(|url| url.scheme() == "https" && url.path() != "/") {
+        Ok(())
+    } else {
+        Err(Error::InvalidConfiguration(format!(
+            "the client ID `{client_id}` is not an HTTPS URL with a path, as a client ID metadata \
+             document needs"
         )))
     }
 }

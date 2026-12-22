@@ -8,7 +8,6 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard},
     task::{Context, Poll, Waker},
-    time::Duration,
 };
 
 use futures::Stream;
@@ -333,7 +332,7 @@ impl Subscription {
         subscription.listen = subscription
             .listen
             .take()
-            .map(|listen| listen.with_timeout(Duration::ZERO));
+            .map(PendingRequest::without_deadline);
         Ok(subscription)
     }
 

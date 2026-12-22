@@ -6,9 +6,10 @@ mod tests {
     use std::{
         convert::Infallible,
         future::pending,
+        pin::pin,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::Duration,
     };
@@ -19,19 +20,22 @@ mod tests {
         extract::State,
         http::{HeaderMap, StatusCode, header},
         response::{IntoResponse, Response},
-        routing,
+        routing::{self, MethodRouter},
     };
     use futures::{StreamExt, stream};
     use serde_json::{Value, json};
     use tmcp::{
         AuthChallenge, Client, Error,
-        schema::{ClientRequest, ListToolsResult, SubscriptionFilter, SupportedProtocolVersions},
+        schema::{
+            ClientCapabilities, ClientRequest, Era, ListToolsResult, SubscriptionFilter,
+            SupportedProtocolVersions,
+        },
     };
     use tmcp_http::ClientHttpExt;
     use tokio::{
         net::TcpListener,
         sync::{Semaphore, mpsc},
-        time::{Instant, timeout},
+        time::{Instant, pause, sleep, timeout},
     };
 
     /// Longer than any prompt answer, and shorter than each timeout of the
@@ -67,9 +71,12 @@ mod tests {
             }
         }
         let script: Script = Arc::new(script);
-        let router = Router::new()
-            .route("/", routing::post(handle))
-            .with_state(script);
+        serve(routing::post(handle).with_state(script)).await
+    }
+
+    /// Serve `route`, and return its URL.
+    async fn serve(route: MethodRouter) -> String {
+        let router = Router::new().route("/", route);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("address"));
         tokio::spawn(async move { axum::serve(listener, router).await.expect("serve") });
@@ -330,7 +337,7 @@ mod tests {
         let mut calls = Vec::new();
         for _ in 0..9 {
             let call = client
-                .request::<ListToolsResult>(ClientRequest::list_tools(None))
+                .request::<ListToolsResult>(ClientRequest::list_tools(None), None)
                 .await
                 .expect("send");
             calls.push(call);
@@ -364,7 +371,7 @@ mod tests {
             .await
             .expect("connect");
         let send = |cursor: &'static str| {
-            client.request::<ListToolsResult>(ClientRequest::list_tools(Some(cursor.into())))
+            client.request::<ListToolsResult>(ClientRequest::list_tools(Some(cursor.into())), None)
         };
         let mut running = Vec::new();
         for _ in 0..8 {
@@ -463,10 +470,7 @@ mod tests {
                 Reply::Now(response) | Reply::After(_, response) => response,
             }
         }
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let url = format!("http://{}", listener.local_addr().expect("address"));
-        let router = Router::new().route("/", routing::post(handle));
-        tokio::spawn(async move { axum::serve(listener, router).await.expect("serve") });
+        let url = serve(routing::post(handle)).await;
 
         let mut headers = HeaderMap::new();
         headers.insert("X-Team", "blue".parse().expect("header"));
@@ -509,11 +513,10 @@ mod tests {
             seen.send((last.clone(), Instant::now())).ok();
             get(last.as_deref())
         };
-        let router = Router::new().route("/", routing::post(handle_post).get(handle_get));
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let url = format!("http://{}", listener.local_addr().expect("address"));
-        tokio::spawn(async move { axum::serve(listener, router).await.expect("serve") });
-        (url, gets)
+        (
+            serve(routing::post(handle_post).get(handle_get)).await,
+            gets,
+        )
     }
 
     /// The response of a handshake message.
@@ -574,7 +577,7 @@ mod tests {
                 .expect("connect");
             assert_eq!(next_get(&mut gets).await.0, None);
             let request = client
-                .request::<ListToolsResult>(ClientRequest::list_tools(None))
+                .request::<ListToolsResult>(ClientRequest::list_tools(None), None)
                 .await
                 .expect("send");
             assert_eq!(json!(request.id()), json!("req-2"));
@@ -669,7 +672,7 @@ mod tests {
             .await
             .expect("connect");
         let request = client
-            .request::<ListToolsResult>(ClientRequest::list_tools(None))
+            .request::<ListToolsResult>(ClientRequest::list_tools(None), None)
             .await
             .expect("send");
         let id = json!(request.id());
@@ -679,5 +682,282 @@ mod tests {
         assert_eq!(notice, Some(id.clone()));
         let ended = timeout(PROMPT, closed.recv()).await.expect("a closed POST");
         assert_eq!(ended, Some(id));
+    }
+
+    /// An SSE response that answers `body` with `result`, and stays open.
+    fn answer_and_stay_open(body: &Value, result: &Value) -> Response {
+        let response = json!({"jsonrpc": "2.0", "id": body["id"], "result": result});
+        let (closed, _) = mpsc::unbounded_channel();
+        open_stream(&[response], closed, Value::Null)
+    }
+
+    #[tokio::test]
+    async fn a_redirect_carries_nothing_to_another_place() {
+        let (seen_tx, mut seen) = mpsc::unbounded_channel();
+        let other = stub(move |body| {
+            seen_tx.send(body.clone()).ok();
+            handshake(body)
+        })
+        .await;
+        let url = stub(move |body| match body["method"].as_str() {
+            Some("tools/list") => (
+                StatusCode::TEMPORARY_REDIRECT,
+                [(header::LOCATION, other.clone())],
+            )
+                .into(),
+            _ => handshake(body),
+        })
+        .await;
+        let client = connect(&url, SupportedProtocolVersions::modern_only())
+            .await
+            .expect("connect");
+        let error = client.list_tools(None).await.expect_err("a redirect");
+        assert!(
+            matches!(&error, Error::Transport(message) if message.contains("307")),
+            "got {error:?}"
+        );
+        assert!(seen.try_recv().is_err(), "the request left its origin");
+    }
+
+    #[tokio::test]
+    async fn an_answered_stream_that_stays_open_holds_no_slot() {
+        let url = stub(|body| match body["method"].as_str() {
+            Some("tools/list") => answer_and_stay_open(body, &json!({"tools": []})).into(),
+            _ => handshake(body),
+        })
+        .await;
+        let client = connect(&url, SupportedProtocolVersions::modern_only())
+            .await
+            .expect("connect");
+        for _ in 0..9 {
+            timeout(PROMPT, client.list_tools(None))
+                .await
+                .expect("a free slot")
+                .expect("list");
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_wait_for_the_end_of_the_legacy_handshake() {
+        let ready = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(Semaphore::new(0));
+        let stub_gate = Arc::clone(&gate);
+        let handle = async move |Json(body): Json<Value>| match body["method"].as_str() {
+            Some("notifications/initialized") => {
+                stub_gate
+                    .acquire()
+                    .await
+                    .expect("the gate is open")
+                    .forget();
+                ready.store(true, Ordering::SeqCst);
+                StatusCode::ACCEPTED.into_response()
+            }
+            Some("tools/list") => {
+                let early = !ready.load(Ordering::SeqCst);
+                Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": {
+                    "tools": [], "nextCursor": early.then_some("early")
+                }}))
+                .into_response()
+            }
+            _ => handshake_response(&body),
+        };
+        let url = serve(routing::post(handle)).await;
+        let client = connect(&url, SupportedProtocolVersions::legacy_only())
+            .await
+            .expect("connect");
+        let mut list = pin!(client.list_tools(None));
+        // The server has the time to answer a request that does not wait.
+        assert!(
+            timeout(Duration::from_millis(200), &mut list)
+                .await
+                .is_err()
+        );
+        gate.add_permits(1);
+        let tools = timeout(PROMPT, list).await.expect("prompt").expect("list");
+        assert!(tools.next_cursor.is_none(), "the request came early");
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_has_the_whole_deadline_of_the_request() {
+        // Longer than any idle time that the transport could have.
+        const WORK: Duration = Duration::from_secs(60 * 60);
+        let handle = async |Json(body): Json<Value>| {
+            if body["method"] == "tools/call" {
+                sleep(WORK).await;
+                let result = json!({"content": []});
+                return Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
+                    .into_response();
+            }
+            handshake_response(&body)
+        };
+        let url = serve(routing::post(handle)).await;
+        let client = connect(&url, SupportedProtocolVersions::modern_only())
+            .await
+            .expect("connect");
+        // The connection is open, so that only the wait takes virtual time.
+        pause();
+        client
+            .call_tool("work", ())
+            .with_timeout(Duration::ZERO)
+            .await
+            .expect("the late response");
+    }
+
+    #[tokio::test]
+    async fn a_lost_legacy_session_closes_the_connection() {
+        let (url, mut gets) = stub_session(
+            |body| match body["method"].as_str() {
+                Some("tools/list") => StatusCode::NOT_FOUND.into_response(),
+                _ => handshake_response(body),
+            },
+            |_| idle_stream(),
+        )
+        .await;
+        let client = connect(&url, SupportedProtocolVersions::legacy_only())
+            .await
+            .expect("connect");
+        next_get(&mut gets).await;
+        let error = timeout(PROMPT, client.list_tools(None))
+            .await
+            .expect("a prompt failure")
+            .expect_err("no session");
+        assert!(matches!(error, Error::ConnectionClosed), "got {error:?}");
+        assert!(!client.is_connected());
+    }
+
+    #[tokio::test]
+    async fn a_server_without_a_get_stream_is_asked_once() {
+        let (url, mut gets) = stub_session(handshake_response, |_| {
+            StatusCode::NOT_FOUND.into_response()
+        })
+        .await;
+        let client = connect(&url, SupportedProtocolVersions::legacy_only())
+            .await
+            .expect("connect");
+        next_get(&mut gets).await;
+        // Longer than the first two waits before a new GET.
+        assert!(
+            timeout(Duration::from_millis(900), gets.recv())
+                .await
+                .is_err()
+        );
+        assert!(client.is_connected());
+    }
+
+    #[tokio::test]
+    async fn a_response_that_does_not_answer_fails_the_request() {
+        let url = stub(|body| match body["method"].as_str() {
+            Some("tools/list") => {
+                Json(json!({"jsonrpc": "2.0", "id": "other", "result": {"tools": []}})).into()
+            }
+            Some("prompts/list") => StatusCode::ACCEPTED.into(),
+            _ => handshake(body),
+        })
+        .await;
+        let client = connect(&url, SupportedProtocolVersions::modern_only())
+            .await
+            .expect("connect");
+        let tools = timeout(PROMPT, client.list_tools(None)).await;
+        let error = tools.expect("a prompt failure").expect_err("no answer");
+        assert!(matches!(error, Error::Protocol(_)), "got {error:?}");
+        let prompts = timeout(PROMPT, client.list_prompts(None)).await;
+        let error = prompts.expect("a prompt failure").expect_err("no answer");
+        assert!(matches!(error, Error::Protocol(_)), "got {error:?}");
+    }
+
+    #[tokio::test]
+    async fn only_a_refusal_of_the_probe_means_a_legacy_server() {
+        // A gateway that fails says nothing about the server behind it.
+        for (status, legacy) in [
+            (StatusCode::SERVICE_UNAVAILABLE, false),
+            (StatusCode::TOO_MANY_REQUESTS, false),
+            (StatusCode::NOT_FOUND, true),
+        ] {
+            let url = stub(move |body| match body["method"].as_str() {
+                Some("server/discover") => status.into(),
+                _ => handshake(body),
+            })
+            .await;
+            match connect(&url, SupportedProtocolVersions::default()).await {
+                Ok(client) => assert!(legacy && client.era() == Some(Era::Legacy), "{status}"),
+                Err(error) => assert!(
+                    !legacy && matches!(error, Error::Transport(_)),
+                    "{status}: {error:?}"
+                ),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_poll_does_not_end_the_wait_for_a_task() {
+        for (failures, survives) in [(3, true), (usize::MAX, false)] {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let (cancelled_tx, mut cancelled) = mpsc::unbounded_channel();
+            let url = stub(move |body| {
+                let task = |kind: &str, status: &str| {
+                    json!({
+                        "resultType": kind, "taskId": "job", "status": status,
+                        "createdAt": "2026-01-01T00:00:00Z",
+                        "lastUpdatedAt": "2026-01-01T00:00:00Z",
+                        "ttlMs": null, "pollIntervalMs": 10
+                    })
+                };
+                match body["method"].as_str() {
+                    Some("tools/call") => result(body, &task("task", "working")),
+                    Some("tasks/get") if polls.fetch_add(1, Ordering::SeqCst) < failures => {
+                        StatusCode::BAD_GATEWAY.into()
+                    }
+                    Some("tasks/get") => {
+                        let mut task = task("complete", "completed");
+                        task["result"] = json!({"content": []});
+                        result(body, &task)
+                    }
+                    Some("tasks/cancel") => {
+                        cancelled_tx.send(()).ok();
+                        result(body, &json!({"resultType": "complete"}))
+                    }
+                    _ => handshake(body),
+                }
+            })
+            .await;
+            let mut client = Client::new("client", "1")
+                .with_capabilities(ClientCapabilities::default().with_tasks());
+            client.connect_http(&url).await.expect("connect");
+            let outcome = timeout(PROMPT, client.call_tool("job", ()))
+                .await
+                .expect("the wait ends");
+            if survives {
+                outcome.expect("the result of the task");
+                assert!(cancelled.try_recv().is_err());
+            } else {
+                assert!(matches!(outcome, Err(Error::Transport(_))), "{outcome:?}");
+                let notice = timeout(PROMPT, cancelled.recv()).await;
+                notice.expect("the task is cancelled");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bearer_token_reaches_the_server() {
+        let handle = async |headers: HeaderMap, Json(body): Json<Value>| {
+            if headers
+                .get(header::AUTHORIZATION)
+                .is_none_or(|token| token != "Bearer secret")
+            {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            handshake_response(&body)
+        };
+        let url = serve(routing::post(handle)).await;
+        let mut client = Client::new("client", "1");
+        client
+            .connect_http_with_bearer(&url, "secret")
+            .await
+            .expect("connect");
+        let error = client
+            .connect_http_with_bearer(&url, "two\nlines")
+            .await
+            .expect_err("no header value");
+        assert!(!error.to_string().contains("lines"), "{error}");
     }
 }

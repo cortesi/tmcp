@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use eventsource_stream::Eventsource;
 use futures::{Sink, Stream, StreamExt, channel::mpsc};
-use reqwest::{Client as HttpClient, Response};
+use reqwest::{Client as HttpClient, Response, redirect::Policy};
 use serde_json::{Map, Value};
 use tmcp::{
     Error, Result,
@@ -41,7 +41,11 @@ use super::{
     legacy::client::{LegacySession, SseCursor, run_event_stream},
 };
 use crate::{
-    auth::{OAuth2Client, challenge::bearer_challenge, util::bearer_header},
+    auth::{
+        OAuth2Client,
+        challenge::bearer_challenge,
+        util::{bearer_header, require_https_or_loopback},
+    },
     schema::{
         ErrorObject, HEADER_MISMATCH, INTERNAL_ERROR, JSONRPC_VERSION, JSONRPCErrorResponse,
         JSONRPCMessage, JSONRPCRequest, JSONRPCResponse, ProtocolVersion, Request, RequestId,
@@ -49,15 +53,20 @@ use crate::{
     },
 };
 
-/// Idle read timeout between response chunks; SSE keep-alives reset it, so
-/// long calls survive while dead connections are detected.
-const READ_TIMEOUT: Duration = Duration::from_secs(120);
-
 /// Timeout for establishing a TCP/TLS connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How often TCP probes the peer of a silent subscription.
-const SUBSCRIPTION_KEEPALIVE: Duration = Duration::from_secs(60);
+/// How long a connection is silent before TCP probes the server.
+const KEEPALIVE: Duration = Duration::from_secs(60);
+
+/// The time between the probes of a silent connection.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// How many probes without an answer end a connection.
+const KEEPALIVE_RETRIES: u32 = 4;
+
+/// How long the server can take to accept a message that expects no answer.
+const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum concurrently in-flight outbound requests.
 const MAX_CONCURRENT_REQUESTS: usize = 8;
@@ -65,12 +74,19 @@ const MAX_CONCURRENT_REQUESTS: usize = 8;
 /// The most `tools/list` pages that a catalog refresh reads.
 const MAX_CATALOG_PAGES: usize = 64;
 
-/// HTTP client transport
+/// The HTTP transport of a client.
+///
+/// At most eight requests are in flight at a time, without the open
+/// subscriptions. A further request waits, and the wait counts toward its
+/// deadline. Eight calls that end only after a ninth one therefore block each
+/// other.
 pub struct HttpClientTransport {
     /// Endpoint URL for HTTP transport.
     endpoint: String,
     /// Headers attached to every HTTP request.
     static_headers: HeaderMap,
+    /// A bearer token attached to every HTTP request.
+    bearer: Option<String>,
     /// OAuth client for attaching bearer tokens.
     oauth_client: Option<Arc<OAuth2Client>>,
 }
@@ -81,13 +97,25 @@ impl HttpClientTransport {
         Self {
             endpoint: endpoint.into(),
             static_headers: HeaderMap::new(),
+            bearer: None,
             oauth_client: None,
         }
     }
 
-    /// Attach an OAuth client used to fetch bearer tokens for requests.
+    /// Attach an OAuth client used to fetch bearer tokens for requests. The
+    /// endpoint must then use HTTPS, or be on a loopback host.
+    ///
+    /// While the client has no token, the requests go without one, and the
+    /// [`Error::AuthorizationFailed`] has the challenge of the server.
     pub fn with_oauth(mut self, oauth_client: Arc<OAuth2Client>) -> Self {
         self.oauth_client = Some(oauth_client);
+        self
+    }
+
+    /// Attach a bearer token to every HTTP request. The connection fails when
+    /// a header cannot carry the token.
+    pub fn with_bearer(mut self, token: impl Into<String>) -> Self {
+        self.bearer = Some(token.into());
         self
     }
 
@@ -104,6 +132,9 @@ impl HttpClientTransport {
 #[async_trait]
 impl Transport for HttpClientTransport {
     async fn connect(&mut self) -> Result<()> {
+        if self.oauth_client.is_some() {
+            require_https_or_loopback(&self.endpoint, "MCP endpoint")?;
+        }
         // The first POST opens the first connection.
         info!("Connecting to HTTP endpoint: {}", self.endpoint);
         Ok(())
@@ -235,6 +266,12 @@ async fn dispatch(
                 continue;
             }
             JSONRPCMessage::Notification(notification) => {
+                // It ends the legacy handshake, and a server can refuse what
+                // arrives before it.
+                if notification.notification.method == "notifications/initialized" {
+                    connection.send(&message).await;
+                    continue;
+                }
                 if let Some(id) = cancelled_request(notification) {
                     if let Some(request) = in_flight.remove(&id) {
                         request.post.abort();
@@ -278,8 +315,6 @@ async fn send_request(
 pub struct Connection {
     /// HTTP client used to send requests.
     pub client: HttpClient,
-    /// HTTP client for subscriptions, which can stay silent for any time.
-    subscription_client: HttpClient,
     /// Endpoint URL for HTTP transport.
     pub endpoint: String,
     /// Headers attached to every HTTP request.
@@ -297,29 +332,30 @@ pub struct Connection {
 impl Connection {
     /// Create the shared state of a connection.
     fn new(
-        transport: HttpClientTransport,
+        mut transport: HttpClientTransport,
         inbound: mpsc::UnboundedSender<IncomingMessage>,
     ) -> Result<Self> {
-        // No total request timeout: SSE streams and long calls are bounded by
-        // the idle read timeout instead, which keep-alives reset.
-        let builder = || {
-            let builder = HttpClient::builder().connect_timeout(CONNECT_TIMEOUT);
-            if is_loopback_http_url(&transport.endpoint) {
-                builder.no_proxy()
-            } else {
-                builder
-            }
-        };
-        let failed = |error| Error::Transport(format!("Failed to create HTTP client: {error}"));
+        if let Some(token) = &transport.bearer {
+            let headers = &mut transport.static_headers;
+            headers.insert(header::AUTHORIZATION, bearer_header(token)?);
+        }
+        // The deadline of a request bounds its wait, and the server can be
+        // silent until then, so only TCP looks for a dead connection. A
+        // redirect would carry the message and its headers to another place.
+        let mut builder = HttpClient::builder()
+            .redirect(Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .tcp_keepalive(KEEPALIVE)
+            .tcp_keepalive_interval(KEEPALIVE_INTERVAL)
+            .tcp_keepalive_retries(KEEPALIVE_RETRIES);
+        if is_loopback_http_url(&transport.endpoint) {
+            builder = builder.no_proxy();
+        }
+        let client = builder
+            .build()
+            .map_err(|error| Error::Transport(format!("Failed to create HTTP client: {error}")))?;
         Ok(Self {
-            client: builder()
-                .read_timeout(READ_TIMEOUT)
-                .build()
-                .map_err(failed)?,
-            subscription_client: builder()
-                .tcp_keepalive(SUBSCRIPTION_KEEPALIVE)
-                .build()
-                .map_err(failed)?,
+            client,
             endpoint: transport.endpoint,
             static_headers: transport.static_headers,
             oauth_client: transport.oauth_client,
@@ -389,7 +425,17 @@ impl Connection {
             if response.status().is_success() {
                 return self.receive(message, response).await;
             }
-            let mut refusal = refusal(response).await?;
+            // The server no longer knows the session, and only a new
+            // connection can open another one.
+            if response.status() == StatusCode::NOT_FOUND
+                && modern_version(message).is_none()
+                && self.session.is_named()
+            {
+                info!("The server ended the session at {}", self.endpoint);
+                self.inbound.close_channel();
+                return Ok(());
+            }
+            let mut refusal = refusal(message, response).await?;
             if !recovered
                 && refusal.error.code == HEADER_MISMATCH
                 && is_modern_tool_call(message)
@@ -426,13 +472,11 @@ impl Connection {
     async fn post_once(&self, message: &JSONRPCMessage) -> Result<(Response, Option<String>)> {
         let mut headers = self.headers(message)?;
         let token = self.attach_bearer(&mut headers).await?;
-        let client = if is_listen(message) {
-            &self.subscription_client
-        } else {
-            &self.client
-        };
-        let response = client
-            .post(&self.endpoint)
+        let mut post = self.client.post(&self.endpoint);
+        if !matches!(message, JSONRPCMessage::Request(_)) {
+            post = post.timeout(ACCEPT_TIMEOUT);
+        }
+        let response = post
             .headers(headers)
             .json(message)
             .send()
@@ -478,13 +522,15 @@ impl Connection {
         Ok(headers)
     }
 
-    /// Attach a bearer token from the configured OAuth client, returning the
-    /// token used.
+    /// Attach the bearer token of the configured OAuth client, and return it.
+    /// Without a token, the server says in its refusal what the client needs.
     pub async fn attach_bearer(&self, headers: &mut HeaderMap) -> Result<Option<String>> {
         let Some(oauth_client) = &self.oauth_client else {
             return Ok(None);
         };
-        let token = oauth_client.get_valid_token().await?;
+        let Some(token) = oauth_client.valid_token().await? else {
+            return Ok(None);
+        };
         headers.insert(header::AUTHORIZATION, bearer_header(&token)?);
         Ok(Some(token))
     }
@@ -495,11 +541,13 @@ impl Connection {
         let JSONRPCMessage::Request(request) = message else {
             return Ok(());
         };
+        let unanswered =
+            || Error::Protocol("The HTTP response does not answer the request".to_owned());
         if matches!(
             response.status(),
             StatusCode::ACCEPTED | StatusCode::NO_CONTENT
         ) {
-            return Ok(());
+            return Err(unanswered());
         }
         let headers = response.headers().clone();
         let accept = |mut received: JSONRPCMessage| {
@@ -518,26 +566,32 @@ impl Connection {
             self.forward(received);
             answered
         };
-        let invalid = |error| Error::Transport(format!("Invalid response from server: {error}"));
         if !is_event_stream(&response) {
-            accept(response.json().await.map_err(invalid)?);
-            return Ok(());
+            let received = response.json().await.map_err(|error: reqwest::Error| {
+                let message = format!("Invalid response from server: {error}");
+                if error.is_decode() {
+                    Error::Protocol(message)
+                } else {
+                    Error::Transport(message)
+                }
+            })?;
+            return if accept(received) {
+                Ok(())
+            } else {
+                Err(unanswered())
+            };
         }
         let mut answered = false;
-        let mut resumed = false;
         let mut cursor = SseCursor::default();
         loop {
-            // A server may take the GET for a standing stream, which it does
-            // not end after the response.
+            // Nothing follows the response, but the server may not end the
+            // stream.
             let take = |received| {
                 answered |= accept(received);
-                answered && resumed
+                answered
             };
             let lost = match cursor.read(response, take).await {
-                end if answered => {
-                    debug!("The response stream ended after its response: {end:?}");
-                    return Ok(());
-                }
+                _ if answered => return Ok(()),
                 Ok(()) => Error::Transport(
                     "The server closed the response stream without a response".to_owned(),
                 ),
@@ -547,7 +601,6 @@ impl Connection {
                 return Err(lost);
             }
             response = cursor.resume(self, lost).await?;
-            resumed = true;
         }
     }
 
@@ -629,11 +682,12 @@ fn is_event_stream(response: &Response) -> bool {
         .is_some_and(|value| value.starts_with("text/event-stream"))
 }
 
-/// Return the JSON-RPC error with which the server refused a POST.
+/// Return the JSON-RPC error with which the server refused the POST of
+/// `message`.
 ///
 /// A refusal that asks for authorization, or that has no such body, is a
 /// local error.
-async fn refusal(response: Response) -> Result<JSONRPCErrorResponse> {
+async fn refusal(message: &JSONRPCMessage, response: Response) -> Result<JSONRPCErrorResponse> {
     let status = response.status();
     let challenge = bearer_challenge(response.headers());
     if status == StatusCode::UNAUTHORIZED
@@ -646,9 +700,23 @@ async fn refusal(response: Response) -> Result<JSONRPCErrorResponse> {
     }
     match response.json().await {
         Ok(JSONRPCMessage::Response(JSONRPCResponse::Error(error))) => Ok(error),
-        _ => Err(Error::Transport(format!(
-            "HTTP request failed with status: {status}"
-        ))),
+        _ => {
+            let failure = format!("HTTP request failed with status: {status}");
+            // A legacy server can refuse the probe of a modern client in this
+            // way. Any other failure says nothing about the server.
+            let refuses_probe = status.is_client_error()
+                && !matches!(
+                    status,
+                    StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                )
+                && matches!(message, JSONRPCMessage::Request(request)
+                    if request.request.method == "server/discover");
+            Err(if refuses_probe {
+                Error::Protocol(failure)
+            } else {
+                Error::Transport(failure)
+            })
+        }
     }
 }
 

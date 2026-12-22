@@ -59,6 +59,11 @@ impl LegacySession {
         self.lock().version.is_some()
     }
 
+    /// Return whether the server has named the session.
+    pub fn is_named(&self) -> bool {
+        self.lock().id.is_some()
+    }
+
     /// Add the version and session headers of a POST that sends `message`.
     pub fn add_headers(&self, message: &JSONRPCMessage, headers: &mut HeaderMap) -> Result<()> {
         let state = self.lock();
@@ -285,14 +290,22 @@ fn parse_retry(line: &[u8]) -> Option<Duration> {
 /// Keep the GET stream of the session connected.
 ///
 /// It waits until the server names a session, and connects again whenever the
-/// stream ends, unless the server has no such stream.
+/// stream ends, unless the server has no such stream, or no longer the
+/// session.
 pub async fn run_event_stream(connection: &Connection) {
     connection.session.named.notified().await;
     let mut cursor = SseCursor::default();
     loop {
         let connected_at = Instant::now();
         let end = match cursor.connect(connection).await {
-            Ok(response) if response.status() == StatusCode::METHOD_NOT_ALLOWED => return,
+            Ok(response)
+                if matches!(
+                    response.status(),
+                    StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_FOUND
+                ) =>
+            {
+                return;
+            }
             Ok(response) if response.status().is_success() => {
                 let forward = |message| {
                     connection.forward(message);

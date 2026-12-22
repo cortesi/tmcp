@@ -586,7 +586,7 @@ async fn a_blocked_transport_ends_a_request_at_its_deadline() {
 
     let result = timeout(
         Duration::from_secs(60),
-        client.request::<EmptyResult>(ClientRequest::ping()),
+        client.request::<EmptyResult>(ClientRequest::ping(), None),
     )
     .await
     .expect("the deadline ends a blocked send");
@@ -612,14 +612,12 @@ async fn a_pending_request_keeps_the_deadline_that_started_at_its_send() {
         .await
         .expect("Failed to connect");
     let pending = client
-        .request::<EmptyResult>(ClientRequest::ping())
+        .request::<EmptyResult>(ClientRequest::ping(), Duration::from_secs(10))
         .await
         .expect("the request is sent");
 
-    // The deadline passes before the caller sets it, and before the first
-    // poll of the response.
+    // The deadline passes before the first poll of the response.
     sleep(Duration::from_secs(11)).await;
-    let pending = pending.with_timeout(Duration::from_secs(10));
     let result = timeout(Duration::from_secs(1), pending)
         .await
         .expect("the deadline passed before the first poll");

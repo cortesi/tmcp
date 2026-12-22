@@ -39,6 +39,8 @@ pub struct Connection {
     pub subscriptions: Arc<SubscriptionRegistry>,
     /// What the client learned from the server, after `init`.
     pub established: Option<Established>,
+    /// Tells the read task to end the connection.
+    closed: CancellationToken,
     /// The task that reads the transport.
     reader: JoinHandle<()>,
 }
@@ -76,27 +78,29 @@ impl Connection {
             end: ConnectionEnd {
                 requests: requests.clone(),
                 subscriptions: Arc::clone(&subscriptions),
-                closed,
+                closed: closed.clone(),
             },
         };
         Self {
             context,
             subscriptions,
             established: None,
+            closed,
             reader: tokio::spawn(reader.run(incoming)),
         }
     }
 
-    /// Close the connection, and wait until it has ended.
+    /// Close the connection, and wait until it has ended and the shutdown
+    /// callback of the handler has run.
     pub async fn close(mut self) {
-        self.reader.abort();
+        self.closed.cancel();
         (&mut self.reader).await.ok();
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.reader.abort();
+        self.closed.cancel();
     }
 }
 
@@ -154,7 +158,12 @@ impl<C: ClientHandler + 'static> Reader<C> {
                 () = self.end.closed.cancelled() => break,
             };
             match message {
-                Some(Ok(message)) => self.receive(message).await,
+                Some(Ok(message)) => tokio::select! {
+                    biased;
+                    () = self.receive(message) => {}
+                    // The handler can take any time for a notification.
+                    () = self.end.closed.cancelled() => break,
+                },
                 Some(Err(Error::MalformedMessage(malformed))) => self.refuse(malformed),
                 Some(Err(e)) => {
                     error!("Error receiving message: {}", e);
@@ -235,6 +244,10 @@ impl<C: ClientHandler + 'static> Reader<C> {
             .and_then(|params| params._meta.clone());
         let typed = parse_typed_notification::<ServerNotification>(notification.notification)?;
         self.end.subscriptions.deliver(&typed, meta.as_ref());
+        if matches!(typed, ServerNotification::SubscriptionsAcknowledged { .. }) {
+            // It answers the client, and reports nothing to the handler.
+            return Ok(());
+        }
         if let ServerNotification::Cancelled {
             request_id: Some(request_id),
             ..

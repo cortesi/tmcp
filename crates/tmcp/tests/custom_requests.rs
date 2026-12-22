@@ -285,7 +285,7 @@ mod tests {
             T: DeserializeOwned + Send + 'static,
         {
             match self {
-                Self::Wire { client, .. } => client.request(request).await?.await,
+                Self::Wire { client, .. } => client.request(request, None).await?.await,
                 Self::InProcess {
                     server,
                     connection,
