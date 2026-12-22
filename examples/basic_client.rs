@@ -1,115 +1,84 @@
-//! Basic MCP client that connects to the echo server.
+//! An MCP client for the `basic_server` example, over TCP or HTTP.
+//!
+//! Usage:
+//!   cargo run --example basic_client -- tcp [--host HOST] [--port PORT]
+//!   cargo run --example basic_client -- http [--url URL] [--token TOKEN]
 
 use clap::{Parser, Subcommand};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tmcp::{Client, Result};
 use tmcp_http::ClientHttpExt;
-use tracing::info;
-use tracing_subscriber::fmt;
 
-/// Echo tool input parameters - must match the server definition
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+/// The arguments of the echo tool.
+#[derive(Serialize)]
 struct EchoParams {
-    /// The message to echo back
+    /// The message to echo back.
     message: String,
 }
 
-#[derive(Parser)]
-#[command(name = "basic_client")]
-#[command(about = "Basic MCP client that connects to echo server", long_about = None)]
 /// CLI options.
+#[derive(Parser)]
+#[command(about = "An MCP client for the basic_server example")]
 struct Cli {
-    /// Transport command selection.
+    /// How to connect to the server.
     #[command(subcommand)]
-    command: Option<Commands>,
+    transport: Transport,
 }
 
+/// The transports of the client.
 #[derive(Subcommand)]
-/// Transport modes for connecting to a server.
-enum Commands {
-    /// Connect using TCP
+enum Transport {
+    /// Connect over TCP
     Tcp {
         /// Host to connect to
-        #[arg(long, default_value = "localhost")]
+        #[arg(long, default_value = "127.0.0.1")]
         host: String,
         /// Port to connect to
         #[arg(short, long, default_value_t = 3000)]
         port: u16,
     },
-    /// Connect using HTTP
+    /// Connect over HTTP
     Http {
-        /// URL to connect to (e.g., http://localhost:8080)
-        #[arg(short, long, default_value = "http://localhost:8080")]
+        /// URL to connect to
+        #[arg(short, long, default_value = "http://127.0.0.1:8080")]
         url: String,
+        /// Bearer token
+        #[arg(short, long)]
+        token: Option<String>,
     },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Initialize logging
-    fmt::init();
-
-    let cli = Cli::parse();
-
-    // Create client and connect using the appropriate method
-    let mut client = Client::new("example-client", "0.1.0");
-
-    let (mode, server_info) = match cli.command.unwrap_or(Commands::Tcp {
-        host: "localhost".to_string(),
-        port: 3000,
-    }) {
-        Commands::Tcp { host, port } => {
-            let addr = format!("{host}:{port}");
-            info!("Connecting to MCP server at {} (TCP)", addr);
-            let server_info = client.connect_tcp(&addr).await?;
-            ("TCP", server_info)
-        }
-        Commands::Http { url } => {
-            let url = if url.starts_with("http://") || url.starts_with("https://") {
-                url
-            } else {
-                format!("http://{url}")
-            };
-            info!("Connecting to MCP server at {} (HTTP)", url);
-            let server_info = client.connect_http(&url).await?;
-            ("HTTP", server_info)
-        }
+    let mut client = Client::new("basic-client", "0.1.0");
+    let server = match Cli::parse().transport {
+        Transport::Tcp { host, port } => client.connect_tcp(format!("{host}:{port}")).await?,
+        Transport::Http { url, token: None } => client.connect_http(url).await?,
+        Transport::Http {
+            url,
+            token: Some(token),
+        } => client.connect_http_with_bearer(url, token).await?,
     };
+    // A server of revision 2026-07-28 may leave out its name.
+    if let Some(info) = server.server_info {
+        println!("Connected to {} {}", info.name, info.version);
+    }
 
-    info!(
-        "Connected to server: {}",
-        server_info
-            .server_info
-            .as_ref()
-            .map_or("unknown", |info| info.name.as_str())
-    );
-
-    // List available tools
-    let tools = client.list_tools(None).await?;
-    info!("\nAvailable tools:");
-    for tool in &tools.tools {
-        info!(
-            "  - {}: {}",
+    let tools = client.list_tools(None).await?.tools;
+    for tool in &tools {
+        println!(
+            "  {}: {}",
             tool.name,
-            tool.description.as_deref().unwrap_or("")
+            tool.description.as_deref().unwrap_or_default()
         );
     }
 
-    // Call the echo tool
-    info!("\nCalling echo tool...");
-    let params = EchoParams {
-        message: format!("Hello from tmcp {mode} client!"),
-    };
-    // If "echo" took no arguments you could call it with `()`:
-    // let result = client.call_tool("echo_no_args", ()).await?;
-
-    // The arguments can be any type that implements Serialize.
-    let result = client.call_tool("echo", params).await?;
-
-    // Extract text using the convenience method
-    if let Some(text) = result.text() {
-        info!("Response: {}", text);
+    if tools.iter().any(|tool| tool.name == "echo") {
+        let params = EchoParams {
+            message: "Hello from tmcp!".to_owned(),
+        };
+        let result = client.call_tool("echo", params).await?;
+        println!("echo: {}", result.text().unwrap_or_default());
     }
-
     Ok(())
 }
