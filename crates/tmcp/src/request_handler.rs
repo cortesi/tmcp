@@ -47,6 +47,12 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 /// transport.
 pub const NO_TIMEOUT_MS: u64 = 0;
 
+/// Return how long to wait before the retry `round` of a request whose server
+/// asks for no input, but only for its state: it is not ready yet.
+pub fn state_retry_pause(round: usize) -> Duration {
+    Duration::from_millis(100) * u32::try_from(round.min(10)).unwrap_or(10)
+}
+
 /// Return the deadline of a request in milliseconds.
 ///
 /// A zero duration disables the deadline. A shorter duration than one

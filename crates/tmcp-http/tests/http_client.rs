@@ -778,6 +778,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_server_that_holds_the_legacy_handshake_does_not_hold_the_client() {
+        let handle = async |Json(body): Json<Value>| match body["method"].as_str() {
+            Some("notifications/initialized") => pending().await,
+            Some("tools/list") => {
+                Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}}))
+                    .into_response()
+            }
+            _ => handshake_response(&body),
+        };
+        let url = serve(routing::post(handle)).await;
+        let client = connect(&url, SupportedProtocolVersions::legacy_only())
+            .await
+            .expect("connect");
+        // The default deadline of a request is 30 seconds.
+        client.list_tools(None).await.expect("list");
+    }
+
+    #[tokio::test]
     async fn a_silent_server_has_the_whole_deadline_of_the_request() {
         // Longer than any idle time that the transport could have.
         const WORK: Duration = Duration::from_secs(60 * 60);
@@ -959,5 +977,13 @@ mod tests {
             .await
             .expect_err("no header value");
         assert!(!error.to_string().contains("lines"), "{error}");
+
+        // A documentation address, where nobody answers.
+        let connect = client.connect_http_with_bearer("http://192.0.2.1/", "secret");
+        let error = timeout(PROMPT, connect)
+            .await
+            .expect("no request")
+            .expect_err("no clear text");
+        assert!(matches!(error, Error::InvalidConfiguration(_)), "{error:?}");
     }
 }

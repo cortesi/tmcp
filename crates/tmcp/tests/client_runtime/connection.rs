@@ -24,7 +24,7 @@ use tokio::{
     join,
     process::Command,
     task::{spawn_blocking, yield_now},
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 
 use crate::peer::{PROMPT, connect, connected};
@@ -376,17 +376,35 @@ async fn a_server_process_that_refuses_the_probe_and_exits_starts_again() {
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn a_process_has_the_request_timeout_for_the_probe() {
+    // The server says nothing, so the virtual time jumps to each deadline.
+    let start = Instant::now();
+    let mut client = Client::new("client", "1").with_request_timeout(Duration::from_secs(300));
+    client
+        .connect_process(answering_script("read -r end\n"))
+        .await
+        .map(drop)
+        .expect_err("no answer");
+    assert!(start.elapsed() >= Duration::from_secs(300));
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn the_probe_of_a_process_ends_without_a_request_timeout() {
     let response = json!({"jsonrpc": "2.0", "id": "ID", "result": {
-        "resultType": "complete", "supportedVersions": ["2026-07-28"], "capabilities": {}
+        "protocolVersion": "2025-11-25",
+        "capabilities": {},
+        "serverInfo": {"name": "old", "version": "1"}
     }});
-    // While the process starts, the virtual time of the client jumps to any
-    // deadline that the probe has.
+    // The server ignores each message before `initialize`.
     let command = answering_script(&format!(
-        "printf '%s\\n' '{response}' | sed \"s/ID/$id/\"\nread -r end\n"
+        "while true; do\ncase \"$request\" in\n*'\"initialize\"'*) break ;;\nesac\n\
+         read -r request\ndone\n\
+         id=$(printf '%s' \"$request\" | sed 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/')\n\
+         printf '%s\\n' '{response}' | sed \"s/ID/$id/\"\nread -r initialized\nread -r end\n"
     ));
     let mut client = Client::new("client", "1").without_request_timeout();
     let mut server = client.connect_process(command).await.expect("connect");
-    assert_eq!(client.era(), Some(Era::Modern));
+    assert_eq!(client.era(), Some(Era::Legacy));
     server.process.kill().await.expect("kill");
 }
 

@@ -585,20 +585,26 @@ impl OAuth2Client {
 
     /// Replace the token of `store` with the `token` of a new grant. A store
     /// without a token has no credential to replace: its owner creates it.
+    ///
+    /// After a failure, or when the future drops, the next refresh saves the
+    /// token.
     async fn replace_stored(&self, store: &dyn TokenStore, token: &OAuth2Token) {
+        *lock(&self.state.unsaved) = Some(Unsaved {
+            replaces: None,
+            token: token.clone(),
+        });
         let replaced = async {
             let _guard = store.lock().await?;
-            if let Some(stored) = store.load().await? {
-                self.save(store, &stored, token).await;
+            match store.load().await? {
+                Some(stored) => {
+                    self.save(store, &stored, token).await;
+                }
+                None => *lock(&self.state.unsaved) = None,
             }
             Ok::<_, Error>(())
         };
         if let Err(error) = replaced.await {
             warn!("Failed to reach the shared store of the OAuth token: {error}");
-            *lock(&self.state.unsaved) = Some(Unsaved {
-                replaces: None,
-                token: token.clone(),
-            });
         }
     }
 

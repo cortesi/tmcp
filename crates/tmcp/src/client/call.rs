@@ -19,7 +19,7 @@ use super::Client;
 use crate::{
     Arguments, Error, Result,
     connection::ClientHandler,
-    request_handler::{RequestHandler, error_from_response, timeout_millis},
+    request_handler::{RequestHandler, error_from_response, state_retry_pause, timeout_millis},
     schema::{
         CallToolResponse, CallToolResult, ClientRequest, EmptyResult, ProgressToken, RequestMeta,
         Task, TaskState, ToolResultDecodeError, ToolResultExtractError, ToolResultMode,
@@ -297,6 +297,7 @@ impl<C: ClientHandler + 'static> Client<C> {
             };
             self.start_round(&mut rounds)?;
             let responses = if input.input_requests.is_empty() {
+                sleep(state_retry_pause(rounds)).await;
                 None
             } else {
                 Some(self.answer_requests(&input.input_requests).await?)

@@ -475,7 +475,7 @@ fn check_leaving_input(ctx: &ServerCtx, input: &InputRequiredResult) -> Result<(
 }
 
 /// Check that an input-required result asks for something, or has a state. A
-/// result with only a state asks the client to try again later.
+/// result with only a state asks the client to try again after a pause.
 ///
 /// # Errors
 ///

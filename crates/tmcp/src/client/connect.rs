@@ -29,6 +29,10 @@ use crate::{
 /// it treats the server as legacy.
 pub const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a client without a request timeout waits for the answer of a
+/// process that it starts to its probe: some legacy servers ignore it.
+const PROCESS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Handle to an MCP server spawned as a subprocess.
 ///
 /// Returned by [`Client::connect_process`] or [`Client::connect_child`] after
@@ -441,12 +445,13 @@ impl<C: ClientHandler + 'static> Client<C> {
     /// starts the command once more, and uses the legacy handshake.
     ///
     /// The probe waits as long as any other request, because a command can
-    /// take long to start. [`Self::with_discovery_timeout`] sets another time.
+    /// take long to start, or 60 seconds for a client without a request
+    /// timeout. [`Self::with_discovery_timeout`] sets another time.
     ///
     /// Dropping the future kills the process.
     pub async fn connect_process(&mut self, mut command: Command) -> Result<SpawnedServer> {
         let mut process = self.spawn_attached(&mut command).await?;
-        let (mut established, reason) = self.negotiate(self.discovery_timeout).await;
+        let (mut established, reason) = self.negotiate(self.process_discovery_timeout()).await;
         if self.probe_ended_server(&established) {
             debug!("The server process ended on the probe; starting it again as a legacy server");
             process.kill().await;
@@ -468,7 +473,7 @@ impl<C: ClientHandler + 'static> Client<C> {
     /// exits on the probe.
     pub async fn connect_child(&mut self, process: Child) -> Result<SpawnedServer> {
         let process = self.attach_child(ChildGuard(Some(process))).await?;
-        let (established, reason) = self.negotiate(self.discovery_timeout).await;
+        let (established, reason) = self.negotiate(self.process_discovery_timeout()).await;
         let ended = self.probe_ended_server(&established);
         let established = established.map_err(|error| match explain(error, reason) {
             Error::ConnectionClosed if ended => Error::Transport(
@@ -480,6 +485,14 @@ impl<C: ClientHandler + 'static> Client<C> {
             error => error,
         });
         self.establish_child(process, established).await
+    }
+
+    /// Return the limit of the probe of a process, or `None` for the request
+    /// timeout.
+    fn process_discovery_timeout(&self) -> Option<Duration> {
+        let unlimited = self.requests.timeout().is_none();
+        self.discovery_timeout
+            .or(unlimited.then_some(PROCESS_DISCOVERY_TIMEOUT))
     }
 
     /// Return whether the server closed the connection on the probe or after

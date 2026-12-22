@@ -29,8 +29,9 @@ use tmcp::{
     transport::{IncomingMessage, Transport, TransportStream},
 };
 use tokio::{
-    sync::Semaphore,
+    sync::{Semaphore, oneshot},
     task::{AbortHandle, JoinHandle, JoinSet},
+    time::timeout,
 };
 use tracing::{debug, info, warn};
 
@@ -64,6 +65,9 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// How many probes without an answer end a connection.
 const KEEPALIVE_RETRIES: u32 = 4;
+
+/// How long the end of the legacy handshake holds the messages after it.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long the server can take to accept a message that expects no answer.
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -112,8 +116,9 @@ impl HttpClientTransport {
         self
     }
 
-    /// Attach a bearer token to every HTTP request. The connection fails when
-    /// a header cannot carry the token.
+    /// Attach a bearer token to every HTTP request. The endpoint must then use
+    /// HTTPS, or be on a loopback host. The connection fails when a header
+    /// cannot carry the token.
     pub fn with_bearer(mut self, token: impl Into<String>) -> Self {
         self.bearer = Some(token.into());
         self
@@ -132,7 +137,7 @@ impl HttpClientTransport {
 #[async_trait]
 impl Transport for HttpClientTransport {
     async fn connect(&mut self) -> Result<()> {
-        if self.oauth_client.is_some() {
+        if self.oauth_client.is_some() || self.bearer.is_some() {
             require_https_or_loopback(&self.endpoint, "MCP endpoint")?;
         }
         // The first POST opens the first connection.
@@ -267,9 +272,16 @@ async fn dispatch(
             }
             JSONRPCMessage::Notification(notification) => {
                 // It ends the legacy handshake, and a server can refuse what
-                // arrives before it.
+                // arrives before it. A server can also hold it until the client
+                // answers a request, so the wait has a limit.
                 if notification.notification.method == "notifications/initialized" {
-                    connection.send(&message).await;
+                    let (sent, accepted) = oneshot::channel::<()>();
+                    tasks.spawn(async move {
+                        connection.send(&message).await;
+                        drop(sent);
+                        None
+                    });
+                    timeout(HANDSHAKE_TIMEOUT, accepted).await.ok();
                     continue;
                 }
                 if let Some(id) = cancelled_request(notification) {

@@ -17,7 +17,7 @@ mod tests {
         },
         testutils::{WireConnection, make_duplex_pair},
     };
-    use tokio::sync::mpsc;
+    use tokio::{sync::mpsc, time::Instant};
 
     /// A form that asks for a name.
     fn name_form() -> ElicitRequestParams {
@@ -170,6 +170,42 @@ mod tests {
             .with_elicitation()
             .with_sampling()
             .with_roots()
+    }
+
+    /// A server whose tool is ready some time after its start, and sends the
+    /// client away with a state until then.
+    struct Later(Instant);
+
+    #[async_trait]
+    impl ServerHandler for Later {
+        async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("later").with_tools())
+        }
+
+        async fn call_tool(
+            &self,
+            _ctx: &ServerCtx,
+            _name: String,
+            _arguments: Option<Arguments>,
+        ) -> Result<CallToolResponse> {
+            if self.0.elapsed() < Duration::from_secs(5) {
+                return Err(InputRequiredResult::new().with_state(&"later")?.into());
+            }
+            Ok(CallToolResult::new().with_text_content("ready").into())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_result_with_only_a_state_leaves_the_server_time() {
+        for versions in [
+            SupportedProtocolVersions::modern_only(),
+            SupportedProtocolVersions::legacy_only(),
+        ] {
+            let server = Server::new(|| Later(Instant::now()));
+            let (client, _server) = connect_to(server, versions).await;
+            let result = client.call_tool("wait", Arguments::new()).await.unwrap();
+            assert_eq!(result.text(), Some("ready"));
+        }
     }
 
     /// Connect an answering client of `versions` to an asking server of the

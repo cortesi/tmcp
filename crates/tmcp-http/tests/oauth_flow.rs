@@ -643,6 +643,47 @@ mod tests {
         assert_eq!(form["refresh_token"], "refresh-2");
     }
 
+    /// A store whose lock another process holds until it gives a permit.
+    struct Held(OneToken, Semaphore);
+
+    #[async_trait]
+    impl TokenStore for Held {
+        async fn lock(&self) -> Result<TokenStoreGuard> {
+            self.1.acquire().await.unwrap().forget();
+            self.0.lock().await
+        }
+
+        async fn load(&self) -> Result<Option<OAuth2Token>> {
+            self.0.load().await
+        }
+
+        async fn save(&self, previous: &OAuth2Token, token: &OAuth2Token) -> Result<()> {
+            self.0.save(previous, token).await
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_flow_keeps_its_new_grant() {
+        let (stub, origin) = Stub::serve().await;
+        let store = Arc::new(Held(OneToken::default(), Semaphore::new(0)));
+        *store.0.0.lock().unwrap() = Some(expired("old"));
+        let client = OAuth2Client::new(unlisted(&origin))
+            .unwrap()
+            .with_token_store(Arc::clone(&store) as Arc<dyn TokenStore>);
+
+        // The caller leaves while the new token waits for the store.
+        let mut flow = Box::pin(sign_in(&client));
+        while client.current_token().await.is_none() {
+            assert!(timeout(Duration::from_millis(5), &mut flow).await.is_err());
+        }
+        drop(flow);
+
+        store.1.add_permits(1);
+        client.refresh_access_token().await.unwrap();
+        let (_, form) = stub.last_token_request();
+        assert_eq!(form["refresh_token"], "refresh-1");
+    }
+
     /// The configuration of a client whose server at `origin` publishes no
     /// metadata.
     fn unlisted(origin: &str) -> OAuth2Config {

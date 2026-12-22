@@ -3,10 +3,12 @@
 
 use futures::future::try_join_all;
 use serde_json::Value;
+use tokio::time::sleep;
 
 use super::{dispatch::check_input_requests, held::DEFAULT_LIFETIME};
 use crate::{
     Error, Result, ServerCtx, ServerHandler,
+    request_handler::state_retry_pause,
     schema::{ClientRequest, InputRequest, InputResponses, ServerRequest},
 };
 
@@ -37,6 +39,9 @@ pub async fn run<H: ServerHandler + ?Sized>(
         }
         rounds += 1;
         check_input_requests(&input)?;
+        if input.input_requests.is_empty() {
+            sleep(state_retry_pause(rounds)).await;
+        }
         let asks = input.input_requests.iter().map(|(key, ask)| async move {
             let request = match ask {
                 InputRequest::Elicit(params) => ServerRequest::Elicit(params.clone()),
