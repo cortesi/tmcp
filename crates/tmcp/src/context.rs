@@ -660,9 +660,9 @@ impl ServerCtx {
 
     /// Create a new context with a specific progress token.
     #[must_use]
-    pub fn with_progress_token(&self, token: schema::ProgressToken) -> Self {
+    pub fn with_progress_token(&self, token: impl Into<schema::ProgressToken>) -> Self {
         let mut ctx = self.clone();
-        ctx.scope.set_progress_token(token);
+        ctx.scope.set_progress_token(token.into());
         ctx
     }
 
