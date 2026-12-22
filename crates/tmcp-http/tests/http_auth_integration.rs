@@ -176,6 +176,10 @@ mod tests {
             "expected absolute resource_metadata URL, got: {challenge}"
         );
         assert!(!challenge.contains("error="));
+        assert!(
+            challenge.contains("scope=\"resources:read tools:call\""),
+            "expected the scopes of the server, got: {challenge}"
+        );
 
         // Valid token → successful initialize + tool call.
         let valid_token = token(&encoding_key, "kid-1", now() + 300);

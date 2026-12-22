@@ -11,10 +11,9 @@ use axum::{
     Json, Router,
     extract::State,
     http::{
-        HeaderMap, HeaderValue, StatusCode,
-        header::{self, AsHeaderName, InvalidHeaderValue, WWW_AUTHENTICATE},
+        HeaderMap, HeaderValue,
+        header::{self, AsHeaderName, InvalidHeaderValue},
     },
-    response::{IntoResponse, Response},
     routing::get,
 };
 use serde_json::{Value, json};
@@ -60,7 +59,8 @@ pub struct AuthConfig {
     /// [`Self::with_authorization_servers`] when tokens are issued by an
     /// external identity provider.
     pub authorization_servers: Vec<String>,
-    /// OAuth scopes advertised in the protected resource metadata.
+    /// OAuth scopes advertised in the protected resource metadata and in the
+    /// challenge of a refused request. An empty set is not advertised.
     pub scopes_supported: Vec<String>,
     /// Bearer token delivery methods advertised in the protected resource
     /// metadata.
@@ -85,7 +85,7 @@ impl AuthConfig {
             authorization_servers: vec![base_url.clone()],
             base_url,
             trust_forwarded_headers: false,
-            scopes_supported: vec!["mcp".to_string()],
+            scopes_supported: Vec::new(),
             bearer_methods_supported: vec!["header".to_string()],
         }
     }
@@ -118,7 +118,7 @@ impl AuthConfig {
         self
     }
 
-    /// Override the advertised OAuth scopes (default: `["mcp"]`).
+    /// Set the advertised OAuth scopes (default: none).
     pub fn with_scopes(mut self, scopes: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.scopes_supported = scopes.into_iter().map(Into::into).collect();
         self
@@ -224,35 +224,6 @@ impl WwwAuthenticate {
         }
         HeaderValue::from_str(&value)
     }
-
-    /// Build a bare 401 bearer challenge.
-    pub fn bearer_challenge(
-        resource_metadata: impl Into<String>,
-    ) -> Result<HeaderValue, InvalidHeaderValue> {
-        Self::bearer(resource_metadata).header_value()
-    }
-
-    /// Build a 401 invalid-token challenge.
-    pub fn invalid_token_challenge(
-        resource_metadata: impl Into<String>,
-        description: impl Into<String>,
-    ) -> Result<HeaderValue, InvalidHeaderValue> {
-        Self::bearer(resource_metadata)
-            .error("invalid_token")
-            .error_description(description)
-            .header_value()
-    }
-
-    /// Build a 403 insufficient-scope challenge.
-    pub fn insufficient_scope_challenge(
-        resource_metadata: impl Into<String>,
-        required_scope: impl Into<String>,
-    ) -> Result<HeaderValue, InvalidHeaderValue> {
-        Self::bearer(resource_metadata)
-            .error("insufficient_scope")
-            .scope(required_scope)
-            .header_value()
-    }
 }
 
 /// Shared state for dynamic protected-resource metadata handlers.
@@ -309,12 +280,16 @@ async fn serve_protected_resource_metadata(
     headers: HeaderMap,
 ) -> Json<Value> {
     let base = resolve_base_url(&headers, &state.base_url, state.trust_forwarded_headers);
-    Json(json!({
-        "resource": format!("{base}{}", state.endpoint_path),
+    let path = state.endpoint_path.trim_end_matches('/');
+    let mut metadata = json!({
+        "resource": format!("{base}{path}"),
         "authorization_servers": state.authorization_servers,
-        "scopes_supported": state.scopes_supported,
         "bearer_methods_supported": state.bearer_methods_supported,
-    }))
+    });
+    if !state.scopes_supported.is_empty() {
+        metadata["scopes_supported"] = json!(state.scopes_supported);
+    }
+    Json(metadata)
 }
 
 /// Resolve the externally visible origin from the configured base URL.
@@ -355,29 +330,6 @@ fn first_forwarded_value<K: AsHeaderName>(headers: &HeaderMap, name: K) -> Optio
         .and_then(|v| v.split(',').next())
         .map(str::trim)
         .filter(|v| !v.is_empty())
-}
-
-/// Return a 403 response describing the required scope.
-pub fn insufficient_scope_response(
-    endpoint_path: &str,
-    required_scope: impl Into<String>,
-) -> Response {
-    let required_scope = required_scope.into();
-    let resource_metadata = resource_metadata_relative_uri(endpoint_path);
-    let challenge =
-        WwwAuthenticate::insufficient_scope_challenge(resource_metadata, required_scope.clone())
-            .expect("scope challenge must serialize");
-
-    let mut response = (
-        StatusCode::FORBIDDEN,
-        Json(json!({
-            "error": "insufficient_scope",
-            "required_scope": required_scope,
-        })),
-    )
-        .into_response();
-    response.headers_mut().insert(WWW_AUTHENTICATE, challenge);
-    response
 }
 
 /// Return the relative protected-resource metadata URI for an endpoint path.
@@ -440,9 +392,9 @@ mod tests {
         Arc::new(Stub)
     }
 
-    #[tokio::test]
-    async fn protected_resource_handler_serves_root_metadata() {
-        let response = protected_resource_handler(&test_config("/"))
+    /// Return the metadata that a server at `/` publishes.
+    async fn root_metadata(config: &AuthConfig) -> Value {
+        let response = protected_resource_handler(config)
             .oneshot(
                 Request::builder()
                     .uri(WELL_KNOWN_PROTECTED_RESOURCE_PATH)
@@ -452,6 +404,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        let body = body::to_bytes(response.into_body(), 4096).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn root_metadata_names_the_origin_and_only_configured_scopes() {
+        let config = test_config("/");
+        assert_eq!(
+            root_metadata(&config).await,
+            json!({
+                "resource": "https://example.com",
+                "authorization_servers": ["https://example.com"],
+                "bearer_methods_supported": ["header"],
+            })
+        );
+        let metadata = root_metadata(&config.with_scopes(["files:read"])).await;
+        assert_eq!(metadata["scopes_supported"], json!(["files:read"]));
     }
 
     #[tokio::test]
@@ -519,23 +488,25 @@ mod tests {
     #[test]
     fn www_authenticate_formats_bearer_challenge() {
         let header =
-            WwwAuthenticate::bearer_challenge("/.well-known/oauth-protected-resource").unwrap();
+            WwwAuthenticate::bearer("https://example.com/.well-known/oauth-protected-resource")
+                .header_value()
+                .unwrap();
         assert_eq!(
             header.to_str().unwrap(),
-            "Bearer resource_metadata=\"/.well-known/oauth-protected-resource\""
+            "Bearer resource_metadata=\"https://example.com/.well-known/oauth-protected-resource\""
         );
     }
 
     #[test]
     fn www_authenticate_formats_insufficient_scope_challenge() {
-        let header = WwwAuthenticate::insufficient_scope_challenge(
-            "/.well-known/oauth-protected-resource/mcp",
-            "tools:call",
-        )
-        .unwrap();
+        let header = WwwAuthenticate::bearer("https://example.com/metadata")
+            .error("insufficient_scope")
+            .scope("tools:call")
+            .header_value()
+            .unwrap();
         assert_eq!(
             header.to_str().unwrap(),
-            "Bearer resource_metadata=\"/.well-known/oauth-protected-resource/mcp\", error=\"insufficient_scope\", scope=\"tools:call\""
+            "Bearer resource_metadata=\"https://example.com/metadata\", error=\"insufficient_scope\", scope=\"tools:call\""
         );
     }
 }

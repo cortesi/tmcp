@@ -4,7 +4,6 @@ use std::{
 };
 
 use axum::{
-    body::Body,
     http::{
         HeaderMap, Request, StatusCode,
         header::{AUTHORIZATION, WWW_AUTHENTICATE},
@@ -16,12 +15,24 @@ use tower::{Layer, Service};
 use tracing::error;
 
 use super::{
-    AuthError, TokenValidator, WwwAuthenticate, resolve_base_url, resource_metadata_relative_uri,
+    AuthConfig, AuthError, TokenValidator, WwwAuthenticate, resolve_base_url,
+    resource_metadata_relative_uri,
 };
 
 /// Tower layer that enforces bearer-token authentication.
+///
+/// A request without a valid token gets a 401 whose challenge names the
+/// protected resource metadata and the scopes of the configuration. A
+/// request with one carries its [`AuthInfo`](super::AuthInfo) as an
+/// extension.
 #[derive(Clone)]
 pub struct BearerAuthLayer {
+    /// The rules shared by the services.
+    rules: Arc<Rules>,
+}
+
+/// What a request must have, and the challenge for one that does not.
+struct Rules {
     /// Token validator shared across cloned services.
     validator: Arc<dyn TokenValidator>,
     /// Relative resource metadata path (e.g.
@@ -31,36 +42,48 @@ pub struct BearerAuthLayer {
     base_url: String,
     /// Whether forwarded headers may override the base URL.
     trust_forwarded_headers: bool,
+    /// The scopes that a client should request, joined with spaces.
+    scope: String,
+}
+
+impl Rules {
+    /// Refuse a request with a 401. `invalid` says what is wrong with its
+    /// token, if it has one.
+    fn refuse(&self, headers: &HeaderMap, invalid: Option<&str>) -> Response {
+        let base = resolve_base_url(headers, &self.base_url, self.trust_forwarded_headers);
+        let mut challenge =
+            WwwAuthenticate::bearer(format!("{base}{}", self.resource_metadata_path));
+        if let Some(description) = invalid {
+            challenge = challenge
+                .error("invalid_token")
+                .error_description(description);
+        }
+        if !self.scope.is_empty() {
+            challenge = challenge.scope(&self.scope);
+        }
+        let mut response = StatusCode::UNAUTHORIZED.into_response();
+        match challenge.header_value() {
+            Ok(challenge) => {
+                response.headers_mut().insert(WWW_AUTHENTICATE, challenge);
+            }
+            Err(error) => error!("The authorization challenge is no header value: {error}"),
+        }
+        response
+    }
 }
 
 impl BearerAuthLayer {
-    /// Create a new bearer-auth layer for the given endpoint path.
-    pub fn new(validator: Arc<dyn TokenValidator>, endpoint_path: &str) -> Self {
+    /// Create a layer that applies `config`.
+    pub fn new(config: &AuthConfig) -> Self {
         Self {
-            validator,
-            resource_metadata_path: resource_metadata_relative_uri(endpoint_path),
-            base_url: String::new(),
-            trust_forwarded_headers: false,
+            rules: Arc::new(Rules {
+                validator: config.validator.clone(),
+                resource_metadata_path: resource_metadata_relative_uri(&config.endpoint_path),
+                base_url: config.base_url.clone(),
+                trust_forwarded_headers: config.trust_forwarded_headers,
+                scope: config.scopes_supported.join(" "),
+            }),
         }
-    }
-
-    /// Set the base URL for absolute resource-metadata URIs.
-    ///
-    /// RFC 9728 requires the `resource_metadata` parameter in
-    /// `WWW-Authenticate` challenges to be an absolute URI; challenges are
-    /// built against this origin.
-    pub fn with_base_url(mut self, base_url: &str) -> Self {
-        self.base_url = base_url.trim_end_matches('/').to_string();
-        self
-    }
-
-    /// Honor `X-Forwarded-Host`/`X-Forwarded-Proto` headers when deriving the
-    /// public origin for challenges.
-    ///
-    /// Only enable this when a trusted reverse proxy sets these headers.
-    pub fn with_trusted_forwarded_headers(mut self, trust_forwarded_headers: bool) -> Self {
-        self.trust_forwarded_headers = trust_forwarded_headers;
-        self
     }
 }
 
@@ -70,10 +93,7 @@ impl<S> Layer<S> for BearerAuthLayer {
     fn layer(&self, inner: S) -> Self::Service {
         BearerAuthMiddleware {
             inner,
-            validator: self.validator.clone(),
-            resource_metadata_path: self.resource_metadata_path.clone(),
-            base_url: self.base_url.clone(),
-            trust_forwarded_headers: self.trust_forwarded_headers,
+            rules: Arc::clone(&self.rules),
         }
     }
 }
@@ -83,14 +103,8 @@ impl<S> Layer<S> for BearerAuthLayer {
 pub struct BearerAuthMiddleware<S> {
     /// Wrapped service.
     inner: S,
-    /// Token validator.
-    validator: Arc<dyn TokenValidator>,
-    /// Relative resource metadata path.
-    resource_metadata_path: String,
-    /// Fallback base URL.
-    base_url: String,
-    /// Whether forwarded headers may override the base URL.
-    trust_forwarded_headers: bool,
+    /// The rules of the layer.
+    rules: Arc<Rules>,
 }
 
 impl<S, B> Service<Request<B>> for BearerAuthMiddleware<S>
@@ -109,70 +123,30 @@ where
 
     fn call(&mut self, mut request: Request<B>) -> Self::Future {
         let mut inner = self.inner.clone();
-        let validator = self.validator.clone();
-        let resource_metadata_path = self.resource_metadata_path.clone();
-        let base_url = self.base_url.clone();
-        let trust_forwarded_headers = self.trust_forwarded_headers;
+        let rules = Arc::clone(&self.rules);
 
         Box::pin(async move {
-            let resource_metadata = resolve_resource_metadata(
-                request.headers(),
-                &base_url,
-                &resource_metadata_path,
-                trust_forwarded_headers,
-            );
-
             let Some(token) = bearer_token(request.headers()) else {
-                return Ok(unauthorized_response(
-                    WwwAuthenticate::bearer_challenge(resource_metadata)
-                        .expect("bearer challenge must serialize"),
-                ));
+                return Ok(rules.refuse(request.headers(), None));
             };
-
-            match validator.validate(token).await {
+            let invalid = match rules.validator.validate(token).await {
                 Ok(auth_info) => {
                     request.extensions_mut().insert(auth_info);
-                    inner.call(request).await
+                    return inner.call(request).await;
                 }
-                Err(AuthError::Invalid) => Ok(unauthorized_response(
-                    WwwAuthenticate::invalid_token_challenge(
-                        resource_metadata,
-                        "Invalid access token",
-                    )
-                    .expect("invalid-token challenge must serialize"),
-                )),
-                Err(AuthError::Expired) => Ok(unauthorized_response(
-                    WwwAuthenticate::invalid_token_challenge(
-                        resource_metadata,
-                        "Expired access token",
-                    )
-                    .expect("expired-token challenge must serialize"),
-                )),
+                Err(AuthError::Invalid) => "Invalid access token",
+                Err(AuthError::Expired) => "Expired access token",
                 Err(AuthError::Unavailable(message)) => {
                     error!("Token validation unavailable: {message}");
-                    Ok((
+                    return Ok((
                         StatusCode::SERVICE_UNAVAILABLE,
                         "Token validation unavailable",
                     )
-                        .into_response())
+                        .into_response());
                 }
-            }
+            };
+            Ok(rules.refuse(request.headers(), Some(invalid)))
         })
-    }
-}
-
-/// Build an absolute resource_metadata URI for `WWW-Authenticate` challenges.
-fn resolve_resource_metadata(
-    headers: &HeaderMap,
-    fallback_base: &str,
-    relative_path: &str,
-    trust_forwarded_headers: bool,
-) -> String {
-    let base = resolve_base_url(headers, fallback_base, trust_forwarded_headers);
-    if base.is_empty() {
-        relative_path.to_string()
-    } else {
-        format!("{base}{relative_path}")
     }
 }
 
@@ -186,12 +160,4 @@ fn bearer_token(headers: &http::HeaderMap) -> Option<&str> {
     } else {
         None
     }
-}
-
-/// Build a 401 response with the provided bearer challenge.
-fn unauthorized_response(challenge: http::HeaderValue) -> Response {
-    let mut response = StatusCode::UNAUTHORIZED.into_response();
-    response.headers_mut().insert(WWW_AUTHENTICATE, challenge);
-    *response.body_mut() = Body::empty();
-    response
 }
