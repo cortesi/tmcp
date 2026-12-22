@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::macros::with_open_meta;
@@ -64,4 +66,38 @@ pub struct CompletionInfo {
     /// Whether more matches exist beyond those returned.
     #[serde(rename = "hasMore", skip_serializing_if = "Option::is_none")]
     pub has_more: Option<bool>,
+}
+
+/// Additional, optional context for a completion request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompleteContext {
+    /// Previously-resolved variables in a URI template or prompt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<HashMap<String, String>>,
+}
+
+impl CompleteContext {
+    /// Create a new CompleteContext with no arguments
+    pub fn new() -> Self {
+        Self { arguments: None }
+    }
+
+    /// Set the arguments, replacing any existing ones
+    pub fn with_arguments(mut self, arguments: HashMap<String, String>) -> Self {
+        self.arguments = Some(arguments);
+        self
+    }
+
+    /// Add a single argument to the context
+    pub fn add_argument(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        let arguments = self.arguments.get_or_insert_with(HashMap::new);
+        arguments.insert(key.into(), value.into());
+        self
+    }
+}
+
+impl Default for CompleteContext {
+    fn default() -> Self {
+        Self::new()
+    }
 }

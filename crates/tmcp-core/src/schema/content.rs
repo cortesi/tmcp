@@ -637,4 +637,15 @@ mod tests {
         let audio = AudioContent::new("", "audio/mpeg").with_data_bytes(bytes);
         assert_eq!(audio.data_bytes().expect("decode audio"), bytes);
     }
+
+    #[test]
+    fn test_annotations_last_modified() {
+        let annotations = Annotations {
+            audience: None,
+            priority: None,
+            last_modified: Some("2024-01-15T10:30:00Z".to_string()),
+        };
+        let json = serde_json::to_value(&annotations).unwrap();
+        assert_eq!(json["lastModified"], "2024-01-15T10:30:00Z");
+    }
 }

@@ -20,6 +20,8 @@ mod completions;
 mod content;
 /// Server discovery, cache hints, and the era-neutral server description.
 mod discovery;
+/// Elicitation types and the schema of a form.
+mod elicitation;
 /// The two protocol eras and the wire projection for each.
 mod era;
 /// Icon metadata types.
@@ -46,13 +48,18 @@ mod subscriptions;
 mod tasks;
 /// Tool parameters mirrored into HTTP headers.
 mod tool_headers;
-/// Tool schema types.
+/// Tool results and responses.
+mod tool_result;
+/// Tool schemas and their validation.
+mod tool_schema;
+/// Tool definitions.
 mod tools;
 
 pub use capabilities::*;
 pub use completions::*;
 pub use content::*;
 pub use discovery::*;
+pub use elicitation::*;
 pub use era::*;
 pub use icons::*;
 pub use implementation::*;
@@ -68,4 +75,6 @@ pub use sampling::*;
 pub use subscriptions::*;
 pub use tasks::*;
 pub use tool_headers::*;
+pub use tool_result::*;
+pub use tool_schema::*;
 pub use tools::*;

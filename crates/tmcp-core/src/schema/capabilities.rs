@@ -398,4 +398,11 @@ mod tests {
         let sampling = capabilities.sampling.expect("sampling capability");
         assert_eq!(sampling._extra["x-sampling"], json!(42));
     }
+
+    #[test]
+    fn test_client_capabilities_elicitation() {
+        let caps = ClientCapabilities::default().with_elicitation();
+        let json = serde_json::to_value(&caps).unwrap();
+        assert!(json["elicitation"].is_object());
+    }
 }
