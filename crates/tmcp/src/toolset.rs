@@ -218,6 +218,8 @@ impl ToolSet {
     ///
     /// The caller announces a change: an operator with
     /// [`ServerHandle::send_server_notification`](crate::ServerHandle::send_server_notification)
+    /// or
+    /// [`ListenerHandle::send_server_notification`](crate::ListenerHandle::send_server_notification)
     /// and [`ServerNotification::tool_list_changed`], and a tool with
     /// [`Self::notify_list_changed`].
     pub async fn activate_group(&self, name: &str) -> Result<bool> {
