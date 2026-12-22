@@ -12,9 +12,9 @@ mod tests {
     use tmcp_http::{ClientHttpExt, ServerHttpExt};
     use tokio::{
         net::TcpListener,
-        sync::Mutex,
+        sync::{Mutex, Notify},
         task::yield_now,
-        time::{Duration, sleep},
+        time::{Duration, timeout},
     };
 
     /// Test server that tracks lifecycle events
@@ -22,6 +22,8 @@ mod tests {
     struct LifecycleTestServer {
         connect_count: Arc<AtomicU32>,
         shutdown_count: Arc<AtomicU32>,
+        /// Signals each shutdown.
+        shut_down: Arc<Notify>,
         connect_addrs: Arc<Mutex<Vec<String>>>,
     }
 
@@ -30,6 +32,7 @@ mod tests {
             Self {
                 connect_count: Arc::new(AtomicU32::new(0)),
                 shutdown_count: Arc::new(AtomicU32::new(0)),
+                shut_down: Arc::new(Notify::new()),
                 connect_addrs: Arc::new(Mutex::new(Vec::new())),
             }
         }
@@ -46,6 +49,7 @@ mod tests {
 
         async fn on_shutdown(&self) -> Result<()> {
             self.shutdown_count.fetch_add(1, Ordering::SeqCst);
+            self.shut_down.notify_one();
             Ok(())
         }
 
@@ -85,7 +89,6 @@ mod tests {
         // Disconnect
         drop(client);
         server_handle.stop().await.unwrap();
-        sleep(Duration::from_millis(100)).await;
 
         // Verify on_shutdown was called
         assert_eq!(server_impl.shutdown_count.load(Ordering::SeqCst), 1);
@@ -93,8 +96,6 @@ mod tests {
 
     #[tokio::test]
     async fn client_connection_state_tracks_peer_shutdown() {
-        use tokio::time::timeout;
-
         let client = Client::new("test-client", "1.0.0");
         assert!(!client.is_connected());
 
@@ -144,13 +145,15 @@ mod tests {
         let mut client = Client::new("tcp-client", "1.0.0");
         client.connect_tcp(&addr.to_string()).await.unwrap();
 
-        // Verify on_connect
-        sleep(Duration::from_millis(100)).await;
+        // Verify on_connect, which runs before the first response
         assert_eq!(server_impl.connect_count.load(Ordering::SeqCst), 1);
 
         // Disconnect
         drop(client);
-        sleep(Duration::from_millis(200)).await;
+        timeout(Duration::from_secs(5), server_impl.shut_down.notified())
+            .await
+            .expect("the server notices the disconnect");
+        assert_eq!(server_impl.shutdown_count.load(Ordering::SeqCst), 1);
 
         // Clean up
         server_task.abort();
@@ -158,8 +161,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_http_lifecycle() {
-        // Test HTTP transport
+    async fn each_legacy_http_session_has_its_own_handler() {
         let server_impl = LifecycleTestServer::default();
         let server_clone = server_impl.clone();
         let server = Server::new(move || server_clone.clone());
@@ -209,10 +211,42 @@ mod tests {
 
         // Stop the HTTP server
         http_server.stop().await.unwrap();
-        sleep(Duration::from_millis(200)).await;
 
-        // Stopping the listener shuts down every session's connection loop.
+        // Stopping the server shuts down every session's connection loop.
         assert_eq!(server_impl.shutdown_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn modern_http_clients_share_one_handler() {
+        for (versions, handlers) in [
+            (SupportedProtocolVersions::default(), 1),
+            (SupportedProtocolVersions::legacy_only(), 0),
+        ] {
+            let server_impl = LifecycleTestServer::default();
+            let created = Arc::new(AtomicU32::new(0));
+            let counter = Arc::clone(&created);
+            let http_server = Server::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                server_impl.clone()
+            })
+            .with_protocol_versions(versions)
+            .serve_http("127.0.0.1:0")
+            .await
+            .unwrap();
+            let url = format!("http://{}", http_server.bound_addr.as_ref().unwrap());
+
+            // Only a server with a modern version has the shared handler.
+            assert_eq!(created.load(Ordering::SeqCst), handlers);
+            for _ in 0..2 {
+                let mut client = Client::new("http-client", "1.0.0");
+                client.connect_http(&url).await.unwrap();
+                client.list_tools(None).await.unwrap();
+                if client.era() == Some(Era::Modern) {
+                    assert_eq!(created.load(Ordering::SeqCst), 1);
+                }
+            }
+            http_server.stop().await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -243,14 +277,12 @@ mod tests {
         // Disconnect first client
         drop(client1);
         handle1.stop().await.unwrap();
-        sleep(Duration::from_millis(100)).await;
 
         assert_eq!(server_impl.shutdown_count.load(Ordering::SeqCst), 1);
 
         // Disconnect second client
         drop(client2);
         handle2.stop().await.unwrap();
-        sleep(Duration::from_millis(100)).await;
 
         assert_eq!(server_impl.shutdown_count.load(Ordering::SeqCst), 2);
     }
