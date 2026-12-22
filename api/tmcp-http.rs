@@ -201,7 +201,8 @@ impl HttpBuilder {
     /// its modern request.
     pub fn with_keep_alive(self, interval: Duration) -> Self;
 
-    /// Wrap the MCP routes in middleware after state has been attached.
+    /// Wrap the MCP routes in `middleware`. A later call wraps the middleware
+    /// of the earlier ones.
     pub fn with_middleware<G>(self, middleware: G) -> Self
     where
         G: 'static + FnOnce(Router) -> Router + Send;
@@ -242,7 +243,6 @@ impl HttpClientTransport {
 impl Transport for HttpClientTransport {}
 
 pub mod auth {
-    //! OAuth and authorization helpers.
     //! OAuth 2.1 authorization for MCP over HTTP.
     //!
     //! # Clients
@@ -270,8 +270,8 @@ pub mod auth {
     //! so the connection stays open. Limit the attempts: a server can refuse a
     //! token however often it is replaced.
     //!
-    //! The `dynamic_registration` example shows the whole path. The `ghusers`
-    //! example uses a server without metadata.
+    //! The `dynamic_registration` example shows the whole path. The `oauth_client`
+    //! example has a pre-registered client ID.
     //!
     //! # Servers
     //!
@@ -399,46 +399,46 @@ pub mod auth {
 /// is its `client_id`.
 #[derive(Clone, Debug, Deserialize<'de>, Serialize)]
     pub struct ClientMetadata {
-        /// Array of redirection URIs for use in redirect-based flows
+        /// Array of redirection URIs for use in redirect-based flows.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub redirect_uris: Option<Vec<String>>,
-        /// Human-readable name of the client
+        /// Human-readable name of the client.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub client_name: Option<String>,
-        /// URL of the home page of the client
+        /// URL of the home page of the client.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub client_uri: Option<String>,
-        /// URL that references a logo for the client
+        /// URL that references a logo for the client.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub logo_uri: Option<String>,
-        /// OAuth 2.0 scope values that the client can use
+        /// OAuth 2.0 scope values that the client can use.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub scope: Option<String>,
-        /// OAuth 2.0 grant types the client can use
+        /// OAuth 2.0 grant types the client can use.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub grant_types: Option<Vec<String>>,
-        /// OAuth 2.0 response types the client can use
+        /// OAuth 2.0 response types the client can use.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub response_types: Option<Vec<String>>,
-        /// Authentication method for the token endpoint
+        /// Authentication method for the token endpoint.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub token_endpoint_auth_method: Option<String>,
-        /// Contacts for the client (usually email addresses)
+        /// Contacts for the client (usually email addresses).
         #[serde(skip_serializing_if = "Option::is_none")]
         pub contacts: Option<Vec<String>>,
-        /// Software ID (UUID) for the client software
+        /// Software ID (UUID) for the client software.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub software_id: Option<String>,
-        /// Version of the client software
+        /// Version of the client software.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub software_version: Option<String>,
-        /// URL for the client's terms of service
+        /// URL for the client's terms of service.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub tos_uri: Option<String>,
-        /// URL for the client's privacy policy
+        /// URL for the client's privacy policy.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub policy_uri: Option<String>,
-        /// MCP-specific: resource parameter for audience binding
+        /// MCP-specific: resource parameter for audience binding.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub resource: Option<String>,
         /// The kind of client for OpenID Connect registration: `native` or
@@ -450,7 +450,7 @@ pub mod auth {
         /// HTTPS URL of the document. Registration requests leave it out.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub client_id: Option<String>,
-        /// Additional metadata fields
+        /// Additional metadata fields.
         #[serde(flatten)]
         pub additional: HashMap<String, Value>,
     }
@@ -464,26 +464,26 @@ pub mod auth {
         /// client ID at a server that supports such documents.
         pub fn with_client_id(self, url: impl Into<String>) -> Self;
 
-        /// Set the client URI
+        /// Set the client URI.
         pub fn with_client_uri(self, uri: impl Into<String>) -> Self;
 
-        /// Set the contacts
+        /// Set the contacts.
         pub fn with_contacts(self, contacts: Vec<String>) -> Self;
 
-        /// Set the resource parameter for MCP
+        /// Set the resource parameter for MCP.
         pub fn with_resource(self, resource: impl Into<String>) -> Self;
 
         /// Set the scopes. An empty set leaves the choice to the server.
         pub fn with_scopes(self, scopes: &[String]) -> Self;
 
-        /// Set the software information
+        /// Set the software information.
         pub fn with_software_info(
             self,
             software_id: impl Into<String>,
             software_version: impl Into<String>,
         ) -> Self;
 
-        /// Set the token endpoint auth method
+        /// Set the token endpoint auth method.
         pub fn with_token_endpoint_auth_method(self, method: impl Into<String>) -> Self;
     }
 
@@ -812,8 +812,8 @@ pub mod auth {
     pub type TokenStoreGuard = Box<dyn Send + Sync>;
 
     pub mod server {
-        //! OAuth 2.1 resource-server support for tmcp servers.
-        //! Server-side OAuth 2.1 resource server support.
+        //! The server side of OAuth 2.1: the validation of bearer tokens, and the
+        //! metadata of the protected resource.
 
         /// Validates bearer tokens and returns authenticated request context.
         #[async_trait]

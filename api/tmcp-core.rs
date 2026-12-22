@@ -285,7 +285,7 @@ impl Error {
     /// Create an [`Error::AuthorizationFailed`] without a challenge.
     pub fn authorization_failed(message: impl Into<String>) -> Self;
 
-    /// Create a ToolExecutionFailed error
+    /// Create a ToolExecutionFailed error.
     pub fn tool_execution_failed(tool: impl Into<String>, message: impl Into<String>) -> Self;
 }
 
@@ -763,9 +763,6 @@ pub mod schema {
         pub fn structured_content(&self) -> Option<&Value>;
 
         /// Get the first text content block, if any.
-        ///
-        /// This is a convenience method for the common pattern of extracting
-        /// a single text response from a tool call.
         pub fn text(&self) -> Option<&str>;
 
         /// Append a content item to the result.
@@ -859,7 +856,7 @@ pub mod schema {
         /// Declare the elicitation capability, in URL mode.
         pub fn with_elicitation_url(self) -> Self;
 
-        /// Add an experimental capability
+        /// Add an experimental capability.
         pub fn with_experimental_capability(self, key: impl Into<String>, value: Value) -> Self;
 
         /// Declare the extension `id` with its settings.
@@ -878,7 +875,7 @@ pub mod schema {
         pub fn with_tasks(self) -> Self;
     }
 
-    /// Notifications sent from the client to the server
+    /// Notifications sent from the client to the server.
 #[derive(Clone, Debug, Deserialize<'de>, Serialize)]
 #[serde(tag = "method")]
     pub enum ClientNotification {
@@ -944,13 +941,13 @@ pub mod schema {
     }
 
     impl ClientNotification {
-        /// Create a new Cancelled notification
+        /// Create a new Cancelled notification.
         pub fn cancelled(request_id: Option<RequestId>, reason: Option<String>) -> Self;
 
-        /// Create a new Initialized notification
+        /// Create a new Initialized notification.
         pub fn initialized() -> Self;
 
-        /// Create a new Progress notification
+        /// Create a new Progress notification.
         pub fn progress(
             progress_token: ProgressToken,
             progress: f64,
@@ -958,7 +955,7 @@ pub mod schema {
             message: Option<String>,
         ) -> Self;
 
-        /// Create a new RootsListChanged notification
+        /// Create a new RootsListChanged notification.
         pub fn roots_list_changed() -> Self;
     }
 
@@ -1011,9 +1008,9 @@ pub mod schema {
             /// Reference for the completion request.
             #[serde(rename = "ref")]
             reference: Reference,
-            /// The argument's information
+            /// The argument's information.
             argument: ArgumentInfo,
-            /// Additional context for the completion request
+            /// Additional context for the completion request.
             #[serde(skip_serializing_if = "Option::is_none")]
             context: Option<CompleteContext>,
             /// Request metadata reserved by the protocol.
@@ -1183,7 +1180,7 @@ pub mod schema {
     }
 
     impl ClientRequest {
-        /// Create a new CallTool request
+        /// Create a new CallTool request.
         pub fn call_tool(name: impl Into<String>, arguments: Option<Arguments>) -> Self;
 
         /// Create a new CallTool request carrying extension `_meta` fields.
@@ -1196,29 +1193,29 @@ pub mod schema {
             meta: Map<String, Value>,
         ) -> Self;
 
-        /// Create a new CancelTask request
+        /// Create a new CancelTask request.
         pub fn cancel_task(task_id: impl Into<String>) -> Self;
 
-        /// Create a new Complete request
+        /// Create a new Complete request.
         pub fn complete(
             reference: Reference,
             argument: ArgumentInfo,
             context: Option<CompleteContext>,
         ) -> Self;
 
-        /// Create a new Discover request
+        /// Create a new Discover request.
         pub fn discover() -> Self;
 
-        /// Create a new GetPrompt request
+        /// Create a new GetPrompt request.
         pub fn get_prompt(
             name: impl Into<String>,
             arguments: Option<HashMap<String, String>>,
         ) -> Self;
 
-        /// Create a new GetTask request
+        /// Create a new GetTask request.
         pub fn get_task(task_id: impl Into<String>) -> Self;
 
-        /// Create a new Initialize request
+        /// Create a new Initialize request.
         pub fn initialize(
             protocol_version: ProtocolVersion,
             capabilities: ClientCapabilities,
@@ -1229,47 +1226,47 @@ pub mod schema {
         /// that accept client input.
         pub fn input(&self) -> (Option<&InputResponses>, Option<&str>);
 
-        /// Create a new ListPrompts request
+        /// Create a new ListPrompts request.
         pub fn list_prompts(cursor: Option<Cursor>) -> Self;
 
-        /// Create a new ListResourceTemplates request
+        /// Create a new ListResourceTemplates request.
         pub fn list_resource_templates(cursor: Option<Cursor>) -> Self;
 
-        /// Create a new ListResources request
+        /// Create a new ListResources request.
         pub fn list_resources(cursor: Option<Cursor>) -> Self;
 
-        /// Create a new ListTools request
+        /// Create a new ListTools request.
         pub fn list_tools(cursor: Option<Cursor>) -> Self;
 
         /// Return the request `_meta`, if present.
         pub fn meta(&self) -> Option<&RequestMeta>;
 
-        /// Get the method name for this request
+        /// Get the method name for this request.
         pub fn method(&self) -> &'static str;
 
-        /// Create a new Ping request
+        /// Create a new Ping request.
         pub fn ping() -> Self;
 
-        /// Create a new ReadResource request
+        /// Create a new ReadResource request.
         pub fn read_resource(uri: impl Into<String>) -> Self;
 
         /// Set the answers and the request state of a retry. Requests that do not
         /// accept client input stay as they are.
         pub fn set_input(&mut self, responses: Option<InputResponses>, state: Option<String>);
 
-        /// Create a new SetLevel request
+        /// Create a new SetLevel request.
         pub fn set_level(level: LoggingLevel) -> Self;
 
-        /// Create a new Subscribe request
+        /// Create a new Subscribe request.
         pub fn subscribe(uri: impl Into<String>) -> Self;
 
-        /// Create a new SubscriptionsListen request
+        /// Create a new SubscriptionsListen request.
         pub fn subscriptions_listen(notifications: SubscriptionFilter) -> Self;
 
-        /// Create a new Unsubscribe request
+        /// Create a new Unsubscribe request.
         pub fn unsubscribe(uri: impl Into<String>) -> Self;
 
-        /// Create a new UpdateTask request
+        /// Create a new UpdateTask request.
         pub fn update_task(task_id: impl Into<String>, input_responses: InputResponses) -> Self;
     }
 
@@ -1282,13 +1279,13 @@ pub mod schema {
     }
 
     impl CompleteContext {
-        /// Add a single argument to the context
+        /// Add a single argument to the context.
         pub fn add_argument(self, key: impl Into<String>, value: impl Into<String>) -> Self;
 
-        /// Create a new CompleteContext with no arguments
+        /// Create a new CompleteContext with no arguments.
         pub fn new() -> Self;
 
-        /// Set the arguments, replacing any existing ones
+        /// Set the arguments, replacing any existing ones.
         pub fn with_arguments(self, arguments: HashMap<String, String>) -> Self;
     }
 
@@ -1412,10 +1409,8 @@ pub mod schema {
     }
 
     impl CreateMessageParams {
-        /// Create a simple user message request.
-        ///
-        /// This is a convenience method for the common case of sending a single
-        /// user text message with reasonable defaults (max_tokens: 1024).
+        /// Create a request with one text message of the user, and a limit of
+        /// 1024 tokens.
         ///
         /// # Example
         ///
@@ -3525,8 +3520,6 @@ pub mod schema {
     impl SamplingMessage {
         /// Create an assistant message with text content.
         ///
-        /// This is a convenience method for creating simple assistant messages.
-        ///
         /// # Example
         ///
         /// ```ignore
@@ -3535,8 +3528,6 @@ pub mod schema {
         pub fn assistant_text(text: impl Into<String>) -> Self;
 
         /// Create a user message with text content.
-        ///
-        /// This is a convenience method for creating simple user messages.
         ///
         /// # Example
         ///
@@ -3722,7 +3713,7 @@ pub mod schema {
 
     impl From<InitializeResult> for ServerDescription {}
 
-    /// Notifications sent from the server to the client
+    /// Notifications sent from the server to the client.
 #[derive(Clone, Debug, Deserialize<'de>, Serialize)]
 #[serde(tag = "method")]
     pub enum ServerNotification {
@@ -3851,16 +3842,16 @@ pub mod schema {
     }
 
     impl ServerNotification {
-        /// Create a new Cancelled notification
+        /// Create a new Cancelled notification.
         pub fn cancelled(request_id: Option<RequestId>, reason: Option<String>) -> Self;
 
-        /// Create a new ElicitationComplete notification
+        /// Create a new ElicitationComplete notification.
         pub fn elicitation_complete(elicitation_id: impl Into<String>) -> Self;
 
-        /// Create a new LoggingMessage notification
+        /// Create a new LoggingMessage notification.
         pub fn logging_message(level: LoggingLevel, logger: Option<String>, data: Value) -> Self;
 
-        /// Create a new Progress notification
+        /// Create a new Progress notification.
         pub fn progress(
             progress_token: ProgressToken,
             progress: f64,
@@ -3868,23 +3859,23 @@ pub mod schema {
             message: Option<String>,
         ) -> Self;
 
-        /// Create a new PromptListChanged notification
+        /// Create a new PromptListChanged notification.
         pub fn prompt_list_changed() -> Self;
 
-        /// Create a new ResourceListChanged notification
+        /// Create a new ResourceListChanged notification.
         pub fn resource_list_changed() -> Self;
 
-        /// Create a new ResourceUpdated notification
+        /// Create a new ResourceUpdated notification.
         pub fn resource_updated(uri: impl Into<String>) -> Self;
 
-        /// Create a new TaskStatus notification
+        /// Create a new TaskStatus notification.
         pub fn task_status(task: Task) -> Self;
 
-        /// Create a new ToolListChanged notification
+        /// Create a new ToolListChanged notification.
         pub fn tool_list_changed() -> Self;
     }
 
-    /// Requests sent from the server to the client
+    /// Requests sent from the server to the client.
 #[derive(Clone, Debug, Deserialize<'de>, Serialize)]
 #[serde(tag = "method")]
     pub enum ServerRequest {
@@ -3916,19 +3907,19 @@ pub mod schema {
     }
 
     impl ServerRequest {
-        /// Create a new CreateMessage request
+        /// Create a new CreateMessage request.
         pub fn create_message(params: CreateMessageParams) -> Self;
 
-        /// Create a new Elicit request
+        /// Create a new Elicit request.
         pub fn elicit(params: ElicitRequestParams) -> Self;
 
-        /// Create a new ListRoots request
+        /// Create a new ListRoots request.
         pub fn list_roots() -> Self;
 
-        /// Get the method name for this request
+        /// Get the method name for this request.
         pub fn method(&self) -> &'static str;
 
-        /// Create a new Ping request
+        /// Create a new Ping request.
         pub fn ping() -> Self;
     }
 

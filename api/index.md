@@ -17,7 +17,7 @@ Example programs for tmcp.
 
 ## tmcp-macros
 
-Macros to make defining MCP servers easier
+The macros of `tmcp`, which re-exports them.
 
 - Publish: crates.io
 - Workspace dependencies: none
