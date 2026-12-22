@@ -153,9 +153,10 @@ impl<C: ClientHandler + 'static> Client<C> {
     ///
     /// Without it, [`Self::connect_process`] and [`Self::connect_child`] wait
     /// for the request timeout of the client, because a command can take long
-    /// to start, or 60 seconds when it has none. Every other connection waits 10 seconds, or the request
-    /// timeout when that is shorter. A client without a legacy version has no
-    /// fallback, and always waits for the request timeout.
+    /// to start, or 60 seconds when it has none. Every other connection waits
+    /// 10 seconds, or the request timeout when that is shorter. A client
+    /// without a legacy version has no fallback, and always waits for the
+    /// request timeout.
     pub fn with_discovery_timeout(mut self, timeout: Duration) -> Self {
         self.discovery_timeout = Some(timeout);
         self
