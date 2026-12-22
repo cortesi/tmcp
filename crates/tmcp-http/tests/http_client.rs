@@ -319,7 +319,7 @@ mod tests {
             .expect("connect");
         let mut calls = Vec::new();
         for _ in 0..9 {
-            let (_, call) = client
+            let call = client
                 .request::<ListToolsResult>(ClientRequest::list_tools(None))
                 .await
                 .expect("send");
@@ -358,13 +358,13 @@ mod tests {
         };
         let mut running = Vec::new();
         for _ in 0..8 {
-            running.push(send("running").await.expect("send").1);
+            running.push(send("running").await.expect("send"));
         }
         for _ in 0..8 {
             started.recv().await.expect("a call starts");
         }
         drop(send("abandoned").await.expect("send"));
-        let (_, last) = send("last").await.expect("send");
+        let last = send("last").await.expect("send");
         gate.add_permits(9);
         assert_eq!(started.recv().await, Some(Some("last".to_owned())));
         last.await.expect("the last call is answered");
@@ -410,6 +410,37 @@ mod tests {
             .map(drop)
             .expect_err("the server lost the stream");
         assert!(matches!(error, Error::Transport(_)), "got {error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_lost_subscription_differs_from_a_closed_one() {
+        for closes in [true, false] {
+            let url = stub(move |body| match body["method"].as_str() {
+                Some("subscriptions/listen") => {
+                    let mut events = format!("data: {}\n\n", acknowledgment(body));
+                    if closes {
+                        let result = json!({
+                            "jsonrpc": "2.0", "id": body["id"],
+                            "result": {"resultType": "complete"}
+                        });
+                        events.push_str(&format!("data: {result}\n\n"));
+                    }
+                    ([(header::CONTENT_TYPE, "text/event-stream")], events).into()
+                }
+                _ => handshake(body),
+            })
+            .await;
+            let client = connect(&url, SupportedProtocolVersions::modern_only())
+                .await
+                .expect("connect");
+            let mut subscription = client.listen(filter()).await.expect("listen");
+            let last = timeout(PROMPT, subscription.next()).await.expect("the end");
+            if closes {
+                assert!(last.is_none(), "{last:?}");
+            } else {
+                assert!(matches!(last, Some(Err(Error::Transport(_)))), "{last:?}");
+            }
+        }
     }
 
     #[tokio::test]

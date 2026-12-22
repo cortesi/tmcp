@@ -120,10 +120,10 @@ mod tests {
 
             client.call_tool("change", json!({})).await.expect("change");
             assert_eq!(
-                kind(&subscription.next().await.unwrap()),
+                kind(&subscription.next().await.unwrap().unwrap()),
                 "updated file:///a"
             );
-            assert_eq!(kind(&subscription.next().await.unwrap()), "tools");
+            assert_eq!(kind(&subscription.next().await.unwrap().unwrap()), "tools");
         }
     }
 
@@ -401,7 +401,7 @@ mod tests {
         assert!(operator.activate_group("maintenance").await.unwrap());
         server.send_server_notification(&ServerNotification::tool_list_changed());
 
-        let notification = subscription.next().await.expect("a notification");
+        let notification = subscription.next().await.unwrap().unwrap();
         assert_eq!(kind(&notification), "tools");
         let list = client.list_tools(None).await.unwrap();
         assert_eq!(list.tools[0].name, "maintenance.restart");

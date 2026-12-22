@@ -203,7 +203,7 @@ mod tests {
         client.call_tool("change", json!({})).await.expect("change");
         assert!(matches!(
             subscription.next().await,
-            Some(ServerNotification::ToolListChanged { .. })
+            Some(Ok(ServerNotification::ToolListChanged { .. }))
         ));
     }
 
@@ -756,6 +756,7 @@ mod tests {
             timeout(Duration::from_secs(5), subscription.next())
                 .await
                 .expect("each subscription receives the change")
+                .unwrap()
                 .unwrap();
         }
         drop(one);
@@ -763,6 +764,7 @@ mod tests {
         timeout(Duration::from_secs(5), other.next())
             .await
             .expect("the other subscription goes on")
+            .unwrap()
             .unwrap();
     }
 
@@ -1208,7 +1210,8 @@ mod tests {
         client.connect_http(&url).await.expect("connect");
 
         let CallToolResponse::Task(created) = client
-            .call_tool_response("wait", json!({}))
+            .call_tool("wait", json!({}))
+            .response()
             .await
             .expect("call")
         else {
@@ -1225,7 +1228,7 @@ mod tests {
         assert_eq!(subscription.accepted().task_ids, Some(vec![id.clone()]));
         client.cancel_task(&id).await.expect("cancel");
         match subscription.next().await {
-            Some(ServerNotification::TaskStatus { params }) => {
+            Some(Ok(ServerNotification::TaskStatus { params })) => {
                 assert_eq!(params.task_id, id);
                 assert_eq!(params.status(), schema::TaskStatus::Cancelled);
             }

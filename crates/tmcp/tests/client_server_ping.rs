@@ -199,7 +199,7 @@ mod tests {
             .connect_stream_raw(client_reader, client_writer)
             .await
             .expect("connect client");
-        let (_, pending) = client
+        let pending = client
             .request::<EmptyResult>(ClientRequest::ping())
             .await
             .expect("send pending request");

@@ -9,8 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::schema::{
-    ClientCapabilities, Implementation, Prompt, ProtocolVersion, Resource, ResourceTemplate,
-    ServerDescription, ServerNotification, SupportedProtocolVersions, Tool,
+    Prompt, Resource, ResourceTemplate, ServerDescription, ServerNotification, Tool,
 };
 
 /// A serializable snapshot of the static MCP API exposed by a server handler.
@@ -168,26 +167,5 @@ impl McpApiRefreshSnapshot {
     /// Return whether no API section is marked dirty.
     pub fn is_empty(&self) -> bool {
         !(self.tools || self.resources || self.prompts)
-    }
-}
-
-/// Client identity and protocol settings used when inspecting a server handler.
-#[derive(Debug, Clone)]
-pub struct McpApiOptions {
-    /// MCP protocol version to request during initialization.
-    pub protocol_version: ProtocolVersion,
-    /// Client capabilities to send during initialization.
-    pub client_capabilities: ClientCapabilities,
-    /// Client implementation metadata to send during initialization.
-    pub client_info: Implementation,
-}
-
-impl Default for McpApiOptions {
-    fn default() -> Self {
-        Self {
-            protocol_version: SupportedProtocolVersions::default().preferred().clone(),
-            client_capabilities: ClientCapabilities::default(),
-            client_info: Implementation::new("tmcp-inspector", env!("CARGO_PKG_VERSION")),
-        }
     }
 }

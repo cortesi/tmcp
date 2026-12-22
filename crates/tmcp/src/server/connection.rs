@@ -429,10 +429,9 @@ impl Connection {
         let writer = Writer::start(sink, queued, abandoned);
         let outlet = Outlet::Connection(queue.clone());
         let shared = Shared::new(server, Audience::Connection(outlet.clone()));
-        let requests = outbound_requests(queue.clone(), abandoned_tx.clone());
+        let requests = outbound_requests(queue.clone(), abandoned_tx);
         let peer = ClientPeer::Remote {
             requests: requests.clone(),
-            cancellations: Some(abandoned_tx),
         };
         let core = Arc::new(Core {
             handler: server.create_handler(),

@@ -5,12 +5,11 @@ use std::collections::HashSet;
 use tokio::sync::mpsc;
 
 use crate::{
-    Client, ClientHandler, McpApi, McpApiOptions, RequestContext, Result, ServerCtx, ServerHandler,
+    Client, ClientHandler, Error, McpApi, RequestContext, Result, ServerCtx, ServerHandler,
     connection::describe,
     schema::{
-        ClientRequest, Cursor, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
-        ListToolsResult, Prompt, Resource, ResourceTemplate, ServerDescription, ServerNotification,
-        Tool,
+        ClientCapabilities, Cursor, Implementation, ServerCapabilities, ServerNotification,
+        SupportedProtocolVersions,
     },
 };
 
@@ -20,102 +19,94 @@ use crate::{
 /// buffer bounds how often a handler can notify while being inspected.
 const INSPECTION_NOTIFICATION_BUFFER: usize = 256;
 
-/// Inspect a server handler using the default MCP inspection client identity.
+/// Inspect a server handler, as a client without capabilities sees it.
 ///
 /// # Errors
 ///
-/// Returns any error raised by the handler's initialize or listing methods.
+/// Returns any error raised by the handler's describe or listing methods.
 pub async fn inspect_server(handler: &(impl ServerHandler + ?Sized)) -> Result<McpApi> {
-    inspect_server_with(handler, McpApiOptions::default()).await
-}
-
-/// Inspect a server handler using explicit MCP inspection settings.
-///
-/// # Errors
-///
-/// Returns any error raised by the handler's initialize or listing methods.
-pub async fn inspect_server_with(
-    handler: &(impl ServerHandler + ?Sized),
-    options: McpApiOptions,
-) -> Result<McpApi> {
     // The receiver must stay alive for the whole inspection so handlers that
-    // notify during initialize or listing do not fail on a closed channel.
+    // notify during describe or listing do not fail on a closed channel.
     let (ctx, _notification_rx) = inspection_context();
-    let ctx = ctx.with_request_context(RequestContext {
-        protocol_version: options.protocol_version,
-        client_capabilities: options.client_capabilities,
-        client_info: Some(options.client_info),
-        log_level: None,
-    });
-    let server = describe(handler, &ctx).await?;
-    let tools = if server.capabilities.tools.is_some() {
-        collect_tools(handler, &ctx).await?
-    } else {
-        Vec::new()
-    };
-    let resources = if server.capabilities.resources.is_some() {
-        collect_resources(handler, &ctx).await?
-    } else {
-        Vec::new()
-    };
-    let resource_templates = if server.capabilities.resources.is_some() {
-        collect_resource_templates(handler, &ctx).await?
-    } else {
-        Vec::new()
-    };
-    let prompts = if server.capabilities.prompts.is_some() {
-        collect_prompts(handler, &ctx).await?
-    } else {
-        Vec::new()
-    };
-
-    Ok(McpApi {
-        server,
+    let ctx = &ctx;
+    let server = describe(handler, ctx).await?;
+    let ServerCapabilities {
         tools,
         resources,
-        resource_templates,
         prompts,
+        ..
+    } = &server.capabilities;
+    Ok(McpApi {
+        tools: collect_pages(tools.is_some(), "tools/list", async |cursor| {
+            let page = handler.list_tools(ctx, cursor).await?;
+            Ok((page.tools, page.next_cursor))
+        })
+        .await?,
+        resources: collect_pages(resources.is_some(), "resources/list", async |cursor| {
+            let page = handler.list_resources(ctx, cursor).await?;
+            Ok((page.resources, page.next_cursor))
+        })
+        .await?,
+        resource_templates: collect_pages(
+            resources.is_some(),
+            "resources/templates/list",
+            async |cursor| {
+                let page = handler.list_resource_templates(ctx, cursor).await?;
+                Ok((page.resource_templates, page.next_cursor))
+            },
+        )
+        .await?,
+        prompts: collect_pages(prompts.is_some(), "prompts/list", async |cursor| {
+            let page = handler.list_prompts(ctx, cursor).await?;
+            Ok((page.prompts, page.next_cursor))
+        })
+        .await?,
+        server,
     })
 }
 
-/// Inspect a connected MCP client, with the server description from its
-/// [`Client::init`].
+/// Inspect the server of an initialized client.
 ///
 /// # Errors
 ///
-/// Returns any error raised by the remote server's listing methods.
-pub async fn inspect_client<C>(client: &Client<C>, server: &ServerDescription) -> Result<McpApi>
-where
-    C: ClientHandler + Send + 'static,
-{
-    let server = server.clone();
-    let tools = if server.capabilities.tools.is_some() {
-        collect_client_tools(client).await?
-    } else {
-        Vec::new()
-    };
-    let resources = if server.capabilities.resources.is_some() {
-        collect_client_resources(client).await?
-    } else {
-        Vec::new()
-    };
-    let resource_templates = if server.capabilities.resources.is_some() {
-        collect_client_resource_templates(client).await?
-    } else {
-        Vec::new()
-    };
-    let prompts = if server.capabilities.prompts.is_some() {
-        collect_client_prompts(client).await?
-    } else {
-        Vec::new()
-    };
-
-    Ok(McpApi {
-        server,
+/// Returns [`Error::InvalidRequest`] before [`Client::init`], and any error of
+/// the server's listing methods.
+pub async fn inspect_client<C: ClientHandler + 'static>(client: &Client<C>) -> Result<McpApi> {
+    let server = client.server().cloned().ok_or_else(|| {
+        Error::InvalidRequest("inspect_client needs an initialized client".to_owned())
+    })?;
+    let ServerCapabilities {
         tools,
         resources,
-        resource_templates,
         prompts,
+        ..
+    } = &server.capabilities;
+    Ok(McpApi {
+        tools: collect_pages(tools.is_some(), "tools/list", async |cursor| {
+            let page = client.list_tools(cursor).await?;
+            Ok((page.tools, page.next_cursor))
+        })
+        .await?,
+        resources: collect_pages(resources.is_some(), "resources/list", async |cursor| {
+            let page = client.list_resources(cursor).await?;
+            Ok((page.resources, page.next_cursor))
+        })
+        .await?,
+        resource_templates: collect_pages(
+            resources.is_some(),
+            "resources/templates/list",
+            async |cursor| {
+                let page = client.list_resource_templates(cursor).await?;
+                Ok((page.resource_templates, page.next_cursor))
+            },
+        )
+        .await?,
+        prompts: collect_pages(prompts.is_some(), "prompts/list", async |cursor| {
+            let page = client.list_prompts(cursor).await?;
+            Ok((page.prompts, page.next_cursor))
+        })
+        .await?,
+        server,
     })
 }
 
@@ -126,197 +117,43 @@ where
 /// inspection.
 fn inspection_context() -> (ServerCtx, mpsc::Receiver<ServerNotification>) {
     let (notification_tx, notification_rx) = mpsc::channel(INSPECTION_NOTIFICATION_BUFFER);
-    (
-        ServerCtx::notification_only(notification_tx),
-        notification_rx,
-    )
+    let ctx = ServerCtx::notification_only(notification_tx).with_request_context(RequestContext {
+        protocol_version: SupportedProtocolVersions::default().preferred().clone(),
+        client_capabilities: ClientCapabilities::default(),
+        client_info: Some(Implementation::new(
+            "tmcp-inspector",
+            env!("CARGO_PKG_VERSION"),
+        )),
+        log_level: None,
+    });
+    (ctx, notification_rx)
 }
 
-/// Retain one pagination cursor and reject a cycle before the next request.
-fn retain_next_cursor(
-    seen: &mut HashSet<Cursor>,
-    cursor: Cursor,
+/// Collect every page that `fetch` returns for the method `operation`, or
+/// nothing when the server does not advertise it.
+async fn collect_pages<T>(
+    advertised: bool,
     operation: &str,
-) -> Result<Cursor> {
-    if seen.insert(cursor.clone()) {
-        Ok(cursor)
-    } else {
-        Err(crate::Error::Protocol(format!(
-            "{operation} returned repeated pagination cursor `{cursor}`"
-        )))
+    fetch: impl AsyncFn(Option<Cursor>) -> Result<(Vec<T>, Option<Cursor>)>,
+) -> Result<Vec<T>> {
+    let mut items = Vec::new();
+    if !advertised {
+        return Ok(items);
     }
-}
-
-/// Collect every page returned by `tools/list`.
-async fn collect_tools(
-    handler: &(impl ServerHandler + ?Sized),
-    ctx: &ServerCtx,
-) -> Result<Vec<Tool>> {
     let mut seen = HashSet::new();
     let mut cursor = None;
-    let mut tools = Vec::new();
     loop {
-        let page = handler.list_tools(ctx, cursor).await?;
-        tools.extend(page.tools);
-        let Some(next_cursor) = page.next_cursor else {
-            return Ok(tools);
+        let (page, next) = fetch(cursor).await?;
+        items.extend(page);
+        let Some(next) = next else {
+            return Ok(items);
         };
-        cursor = Some(retain_next_cursor(&mut seen, next_cursor, "tools/list")?);
-    }
-}
-
-/// Collect every page returned by `resources/list`.
-async fn collect_resources(
-    handler: &(impl ServerHandler + ?Sized),
-    ctx: &ServerCtx,
-) -> Result<Vec<Resource>> {
-    let mut seen = HashSet::new();
-    let mut cursor = None;
-    let mut resources = Vec::new();
-    loop {
-        let page = handler.list_resources(ctx, cursor).await?;
-        resources.extend(page.resources);
-        let Some(next_cursor) = page.next_cursor else {
-            return Ok(resources);
-        };
-        cursor = Some(retain_next_cursor(
-            &mut seen,
-            next_cursor,
-            "resources/list",
-        )?);
-    }
-}
-
-/// Collect every page returned by `resources/templates/list`.
-async fn collect_resource_templates(
-    handler: &(impl ServerHandler + ?Sized),
-    ctx: &ServerCtx,
-) -> Result<Vec<ResourceTemplate>> {
-    let mut seen = HashSet::new();
-    let mut cursor = None;
-    let mut resource_templates = Vec::new();
-    loop {
-        let page = handler.list_resource_templates(ctx, cursor).await?;
-        resource_templates.extend(page.resource_templates);
-        let Some(next_cursor) = page.next_cursor else {
-            return Ok(resource_templates);
-        };
-        cursor = Some(retain_next_cursor(
-            &mut seen,
-            next_cursor,
-            "resources/templates/list",
-        )?);
-    }
-}
-
-/// Collect every page returned by `prompts/list`.
-async fn collect_prompts(
-    handler: &(impl ServerHandler + ?Sized),
-    ctx: &ServerCtx,
-) -> Result<Vec<Prompt>> {
-    let mut seen = HashSet::new();
-    let mut cursor = None;
-    let mut prompts = Vec::new();
-    loop {
-        let page = handler.list_prompts(ctx, cursor).await?;
-        prompts.extend(page.prompts);
-        let Some(next_cursor) = page.next_cursor else {
-            return Ok(prompts);
-        };
-        cursor = Some(retain_next_cursor(&mut seen, next_cursor, "prompts/list")?);
-    }
-}
-
-/// Collect every page returned by a remote `tools/list`.
-pub async fn collect_client_tools<C>(client: &Client<C>) -> Result<Vec<Tool>>
-where
-    C: ClientHandler + Send + 'static,
-{
-    let mut seen = HashSet::new();
-    let mut cursor = None;
-    let mut tools = Vec::new();
-    loop {
-        let (_, pending) = client
-            .request::<ListToolsResult>(ClientRequest::list_tools(cursor))
-            .await?;
-        let page = pending.await?;
-        tools.extend(page.tools);
-        let Some(next_cursor) = page.next_cursor else {
-            return Ok(tools);
-        };
-        cursor = Some(retain_next_cursor(&mut seen, next_cursor, "tools/list")?);
-    }
-}
-
-/// Collect every page returned by a remote `resources/list`.
-pub async fn collect_client_resources<C>(client: &Client<C>) -> Result<Vec<Resource>>
-where
-    C: ClientHandler + Send + 'static,
-{
-    let mut seen = HashSet::new();
-    let mut cursor = None;
-    let mut resources = Vec::new();
-    loop {
-        let (_, pending) = client
-            .request::<ListResourcesResult>(ClientRequest::list_resources(cursor))
-            .await?;
-        let page = pending.await?;
-        resources.extend(page.resources);
-        let Some(next_cursor) = page.next_cursor else {
-            return Ok(resources);
-        };
-        cursor = Some(retain_next_cursor(
-            &mut seen,
-            next_cursor,
-            "resources/list",
-        )?);
-    }
-}
-
-/// Collect every page returned by a remote `resources/templates/list`.
-pub async fn collect_client_resource_templates<C>(
-    client: &Client<C>,
-) -> Result<Vec<ResourceTemplate>>
-where
-    C: ClientHandler + Send + 'static,
-{
-    let mut seen = HashSet::new();
-    let mut cursor = None;
-    let mut resource_templates = Vec::new();
-    loop {
-        let (_, pending) = client
-            .request::<ListResourceTemplatesResult>(ClientRequest::list_resource_templates(cursor))
-            .await?;
-        let page = pending.await?;
-        resource_templates.extend(page.resource_templates);
-        let Some(next_cursor) = page.next_cursor else {
-            return Ok(resource_templates);
-        };
-        cursor = Some(retain_next_cursor(
-            &mut seen,
-            next_cursor,
-            "resources/templates/list",
-        )?);
-    }
-}
-
-/// Collect every page returned by a remote `prompts/list`.
-pub async fn collect_client_prompts<C>(client: &Client<C>) -> Result<Vec<Prompt>>
-where
-    C: ClientHandler + Send + 'static,
-{
-    let mut seen = HashSet::new();
-    let mut cursor = None;
-    let mut prompts = Vec::new();
-    loop {
-        let (_, pending) = client
-            .request::<ListPromptsResult>(ClientRequest::list_prompts(cursor))
-            .await?;
-        let page = pending.await?;
-        prompts.extend(page.prompts);
-        let Some(next_cursor) = page.next_cursor else {
-            return Ok(prompts);
-        };
-        cursor = Some(retain_next_cursor(&mut seen, next_cursor, "prompts/list")?);
+        // A cycle of cursors would never end.
+        if !seen.insert(next.clone()) {
+            return Err(Error::Protocol(format!(
+                "{operation} returned repeated pagination cursor `{next}`"
+            )));
+        }
+        cursor = Some(next);
     }
 }

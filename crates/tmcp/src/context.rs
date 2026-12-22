@@ -20,14 +20,12 @@ use tracing::debug;
 
 use crate::{
     Error, Result,
-    client::handle_server_request,
     connection::ClientHandler,
     custom::{CustomRequest, check_payload},
     era::RequestContext,
-    legacy::LegacyCtx,
+    legacy::{LegacyCtx, client::handle_server_request},
     request_handler::{
-        CancelSender, DEFAULT_TIMEOUT_MS, NO_TIMEOUT_MS, RequestHandler, request_body,
-        timeout_millis,
+        DEFAULT_TIMEOUT_MS, NO_TIMEOUT_MS, RequestHandler, request_body, timeout_millis,
     },
     schema::{self},
     server::{
@@ -93,12 +91,10 @@ impl InFlight {
     }
 }
 
-/// Context provided to `ClientHandler` implementations for interacting with the
-/// server
+/// The context of a [`ClientHandler`] call: the server request that the call
+/// answers, and a way to notify the server.
 ///
-/// This context is only valid for the duration of a single method call and
-/// should not be stored or used outside of that scope. The Clone implementation
-/// is for internal framework use only.
+/// A clone may outlive the call. It stops working once its connection closes.
 #[derive(Clone)]
 pub struct ClientCtx {
     /// Sender for client notifications
@@ -194,20 +190,6 @@ impl ClientCtx {
     pub(crate) fn mark_cancelled(&self, request_id: &schema::RequestId) {
         self.in_flight.cancel(request_id);
     }
-
-    /// Send a cancellation notification for the current request
-    pub fn cancel(&self, reason: Option<String>) -> Result<()> {
-        if let Some(request_id) = &self.request_id {
-            self.notify(schema::ClientNotification::cancelled(
-                Some(request_id.clone()),
-                reason,
-            ))
-        } else {
-            Err(Error::InternalError(
-                "No request ID available to cancel".into(),
-            ))
-        }
-    }
 }
 
 /// Context provided to `ServerHandler` implementations for interacting with
@@ -258,10 +240,6 @@ pub enum ClientPeer {
     Remote {
         /// The requests of the server to the client.
         requests: RequestHandler,
-        /// The queue of the connection's writer, which sends the
-        /// cancellation notice of each abandoned custom request. A context
-        /// without a connection has none.
-        cancellations: Option<CancelSender>,
     },
     /// A client handler in the same process as the server.
     InProcess(Arc<InProcessClient>),
@@ -282,7 +260,6 @@ impl ClientPeer {
     pub(crate) fn absent() -> Self {
         Self::Remote {
             requests: RequestHandler::new(None, "srv-req".to_string()),
-            cancellations: None,
         }
     }
 }
@@ -802,12 +779,7 @@ impl ServerCtx {
             return RequestHandler::decode_response(request.method(), false, response);
         }
         match &self.peer {
-            ClientPeer::Remote { requests, .. } => {
-                let (_, pending) = requests
-                    .request_pending_with_timeout(request, timeout)
-                    .await?;
-                pending.await
-            }
+            ClientPeer::Remote { requests } => requests.request(&request, timeout).await,
             ClientPeer::InProcess(client) => {
                 let response = client.dispatch(request_body(&request)?, timeout).await?;
                 RequestHandler::decode_response(request.method(), false, response)
@@ -878,14 +850,12 @@ impl ServerCtx {
         let (body, timeout_override, payload_limit) = request.prepare()?;
         let method = body.method.clone();
         let response = match &self.peer {
-            ClientPeer::Remote {
-                requests,
-                cancellations,
-            } => {
-                let (_, pending) = requests
-                    .request_raw_pending(body, timeout_override, cancellations.clone())
-                    .await?;
-                pending.await?
+            ClientPeer::Remote { requests } => {
+                requests
+                    .prepare_raw(body, timeout_override)
+                    .send()
+                    .await?
+                    .await?
             }
             ClientPeer::InProcess(client) => client.dispatch(body, timeout_override).await?,
         };

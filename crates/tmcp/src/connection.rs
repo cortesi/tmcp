@@ -65,6 +65,10 @@ pub trait ClientHandler: Send + Sync {
     ///
     /// The default implementation ignores the notification. Implementations
     /// can override this method to react to server-initiated notifications.
+    ///
+    /// The connection reads the next message after this method returns, so a
+    /// handler sees the notifications of a request before its response. Do
+    /// not wait here for a request of the same client: spawn a task instead.
     async fn notification(
         &self,
         _context: &ClientCtx,

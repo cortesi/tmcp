@@ -105,6 +105,10 @@
 #[doc(hidden)]
 pub mod __private;
 /// Client implementation and transport orchestration.
+#[allow(
+    clippy::multiple_inherent_impl,
+    reason = "each module of the client holds the methods of one concern"
+)]
 mod client;
 /// JSON-RPC codec for stream framing.
 mod codec;
@@ -126,8 +130,6 @@ mod mcp_api_inspect;
 mod request_handler;
 /// Server implementation and handle types.
 mod server;
-/// Subscriptions of a client.
-mod subscriptions;
 /// The in-memory store of the Tasks extension.
 mod tasks;
 /// Test utilities for building tmcp integration tests.
@@ -137,25 +139,22 @@ mod toolset;
 /// Transport traits and adapters.
 pub mod transport;
 
-pub use client::{Client, ClientRequestHandle, SpawnedServer};
+pub use client::{Client, SpawnedServer, Subscription, ToolCall};
 pub use connection::{ClientHandler, ServerHandler};
 pub use context::{ClientCtx, ServerCtx};
 pub use custom::{CUSTOM_PAYLOAD_LIMIT, CustomRequest};
 pub use era::RequestContext;
-pub use mcp_api_inspect::{
-    collect_client_prompts, collect_client_resource_templates, collect_client_resources,
-    collect_client_tools, inspect_client, inspect_server, inspect_server_with,
-};
+pub use mcp_api_inspect::{inspect_client, inspect_server};
+pub use request_handler::PendingRequest;
 pub use server::{
     RequestPrincipal, Server, ServerHandle,
     dispatch::{handle_custom_request, handle_request},
     listener::ListenerHandle,
 };
-pub use subscriptions::Subscription;
 pub use tasks::{TaskHandle, TaskStore};
 pub use tmcp_core::{
-    Arguments, AuthChallenge, Error, McpApi, McpApiOptions, McpApiRefreshSnapshot,
-    McpApiRefreshState, McpApiRenderOptions, Result, TOOL_ERROR_INTERNAL, TOOL_ERROR_INVALID_INPUT,
+    Arguments, AuthChallenge, Error, McpApi, McpApiRefreshSnapshot, McpApiRefreshState,
+    McpApiRenderOptions, Result, TOOL_ERROR_INTERNAL, TOOL_ERROR_INVALID_INPUT,
     TOOL_ERROR_NOT_FOUND, TOOL_ERROR_TIMEOUT, ToolError, ToolResponse, ToolResult, render_mcp_api,
     schema,
 };

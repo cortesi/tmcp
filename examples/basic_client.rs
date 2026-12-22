@@ -103,7 +103,7 @@ async fn main() -> Result<()> {
     // If "echo" took no arguments you could call it with `()`:
     // let result = client.call_tool("echo_no_args", ()).await?;
 
-    // call_tool now accepts any Serialize type directly
+    // The arguments can be any type that implements Serialize.
     let result = client.call_tool("echo", params).await?;
 
     // Extract text using the convenience method

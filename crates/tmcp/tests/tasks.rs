@@ -167,7 +167,8 @@ mod tests {
             connect(SupportedProtocolVersions::default(), accepting()).await;
         assert_eq!(client.era(), Some(Era::Modern));
         let response = client
-            .call_tool_response("greet", json!({}))
+            .call_tool("greet", json!({}))
+            .response()
             .await
             .expect("call");
         let CallToolResponse::Task(created) = response else {
@@ -232,7 +233,8 @@ mod tests {
         let (client, _server, mut started) =
             connect(SupportedProtocolVersions::default(), accepting()).await;
         let CallToolResponse::Task(created) = client
-            .call_tool_response("wait", json!({}))
+            .call_tool("wait", json!({}))
+            .response()
             .await
             .expect("call")
         else {
@@ -250,7 +252,8 @@ mod tests {
         let (client, _server, mut started) =
             connect(SupportedProtocolVersions::default(), accepting()).await;
         let CallToolResponse::Task(created) = client
-            .call_tool_response("wait", json!({}))
+            .call_tool("wait", json!({}))
+            .response()
             .await
             .expect("call")
         else {
@@ -266,13 +269,13 @@ mod tests {
         client.cancel_task(&id).await.expect("cancel");
         loop {
             match subscription.next().await {
-                Some(ServerNotification::TaskStatus { params })
+                Some(Ok(ServerNotification::TaskStatus { params }))
                     if params.status() == TaskStatus::Cancelled =>
                 {
                     assert_eq!(params.task_id, id);
                     break;
                 }
-                Some(ServerNotification::TaskStatus { .. }) => {}
+                Some(Ok(ServerNotification::TaskStatus { .. })) => {}
                 other => panic!("expected a task status, got {other:?}"),
             }
         }
@@ -520,8 +523,11 @@ mod tests {
             })
         })
         .await;
-        let CallToolResponse::Task(created) =
-            client.call_tool_response("start", ()).await.expect("call")
+        let CallToolResponse::Task(created) = client
+            .call_tool("start", ())
+            .response()
+            .await
+            .expect("call")
         else {
             panic!("expected a task");
         };
@@ -539,7 +545,7 @@ mod tests {
         assert_eq!(task.status(), TaskStatus::Working);
 
         finish_cleanup.send(()).expect("the job waits");
-        let Some(ServerNotification::TaskStatus { params }) = subscription.next().await else {
+        let Some(Ok(ServerNotification::TaskStatus { params })) = subscription.next().await else {
             panic!("expected a task status");
         };
         assert_eq!(params.status(), TaskStatus::Completed);
@@ -557,7 +563,7 @@ mod tests {
         };
         let (first, first_server) = connect_to(handler.clone()).await;
         let CallToolResponse::Task(created) =
-            first.call_tool_response("wait", ()).await.expect("call")
+            first.call_tool("wait", ()).response().await.expect("call")
         else {
             panic!("expected a task");
         };
@@ -573,7 +579,7 @@ mod tests {
         let mut subscription = second.listen(filter).await.expect("listen");
         assert_eq!(subscription.accepted().task_ids, Some(vec![id.clone()]));
         second.cancel_task(&id).await.expect("cancel");
-        let Some(ServerNotification::TaskStatus { params }) = subscription.next().await else {
+        let Some(Ok(ServerNotification::TaskStatus { params })) = subscription.next().await else {
             panic!("expected a task status");
         };
         assert_eq!(params.status(), TaskStatus::Cancelled);
