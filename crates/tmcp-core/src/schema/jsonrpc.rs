@@ -579,10 +579,6 @@ pub const INTERNAL_ERROR: i32 = -32603;
 /// use [`INVALID_PARAMS`] with the URI in `data`; clients accept both.
 pub const RESOURCE_NOT_FOUND: i32 = -32002;
 
-/// Legacy MCP error code (2025-11-25 only) for a request that needs a URL
-/// elicitation. Modern servers ask through an input-required result.
-pub const URL_ELICITATION_REQUIRED: i32 = -32042;
-
 /// MCP error code: the HTTP headers of a request do not match its body, or a
 /// required header is missing or malformed.
 pub const HEADER_MISMATCH: i32 = -32020;
