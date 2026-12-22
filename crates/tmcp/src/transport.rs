@@ -22,6 +22,10 @@ use crate::{
 };
 
 /// A received JSON-RPC message plus transport-specific metadata.
+///
+/// A transport that fails one request, and not the connection, answers it
+/// with an error response of its own and an [`Error`] in `extensions`. The
+/// client then fails the request with that error in place of the response.
 pub struct IncomingMessage {
     /// The decoded JSON-RPC payload.
     pub message: JSONRPCMessage,

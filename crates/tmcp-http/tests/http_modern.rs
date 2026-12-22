@@ -6,7 +6,7 @@ mod tests {
     use std::{
         sync::{
             Arc,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::Duration,
     };
@@ -530,6 +530,77 @@ mod tests {
                 assert_eq!(messages[0]["error"]["code"], -32020);
             }
         }
+    }
+
+    /// A server that changes the header annotation of its tool without a
+    /// notification, on each call of its `rename` tool.
+    struct ChangingServer {
+        /// Whether the tool has its new annotation.
+        renamed: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ServerHandler for ChangingServer {
+        async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("changing-http").with_tools())
+        }
+
+        async fn list_tools(
+            &self,
+            _ctx: &ServerCtx,
+            _cursor: Option<schema::Cursor>,
+        ) -> Result<ListToolsResult> {
+            let header = if self.renamed.load(Ordering::SeqCst) {
+                "Zone"
+            } else {
+                "Region"
+            };
+            let sql = ToolSchema(json!({
+                "type": "object",
+                "properties": {"region": {"type": "string", "x-mcp-header": header}}
+            }));
+            Ok(ListToolsResult::new().with_tools(vec![Tool::new("sql", sql)]))
+        }
+
+        async fn call_tool(
+            &self,
+            _ctx: &ServerCtx,
+            _name: String,
+            _arguments: Option<Arguments>,
+        ) -> Result<CallToolResponse> {
+            Ok(CallToolResponse::Result(CallToolResult::new()))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_server_follows_an_annotation_that_changes_silently() {
+        let renamed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&renamed);
+        let handle = Server::new(move || ChangingServer {
+            renamed: Arc::clone(&flag),
+        })
+        .serve_http("127.0.0.1:0")
+        .await
+        .expect("serve");
+        let url = format!("http://{}", handle.bound_addr.as_ref().unwrap());
+        let body = request(
+            "tools/call",
+            json!({"name": "sql", "arguments": {"region": "eu"}}),
+            "2026-07-28",
+        );
+        let call = async |header: &str| {
+            let headers = [
+                ("MCP-Protocol-Version", "2026-07-28"),
+                ("Mcp-Method", "tools/call"),
+                ("Mcp-Name", "sql"),
+                (header, "eu"),
+            ];
+            post(&url, &body, &headers).await.0
+        };
+        assert_eq!(call("Mcp-Param-Region").await, 200);
+        renamed.store(true, Ordering::SeqCst);
+        assert_eq!(call("Mcp-Param-Zone").await, 200);
+        assert_eq!(call("Mcp-Param-Region").await, 400);
     }
 
     /// A server whose `wait` tool runs as a task until it is cancelled.

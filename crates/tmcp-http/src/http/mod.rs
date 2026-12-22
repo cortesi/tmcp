@@ -9,6 +9,8 @@
 mod catalog;
 mod client;
 mod endpoint;
+mod headers;
+mod legacy;
 /// The modern request path of the HTTP server.
 mod modern;
 mod server;

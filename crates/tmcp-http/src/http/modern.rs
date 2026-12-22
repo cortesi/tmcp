@@ -17,7 +17,6 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::{FutureExt as _, Stream};
 use tmcp::{
     Error, ModernEndpoint, ParamHeaders, RequestContext, RequestPrincipal, SubscriptionSink,
@@ -31,68 +30,14 @@ use tmcp::{
 use tokio::{sync::mpsc, task::yield_now};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-/// The prefix of a Base64-encoded header value.
-const SENTINEL_PREFIX: &str = "=?base64?";
-/// The suffix of a Base64-encoded header value.
-const SENTINEL_SUFFIX: &str = "?=";
+use super::headers::{decode_header_value, mirrored_name};
+
 /// How many scheduler turns a request gets to answer before its response
 /// becomes a stream. A stream lets the server notice a client that closes it,
 /// at the next keep-alive; a request that waits for headers cannot.
 const PROMPT_TURNS: usize = 4;
 /// How many notifications of one request wait for its stream.
 const NOTIFICATION_BUFFER: usize = 64;
-
-/// Encode a header value: as it is when it is safe plain ASCII, and else in
-/// the Base64 sentinel form.
-pub fn encode_header_value(value: &str) -> String {
-    let safe = !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, 0x20..=0x7e | b'\t'))
-        && !value.starts_with([' ', '\t'])
-        && !value.ends_with([' ', '\t'])
-        && !(value.starts_with(SENTINEL_PREFIX) && value.ends_with(SENTINEL_SUFFIX));
-    if safe {
-        value.to_owned()
-    } else {
-        format!(
-            "{SENTINEL_PREFIX}{}{SENTINEL_SUFFIX}",
-            STANDARD.encode(value)
-        )
-    }
-}
-
-/// Decode a header value in plain or Base64 sentinel form.
-pub fn decode_header_value(value: &str) -> Option<String> {
-    match value
-        .strip_prefix(SENTINEL_PREFIX)
-        .and_then(|rest| rest.strip_suffix(SENTINEL_SUFFIX))
-    {
-        Some(encoded) => STANDARD
-            .decode(encoded)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok()),
-        None => Some(value.to_owned()),
-    }
-}
-
-/// Return the body value that the `Mcp-Name` header mirrors for a request.
-pub fn mirrored_name(request: &JSONRPCRequest) -> Option<String> {
-    let field = match request.request.method.as_str() {
-        "tools/call" | "prompts/get" => "name",
-        "resources/read" => "uri",
-        "tasks/get" | "tasks/update" | "tasks/cancel" => "taskId",
-        _ => return None,
-    };
-    request
-        .request
-        .params
-        .as_ref()?
-        .other
-        .get(field)?
-        .as_str()
-        .map(str::to_owned)
-}
 
 /// Check that the mirrored headers of a modern request match its body.
 fn check_headers(headers: &HeaderMap, request: &JSONRPCRequest) -> Result<(), Error> {
@@ -398,35 +343,6 @@ fn sse_stream(
                     return;
                 }
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn header_values_encode_when_unsafe() {
-        assert_eq!(encode_header_value("us-west1"), "us-west1");
-        assert_eq!(
-            encode_header_value("Hello, 世界"),
-            "=?base64?SGVsbG8sIOS4lueVjA==?="
-        );
-        assert_eq!(encode_header_value(" padded "), "=?base64?IHBhZGRlZCA=?=");
-        assert_eq!(
-            encode_header_value("line1\nline2"),
-            "=?base64?bGluZTEKbGluZTI=?="
-        );
-        assert_eq!(
-            encode_header_value("=?base64?literal?="),
-            "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="
-        );
-        for value in ["us-west1", "Hello, 世界", " padded ", "=?base64?literal?="] {
-            assert_eq!(
-                decode_header_value(&encode_header_value(value)).as_deref(),
-                Some(value)
-            );
         }
     }
 }

@@ -109,8 +109,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             redirect_url: format!("http://localhost:{}/callback", args.port),
             resource: GITHUB_MCP_ENDPOINT.to_string(),
             scopes: vec!["read:user".to_string()], // GitHub scope for reading user data
-            issuer: None,
-            iss_parameter_supported: false,
+            ..OAuth2Config::default()
         };
 
         let oauth_client = OAuth2Client::new(config)?;
@@ -138,8 +137,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             redirect_url: format!("http://localhost:{}/callback", args.port),
             resource: GITHUB_MCP_ENDPOINT.to_string(),
             scopes: vec!["read:user".to_string()],
-            issuer: None,
-            iss_parameter_supported: false,
+            ..OAuth2Config::default()
         };
 
         let oauth_client = OAuth2Client::new(config)?;
@@ -161,7 +159,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
 
         debug!("Waiting for OAuth callback on port {}...", args.port);
-        let callback = callback_server.wait_for_callback().await?;
+        let callback = callback_server.wait_for_callback(&flow).await?;
 
         debug!("Received authorization code, exchanging for token...");
 

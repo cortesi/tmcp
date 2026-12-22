@@ -1026,44 +1026,35 @@ impl ModernEndpoint {
             return Ok(());
         };
         let arguments = params.and_then(|params| params.other.get("arguments"));
-        let Some(tool_params) = self.tool_header_params(name, context).await? else {
-            return Ok(());
-        };
-        for param in tool_params.iter() {
-            let header = headers.0.get(&param.name.to_ascii_lowercase());
-            if !param.matches(header.map(String::as_str), arguments) {
-                let body = param
-                    .value_in(arguments)
-                    .map_err(|error| Error::HeaderMismatch(error.to_string()))?;
-                return Err(Error::HeaderMismatch(format!(
-                    "{} header value {} does not match body value {}",
-                    param.header_name(),
-                    header.map_or("(none)".to_owned(), |value| format!("'{value}'")),
-                    body.map_or("(none)".to_owned(), |value| format!("'{value}'")),
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// Return the header parameters of the tool `name`, from the cache or
-    /// the handler's tool list. A tool that the list lacks has none to
-    /// check, and its call fails on its own. A tool with invalid annotations
-    /// is the handler's error, and has none to check either.
-    async fn tool_header_params(
-        &self,
-        name: &str,
-        context: &ServerCtx,
-    ) -> Result<Option<Arc<[HeaderParam]>>> {
-        if let Some(params) = self
+        // The handler can change its tools without a notification, so only
+        // its current list can refuse a call.
+        let cached = self
             .dispatch
             .header_params
             .lock()
             .expect("the header parameter cache is not poisoned")
             .get(name)
+            .cloned();
+        if let Some(params) = cached
+            && check_headers(&params, headers, arguments).is_ok()
         {
-            return Ok(Some(Arc::clone(params)));
+            return Ok(());
         }
+        match self.list_header_params(name, context).await? {
+            Some(params) => check_headers(&params, headers, arguments),
+            None => Ok(()),
+        }
+    }
+
+    /// Return the header parameters of the tool `name` from the handler's
+    /// tool list, and cache them. A tool that the list lacks has none to
+    /// check, and its call fails on its own. A tool with invalid annotations
+    /// is the handler's error, and has none to check either.
+    async fn list_header_params(
+        &self,
+        name: &str,
+        context: &ServerCtx,
+    ) -> Result<Option<Arc<[HeaderParam]>>> {
         let mut cursor = None;
         for _ in 0..MAX_TOOL_PAGES {
             let page = self.handler.list_tools(context, cursor).await?;
@@ -1096,6 +1087,30 @@ impl ModernEndpoint {
     pub fn route_notification(&self, notification: &ServerNotification) -> Vec<ServerNotification> {
         self.dispatch.route(notification)
     }
+}
+
+/// Check the parameter headers of a call against the header parameters of its
+/// tool.
+fn check_headers(
+    params: &[HeaderParam],
+    headers: &ParamHeaders,
+    arguments: Option<&Value>,
+) -> Result<()> {
+    for param in params {
+        let header = headers.0.get(&param.name.to_ascii_lowercase());
+        if !param.matches(header.map(String::as_str), arguments) {
+            let body = param
+                .value_in(arguments)
+                .map_err(|error| Error::HeaderMismatch(error.to_string()))?;
+            return Err(Error::HeaderMismatch(format!(
+                "{} header value {} does not match body value {}",
+                param.header_name(),
+                header.map_or("(none)".to_owned(), |value| format!("'{value}'")),
+                body.map_or("(none)".to_owned(), |value| format!("'{value}'")),
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Return the JSON-RPC response that answers a request with `error`, with the

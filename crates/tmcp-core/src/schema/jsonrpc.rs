@@ -628,11 +628,6 @@ pub const INVALID_PARAMS: i32 = -32602;
 /// JSON-RPC internal error code.
 pub const INTERNAL_ERROR: i32 = -32603;
 
-/// Implementation-defined JSON-RPC error code indicating authorization failed.
-/// A client makes it for an HTTP 401; it lies in the range that the
-/// specification leaves to implementations (`-32000` to `-32019`).
-pub const AUTHORIZATION_FAILED: i32 = -32010;
-
 /// MCP error code: the HTTP headers of a request do not match its body, or a
 /// required header is missing or malformed.
 pub const HEADER_MISMATCH: i32 = -32020;

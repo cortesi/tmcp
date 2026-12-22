@@ -92,7 +92,7 @@ where
     on_connect_called: bool,
     /// Background task driving the inbound message loop for the active
     /// connection.
-    message_handler: Option<AbortOnDrop>,
+    message_handler: Option<MessageLoop>,
     /// What the client learned from the server, after `init`.
     established: Option<Established>,
     /// How long the `server/discover` probe of `init` waits for an answer.
@@ -101,22 +101,28 @@ where
     subscriptions: Arc<SubscriptionRegistry>,
 }
 
-/// Aborts the wrapped tokio task when dropped, ensuring background message
-/// handlers release their transport (and any open SSE connections) as soon as
-/// the owning `Client` goes away.
-struct AbortOnDrop(JoinHandle<()>);
+/// The message loop of a connection. Dropping it aborts the loop and releases
+/// the transport, even while a request or a subscription outlives the
+/// `Client`; such a request then fails.
+struct MessageLoop {
+    /// The task that runs the loop.
+    task: JoinHandle<()>,
+    /// The holder of the sending half of the transport.
+    requests: RequestHandler,
+}
 
-impl AbortOnDrop {
+impl MessageLoop {
     /// Abort the task and wait until it has fully stopped.
     async fn stop(mut self) {
-        self.0.abort();
-        (&mut self.0).await.ok();
+        self.task.abort();
+        (&mut self.task).await.ok();
     }
 }
 
-impl Drop for AbortOnDrop {
+impl Drop for MessageLoop {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
+        self.requests.shutdown();
     }
 }
 
@@ -473,7 +479,10 @@ where
             Err(error @ (Error::HeaderMismatch(_) | Error::MissingClientCapability(_))) => {
                 Probe::Failed(error)
             }
-            Err(error @ Error::ConnectionClosed) => Probe::Failed(error),
+            // The caller must authorize before any request, of either era.
+            Err(error @ (Error::ConnectionClosed | Error::AuthorizationFailed { .. })) => {
+                Probe::Failed(error)
+            }
             // Without a fallback, a slow server is not a legacy one.
             Err(error @ Error::Timeout { .. }) if !fallback => Probe::Failed(error),
             Err(error) => Probe::Legacy(error),
@@ -919,14 +928,18 @@ where
                     // Handle incoming messages from server
                     result = rx.next() => {
                         match result {
-                            Some(Ok(incoming)) => {
+                            Some(Ok(mut incoming)) => {
+                                let failure = incoming.extensions.remove::<Error>();
                                 let message = incoming.message;
                                 debug!("Received {}", message.summary());
 
                                 match message {
-                                    JSONRPCMessage::Response(response) => {
-                                        request_handler.handle_response(response).await;
-                                    }
+                                    JSONRPCMessage::Response(response) => match failure {
+                                        Some(error) => {
+                                            request_handler.handle_failure(&response, error);
+                                        }
+                                        None => request_handler.handle_response(response).await,
+                                    },
                                     JSONRPCMessage::Notification(notification) => {
                                         // Convert the JSON-RPC notification into a typed
                                         // ServerNotification and pass it to the connection handler.
@@ -1017,7 +1030,10 @@ where
 
             info!("Message handler stopped");
         });
-        self.message_handler = Some(AbortOnDrop(handle));
+        self.message_handler = Some(MessageLoop {
+            task: handle,
+            requests: self.request_handler.clone(),
+        });
 
         Ok(())
     }

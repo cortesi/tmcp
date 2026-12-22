@@ -1,454 +1,86 @@
-//! HTTP client transport: streamable HTTP with SSE support.
+//! The client half of the streamable HTTP transport.
 //!
-//! Outbound messages are sent as HTTP POSTs with bounded concurrency:
-//! requests share a concurrency limit while notifications (notably
-//! `notifications/cancelled`) bypass it, so a slow call can never block
-//! cancellation. A persistent manager task keeps the standing SSE GET stream
-//! connected with exponential backoff, reconnecting with `Last-Event-ID` so
-//! the server can replay missed events.
+//! Each outbound message is one HTTP POST on its own task. The tasks of
+//! requests share a concurrency limit, which excludes the open streams of
+//! `subscriptions/listen`. The dispatch loop never waits for that limit, so
+//! nothing can hold back a cancellation. The loop owns every task: dropping
+//! the stream of the transport closes all POSTs, which cancels their requests
+//! on a modern server.
 
 use std::{
+    collections::HashMap,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use async_trait::async_trait;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
-use dashmap::DashMap;
 use eventsource_stream::Eventsource;
 use futures::{Sink, Stream, StreamExt, channel::mpsc};
-use reqwest::Client as HttpClient;
+use reqwest::{Client as HttpClient, Response};
 use serde_json::{Map, Value};
 use tmcp::{
     Error, Result,
     transport::{IncomingMessage, Transport, TransportStream},
 };
 use tokio::{
-    sync::{Mutex, Notify, Semaphore, oneshot},
-    task::{AbortHandle, JoinHandle},
-    time::sleep,
+    sync::Semaphore,
+    task::{AbortHandle, JoinHandle, JoinSet},
 };
-use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info};
+use tracing::{debug, info, warn};
 
 use super::{
     catalog::ToolCatalog,
-    modern::{encode_header_value, mirrored_name},
+    headers::{cancelled_request, encode_header_value, mirrored_name},
+    is_loopback_http_url,
+    legacy::client::{LegacySession, run_event_stream},
 };
 use crate::{
-    auth::{OAuth2Client, util::bearer_header},
-    http::is_loopback_http_url,
+    auth::{OAuth2Client, challenge::bearer_challenge, util::bearer_header},
     schema::{
-        AUTHORIZATION_FAILED, ErrorObject, HEADER_MISMATCH, INTERNAL_ERROR, JSONRPC_VERSION,
-        JSONRPCErrorResponse, JSONRPCMessage, JSONRPCNotification, JSONRPCRequest, JSONRPCResponse,
-        ProtocolVersion, Request, RequestId, RequestParams,
+        ErrorObject, HEADER_MISMATCH, INTERNAL_ERROR, JSONRPC_VERSION, JSONRPCErrorResponse,
+        JSONRPCMessage, JSONRPCRequest, JSONRPCResponse, ProtocolVersion, Request, RequestId,
+        RequestParams,
     },
 };
 
 /// Idle read timeout between response chunks; SSE keep-alives reset it, so
-/// long-lived streams survive while dead connections are detected.
+/// long calls survive while dead connections are detected.
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Timeout for establishing a TCP/TLS connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Initial delay between SSE reconnect attempts.
-const SSE_RECONNECT_MIN: Duration = Duration::from_millis(250);
-
-/// Maximum delay between SSE reconnect attempts.
-const SSE_RECONNECT_MAX: Duration = Duration::from_secs(30);
+/// How often TCP probes the peer of a silent subscription.
+const SUBSCRIPTION_KEEPALIVE: Duration = Duration::from_secs(60);
 
 /// Maximum concurrently in-flight outbound requests.
 const MAX_CONCURRENT_REQUESTS: usize = 8;
+
+/// The most `tools/list` pages that a catalog refresh reads.
+const MAX_CATALOG_PAGES: usize = 64;
 
 /// HTTP client transport
 pub struct HttpClientTransport {
     /// Endpoint URL for HTTP transport.
     endpoint: String,
-    /// HTTP client used to send requests.
-    client: HttpClient,
-    /// Session identifier returned by the server.
-    session_id: Arc<Mutex<Option<String>>>,
-    /// Signalled when a session id is first captured.
-    session_set: Arc<Notify>,
-    /// Last observed SSE event id.
-    last_event_id: Arc<Mutex<Option<String>>>,
     /// Headers attached to every HTTP request.
     static_headers: HeaderMap,
-    /// Protocol version negotiated for the active session.
-    protocol_version: Arc<Mutex<Option<ProtocolVersion>>>,
-    /// Sender half for outbound JSON-RPC messages.
-    sender: Option<mpsc::UnboundedSender<JSONRPCMessage>>,
-    /// Receiver half for inbound JSON-RPC messages.
-    receiver: Option<mpsc::UnboundedReceiver<JSONRPCMessage>>,
-    /// Cancellation token stopping background tasks.
-    shutdown: CancellationToken,
     /// OAuth client for attaching bearer tokens.
     oauth_client: Option<Arc<OAuth2Client>>,
-}
-
-/// Everything a background task needs to send messages and route replies.
-#[derive(Clone)]
-struct OutboundContext {
-    /// HTTP client used to send requests.
-    client: HttpClient,
-    /// Endpoint URL for HTTP transport.
-    endpoint: String,
-    /// Session identifier returned by the server.
-    session_id: Arc<Mutex<Option<String>>>,
-    /// Signalled when a session id is first captured.
-    session_set: Arc<Notify>,
-    /// Last observed SSE event id.
-    last_event_id: Arc<Mutex<Option<String>>>,
-    /// Headers attached to every HTTP request.
-    static_headers: HeaderMap,
-    /// Protocol version negotiated for the active session.
-    protocol_version: Arc<Mutex<Option<ProtocolVersion>>>,
-    /// OAuth client for attaching bearer tokens.
-    oauth_client: Option<Arc<OAuth2Client>>,
-    /// Channel delivering inbound messages to the connection loop.
-    sender: mpsc::UnboundedSender<JSONRPCMessage>,
-    /// The POSTs of modern requests in flight. Closing one cancels its
-    /// request on the server.
-    inflight: Arc<DashMap<RequestId, AbortHandle>>,
-    /// The header parameters of the listed tools.
-    catalog: Arc<ToolCatalog>,
-}
-
-/// Stream wrapper for HTTP transport
-struct HttpTransportStream {
-    /// Sender for outgoing JSON-RPC messages.
-    sender: mpsc::UnboundedSender<JSONRPCMessage>,
-    /// Receiver for incoming JSON-RPC messages.
-    receiver: mpsc::UnboundedReceiver<JSONRPCMessage>,
-    /// Join handle for the outbound dispatch task.
-    dispatch_task: JoinHandle<()>,
-    /// Cancellation token stopping the SSE manager and in-flight sends.
-    shutdown: CancellationToken,
-}
-
-impl Drop for HttpTransportStream {
-    fn drop(&mut self) {
-        self.dispatch_task.abort();
-        self.shutdown.cancel();
-    }
-}
-
-/// Capture a session id from response headers for initialize requests.
-async fn update_session_id(is_initialize: bool, headers: &HeaderMap, ctx: &OutboundContext) {
-    if !is_initialize {
-        return;
-    }
-
-    let Some(sid) = headers.get("Mcp-Session-Id") else {
-        return;
-    };
-    let Ok(sid_str) = sid.to_str() else {
-        return;
-    };
-
-    let mut guard = ctx.session_id.lock().await;
-    *guard = Some(sid_str.to_string());
-    debug!("Got session ID: {}", sid_str);
-    drop(guard);
-    ctx.session_set.notify_one();
-}
-
-/// Return the protocol version in the `_meta` of a modern message.
-fn modern_version(message: &JSONRPCMessage) -> Option<ProtocolVersion> {
-    let JSONRPCMessage::Request(request) = message else {
-        return None;
-    };
-    request
-        .request
-        .params
-        .as_ref()?
-        ._meta
-        .as_ref()?
-        .protocol_version
-        .clone()
-}
-
-/// Return the request that a `notifications/cancelled` names.
-fn cancelled_request(notification: &JSONRPCNotification) -> Option<RequestId> {
-    if notification.notification.method != "notifications/cancelled" {
-        return None;
-    }
-    let id = notification
-        .notification
-        .params
-        .as_ref()?
-        .other
-        .get("requestId")?;
-    serde_json::from_value(id.clone()).ok()
-}
-
-/// Return true if the message expects a JSON-RPC response body.
-fn expects_response(msg: &JSONRPCMessage) -> bool {
-    matches!(msg, JSONRPCMessage::Request(_))
-}
-
-/// Record the version from a successful initialize response.
-async fn update_negotiated_protocol_version(
-    request: &JSONRPCMessage,
-    response: &JSONRPCMessage,
-    ctx: &OutboundContext,
-) {
-    if !matches!(request, JSONRPCMessage::Request(request) if request.request.method == "initialize")
-    {
-        return;
-    }
-    let JSONRPCMessage::Response(JSONRPCResponse::Result(response)) = response else {
-        return;
-    };
-    let Some(version) = response
-        .result
-        .other
-        .get("protocolVersion")
-        .and_then(|value| value.as_str())
-        .map(ProtocolVersion::from)
-    else {
-        return;
-    };
-    *ctx.protocol_version.lock().await = Some(version);
-}
-
-/// Return the initialized session's protocol-version header.
-async fn protocol_version_header(ctx: &OutboundContext) -> Result<HeaderValue> {
-    let version =
-        ctx.protocol_version.lock().await.clone().ok_or_else(|| {
-            Error::Protocol("HTTP session has no negotiated protocol version".into())
-        })?;
-    HeaderValue::from_str(version.as_str())
-        .map_err(|_| Error::Protocol("invalid protocol version header".into()))
-}
-
-/// Read the requested version from an initialize request.
-fn requested_protocol_version(message: &JSONRPCMessage) -> Option<ProtocolVersion> {
-    let JSONRPCMessage::Request(request) = message else {
-        return None;
-    };
-    if request.request.method != "initialize" {
-        return None;
-    }
-    request
-        .request
-        .params
-        .as_ref()?
-        .other
-        .get("protocolVersion")?
-        .as_str()
-        .map(ProtocolVersion::from)
-}
-
-/// Parse a JSON-RPC response and forward it over the channel.
-async fn forward_response(
-    msg: &JSONRPCMessage,
-    response: reqwest::Response,
-    is_initialize: bool,
-    ctx: &OutboundContext,
-) {
-    let headers = response.headers().clone();
-    match response.json::<JSONRPCMessage>().await {
-        Ok(response_msg) => {
-            forward_parsed_response(msg, response_msg, is_initialize, &headers, ctx).await
-        }
-        Err(e) => {
-            error!("Failed to parse response: {}", e);
-            forward_request_error(
-                msg,
-                INTERNAL_ERROR,
-                format!("Invalid response from server: {e}"),
-                &ctx.sender,
-            );
-        }
-    }
-}
-
-/// Update initialization state and forward one parsed HTTP response.
-async fn forward_parsed_response(
-    request: &JSONRPCMessage,
-    response: JSONRPCMessage,
-    is_initialize: bool,
-    headers: &HeaderMap,
-    ctx: &OutboundContext,
-) {
-    debug!("HTTP client received {}", response.summary());
-    let mut response = response;
-    ctx.catalog.observe(request, &mut response);
-    update_negotiated_protocol_version(request, &response, ctx).await;
-    update_session_id(is_initialize, headers, ctx).await;
-    if let Err(error) = ctx.sender.unbounded_send(response) {
-        error!("Failed to forward response: {}", error);
-    }
-}
-
-/// Return true if a response is an SSE stream.
-fn response_is_sse(response: &reqwest::Response) -> bool {
-    response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("text/event-stream"))
-}
-
-/// Parse an SSE response stream and forward JSON-RPC messages.
-///
-/// If the stream ends without delivering a response to `msg`, a synthetic
-/// error is forwarded so the request fails promptly instead of timing out.
-async fn forward_sse_response(
-    msg: &JSONRPCMessage,
-    response: reqwest::Response,
-    is_initialize: bool,
-    ctx: &OutboundContext,
-    last_event_id: &Arc<Mutex<Option<String>>>,
-) {
-    let mut saw_response = false;
-    let headers = response.headers().clone();
-    let stream = response.bytes_stream().eventsource();
-    futures::pin_mut!(stream);
-    while let Some(event) = stream.next().await {
-        match event {
-            Ok(event) => {
-                let event_id = event.id;
-                if !event_id.is_empty() {
-                    let mut guard = last_event_id.lock().await;
-                    *guard = Some(event_id);
-                }
-                if let Ok(mut message) = serde_json::from_str::<JSONRPCMessage>(&event.data) {
-                    saw_response |= matches!(message, JSONRPCMessage::Response(_));
-                    ctx.catalog.observe(msg, &mut message);
-                    update_negotiated_protocol_version(msg, &message, ctx).await;
-                    update_session_id(is_initialize, &headers, ctx).await;
-                    if ctx.sender.unbounded_send(message).is_err() {
-                        return;
-                    }
-                }
-            }
-            Err(e) => {
-                error!("SSE response error: {:?}", e);
-                break;
-            }
-        }
-    }
-    if !saw_response {
-        forward_request_error(
-            msg,
-            INTERNAL_ERROR,
-            "Server closed the response stream without responding".to_string(),
-            &ctx.sender,
-        );
-    }
-}
-
-/// Handle an HTTP response for a single outbound JSON-RPC message.
-async fn handle_http_response(
-    msg: &JSONRPCMessage,
-    response: reqwest::Response,
-    is_initialize: bool,
-    ctx: &OutboundContext,
-) {
-    let status = response.status();
-    if !status.is_success() {
-        error!("HTTP request failed with status: {}", status);
-        // A modern server explains a refused request with a JSON-RPC error in
-        // the body, such as an unsupported protocol version: forward it.
-        if status != StatusCode::UNAUTHORIZED
-            && let Ok(message @ JSONRPCMessage::Response(JSONRPCResponse::Error(_))) =
-                response.json::<JSONRPCMessage>().await
-        {
-            if ctx.sender.unbounded_send(message).is_err() {
-                error!("Failed to forward the error response");
-            }
-            return;
-        }
-        forward_status_error(msg, status, &ctx.sender);
-        return;
-    }
-
-    if !expects_response(msg) {
-        return;
-    }
-
-    if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
-        return;
-    }
-
-    if response_is_sse(&response) {
-        forward_sse_response(msg, response, is_initialize, ctx, &ctx.last_event_id).await;
-    } else {
-        forward_response(msg, response, is_initialize, ctx).await;
-    }
-}
-
-/// Forward an HTTP status failure to a waiting JSON-RPC request, if any.
-fn forward_status_error(
-    msg: &JSONRPCMessage,
-    status: reqwest::StatusCode,
-    sender: &mpsc::UnboundedSender<JSONRPCMessage>,
-) {
-    let code = if status == StatusCode::UNAUTHORIZED {
-        AUTHORIZATION_FAILED
-    } else {
-        INTERNAL_ERROR
-    };
-    let message = if status == StatusCode::UNAUTHORIZED {
-        "Authorization failed: HTTP 401 Unauthorized".to_string()
-    } else {
-        format!("HTTP request failed with status: {status}")
-    };
-    forward_request_error(msg, code, message, sender);
-}
-
-/// Forward a synthetic JSON-RPC error to a waiting request, if any.
-fn forward_request_error(
-    msg: &JSONRPCMessage,
-    code: i32,
-    message: String,
-    sender: &mpsc::UnboundedSender<JSONRPCMessage>,
-) {
-    let JSONRPCMessage::Request(request) = msg else {
-        return;
-    };
-    let response = JSONRPCMessage::Response(JSONRPCResponse::Error(JSONRPCErrorResponse {
-        jsonrpc: JSONRPC_VERSION.to_string(),
-        id: Some(request.id.clone()),
-        error: ErrorObject {
-            code,
-            message,
-            data: None,
-        },
-    }));
-    if sender.unbounded_send(response).is_err() {
-        error!("Failed to forward synthetic HTTP error response");
-    }
 }
 
 impl HttpClientTransport {
     /// Create a new HTTP client transport for the provided endpoint.
     pub fn new(endpoint: impl Into<String>) -> Self {
-        let endpoint = endpoint.into();
-        // No total request timeout: SSE streams and long calls are bounded by
-        // the idle read timeout instead, which keep-alives reset.
-        let mut client = HttpClient::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT);
-        if is_loopback_http_url(&endpoint) {
-            client = client.no_proxy();
-        }
         Self {
-            endpoint,
-            client: client.build().expect("Failed to create HTTP client"),
-            session_id: Arc::new(Mutex::new(None)),
-            session_set: Arc::new(Notify::new()),
-            last_event_id: Arc::new(Mutex::new(None)),
+            endpoint: endpoint.into(),
             static_headers: HeaderMap::new(),
-            protocol_version: Arc::new(Mutex::new(None)),
-            sender: None,
-            receiver: None,
-            shutdown: CancellationToken::new(),
             oauth_client: None,
         }
     }
@@ -460,458 +92,32 @@ impl HttpClientTransport {
     }
 
     /// Attach static headers to every POST and SSE request.
-    pub fn with_static_headers(mut self, headers: HeaderMap) -> Self {
-        self.static_headers = sensitive_header_map(headers);
+    pub fn with_static_headers(mut self, mut headers: HeaderMap) -> Self {
+        for value in headers.values_mut() {
+            value.set_sensitive(true);
+        }
+        self.static_headers = headers;
         self
-    }
-}
-
-/// Outcome of an SSE connection attempt.
-#[derive(Debug, Clone, Copy)]
-enum SseOutcome {
-    /// Session id not yet available.
-    NoSession,
-    /// Server does not support SSE at the endpoint.
-    NotSupported,
-    /// Stream ended or was cancelled.
-    Closed,
-}
-
-/// Connect the standing SSE GET stream and forward events until it ends.
-async fn connect_sse(ctx: &OutboundContext, shutdown: &CancellationToken) -> Result<SseOutcome> {
-    let Some(session_id_value) = ctx.session_id.lock().await.clone() else {
-        return Ok(SseOutcome::NoSession);
-    };
-
-    let mut headers = ctx.static_headers.clone();
-    headers.insert(
-        header::ACCEPT,
-        HeaderValue::from_static("text/event-stream"),
-    );
-    headers.insert("MCP-Protocol-Version", protocol_version_header(ctx).await?);
-    headers.insert(
-        "Mcp-Session-Id",
-        HeaderValue::from_str(&session_id_value)
-            .map_err(|_| Error::Transport("Invalid session ID".into()))?,
-    );
-
-    if let Some(last_event_id_value) = ctx.last_event_id.lock().await.clone() {
-        headers.insert(
-            "Last-Event-ID",
-            HeaderValue::from_str(&last_event_id_value)
-                .map_err(|_| Error::Transport("Invalid Last-Event-ID".into()))?,
-        );
-    }
-
-    attach_bearer(ctx, &mut headers).await?;
-
-    let response = ctx
-        .client
-        .get(&ctx.endpoint)
-        .headers(headers)
-        .send()
-        .await
-        .map_err(|e| Error::Transport(format!("Failed to connect SSE: {e}")))?;
-
-    if response.status() == StatusCode::METHOD_NOT_ALLOWED {
-        return Ok(SseOutcome::NotSupported);
-    }
-
-    if !response.status().is_success() {
-        return Err(Error::Transport(format!(
-            "SSE connection failed with status: {}",
-            response.status()
-        )));
-    }
-
-    let stream = response.bytes_stream().eventsource();
-    futures::pin_mut!(stream);
-    loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => break,
-            event = stream.next() => {
-                match event {
-                    Some(Ok(event)) => {
-                        let event_id = event.id;
-                        if !event_id.is_empty() {
-                            let mut guard = ctx.last_event_id.lock().await;
-                            *guard = Some(event_id);
-                        }
-                        if let Ok(msg) = serde_json::from_str::<JSONRPCMessage>(&event.data)
-                            && ctx.sender.unbounded_send(msg).is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Some(Err(e)) => {
-                        error!("SSE error: {:?}", e);
-                        break;
-                    }
-                    None => break,
-                }
-            }
-        }
-    }
-
-    Ok(SseOutcome::Closed)
-}
-
-/// Keep the standing SSE stream connected with exponential backoff.
-///
-/// Waits for the session id to be captured, then reconnects whenever the
-/// stream ends. The server replays missed events via `Last-Event-ID`.
-async fn run_sse_manager(ctx: OutboundContext, shutdown: CancellationToken) {
-    let mut backoff = SSE_RECONNECT_MIN;
-    loop {
-        if shutdown.is_cancelled() {
-            return;
-        }
-        if ctx.session_id.lock().await.is_none() {
-            tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = ctx.session_set.notified() => continue,
-            }
-        }
-
-        let connected_at = Instant::now();
-        match connect_sse(&ctx, &shutdown).await {
-            Ok(SseOutcome::NotSupported) => {
-                debug!("Server does not support the SSE endpoint");
-                return;
-            }
-            Ok(_) | Err(_) => {
-                if shutdown.is_cancelled() {
-                    return;
-                }
-                // A stream that stayed up for a while resets the backoff.
-                if connected_at.elapsed() >= SSE_RECONNECT_MAX {
-                    backoff = SSE_RECONNECT_MIN;
-                }
-                tokio::select! {
-                    _ = shutdown.cancelled() => return,
-                    _ = sleep(backoff) => {}
-                }
-                backoff = (backoff * 2).min(SSE_RECONNECT_MAX);
-            }
-        }
-    }
-}
-
-/// Send one outbound message, retrying once after an OAuth refresh on 401.
-async fn send_outbound(ctx: OutboundContext, msg: JSONRPCMessage) {
-    debug!("HTTP client sending {}", msg.summary());
-
-    let is_initialize =
-        matches!(&msg, JSONRPCMessage::Request(req) if req.request.method == "initialize");
-
-    let request = match outbound_post_request(&ctx, &msg).await {
-        Ok(request) => request,
-        Err(error) => {
-            forward_prepare_error(&ctx, &msg, &error);
-            return;
-        }
-    };
-
-    let mut response_result = send_http_message(&ctx, request.headers, &msg).await;
-
-    if matches!(&response_result, Ok(response) if response.status() == StatusCode::UNAUTHORIZED)
-        && let Some(retried) = retry_unauthorized(&ctx, request.access_token.as_deref(), &msg).await
-    {
-        response_result = retried;
-    }
-
-    let response_result = match response_result {
-        Ok(response)
-            if response.status() == StatusCode::BAD_REQUEST && is_modern_tool_call(&msg) =>
-        {
-            match retry_header_mismatch(&ctx, &msg, response).await {
-                Some(retried) => retried,
-                None => return,
-            }
-        }
-        other => other,
-    };
-
-    dispatch_response(&ctx, &msg, is_initialize, response_result).await;
-}
-
-/// The most `tools/list` pages that a catalog refresh reads.
-const MAX_CATALOG_PAGES: usize = 64;
-
-/// Return whether `msg` is a modern `tools/call`.
-fn is_modern_tool_call(msg: &JSONRPCMessage) -> bool {
-    matches!(msg, JSONRPCMessage::Request(request) if request.request.method == "tools/call")
-        && modern_version(msg).is_some()
-}
-
-/// Recover a modern `tools/call` that the server refused with a header
-/// mismatch: list the tools again, and send the call once more.
-///
-/// Returns the outcome of the retry, or `None` after forwarding a refusal
-/// that the client cannot recover.
-async fn retry_header_mismatch(
-    ctx: &OutboundContext,
-    msg: &JSONRPCMessage,
-    response: reqwest::Response,
-) -> Option<reqwest::Result<reqwest::Response>> {
-    let status = response.status();
-    let body = response.json::<JSONRPCMessage>().await;
-    let mismatch = matches!(
-        &body,
-        Ok(JSONRPCMessage::Response(JSONRPCResponse::Error(error)))
-            if error.error.code == HEADER_MISMATCH
-    );
-    if mismatch
-        && refresh_catalog(ctx, msg).await
-        && let Ok(request) = outbound_post_request(ctx, msg).await
-    {
-        return Some(send_http_message(ctx, request.headers, msg).await);
-    }
-    match body {
-        Ok(message @ JSONRPCMessage::Response(JSONRPCResponse::Error(_))) => {
-            if ctx.sender.unbounded_send(message).is_err() {
-                error!("Failed to forward the error response");
-            }
-        }
-        _ => forward_status_error(msg, status, &ctx.sender),
-    }
-    None
-}
-
-/// List the tools again into the catalog, with the protocol metadata of the
-/// request `call`. Returns whether every page arrived.
-async fn refresh_catalog(ctx: &OutboundContext, call: &JSONRPCMessage) -> bool {
-    let JSONRPCMessage::Request(call) = call else {
-        return false;
-    };
-    let mut meta = call
-        .request
-        .params
-        .as_ref()
-        .and_then(|params| params._meta.clone());
-    if let Some(meta) = &mut meta {
-        meta.progress_token = None;
-    }
-    let mut cursor = None;
-    for page in 0..MAX_CATALOG_PAGES {
-        let id = RequestId::String(format!("tmcp-tool-catalog-{page}"));
-        let mut other = Map::new();
-        if let Some(cursor) = cursor.take() {
-            other.insert("cursor".to_owned(), cursor);
-        }
-        let list = JSONRPCMessage::Request(JSONRPCRequest {
-            jsonrpc: JSONRPC_VERSION.to_owned(),
-            id: id.clone(),
-            request: Request {
-                method: "tools/list".to_owned(),
-                params: Some(RequestParams {
-                    _meta: meta.clone(),
-                    other,
-                }),
-            },
-        });
-        let Ok(request) = outbound_post_request(ctx, &list).await else {
-            return false;
-        };
-        let Ok(response) = send_http_message(ctx, request.headers, &list).await else {
-            return false;
-        };
-        let Some(mut result) = read_result(response, &id).await else {
-            return false;
-        };
-        ctx.catalog.record(&mut result);
-        match result.remove("nextCursor") {
-            Some(next) if !next.is_null() => cursor = Some(next),
-            _ => return true,
-        }
-    }
-    true
-}
-
-/// Return the result of the request `id` from its HTTP response, as JSON or
-/// in an SSE stream.
-async fn read_result(response: reqwest::Response, id: &RequestId) -> Option<Map<String, Value>> {
-    if !response.status().is_success() {
-        return None;
-    }
-    let result_of = |message: JSONRPCMessage| match message {
-        JSONRPCMessage::Response(JSONRPCResponse::Result(response)) if &response.id == id => {
-            Some(Some(response.result.other))
-        }
-        JSONRPCMessage::Response(_) => Some(None),
-        _ => None,
-    };
-    if !response_is_sse(&response) {
-        return response
-            .json::<JSONRPCMessage>()
-            .await
-            .ok()
-            .and_then(result_of)?;
-    }
-    let stream = response.bytes_stream().eventsource();
-    futures::pin_mut!(stream);
-    while let Some(Ok(event)) = stream.next().await {
-        if let Ok(message) = serde_json::from_str::<JSONRPCMessage>(&event.data)
-            && let Some(result) = result_of(message)
-        {
-            return result;
-        }
-    }
-    None
-}
-
-/// Route the HTTP outcome of one outbound message back to the connection.
-async fn dispatch_response(
-    ctx: &OutboundContext,
-    msg: &JSONRPCMessage,
-    is_initialize: bool,
-    response_result: reqwest::Result<reqwest::Response>,
-) {
-    match response_result {
-        Ok(response) => {
-            debug!("HTTP response status: {}", response.status());
-            handle_http_response(msg, response, is_initialize, ctx).await;
-        }
-        Err(e) => {
-            error!("Failed to send HTTP request to {}: {:?}", ctx.endpoint, e);
-            forward_request_error(
-                msg,
-                INTERNAL_ERROR,
-                format!("HTTP request failed: {e}"),
-                &ctx.sender,
-            );
-        }
-    }
-}
-
-/// Report a header-preparation failure to the waiting request, if any.
-fn forward_prepare_error(ctx: &OutboundContext, msg: &JSONRPCMessage, error: &Error) {
-    error!("Failed to prepare HTTP request headers: {}", error);
-    let code = if matches!(error, Error::AuthorizationFailed(_)) {
-        AUTHORIZATION_FAILED
-    } else {
-        INTERNAL_ERROR
-    };
-    forward_request_error(msg, code, error.to_string(), &ctx.sender);
-}
-
-/// Refresh the OAuth token after a 401 and resend the message.
-///
-/// Returns None when no retry is possible (no OAuth configured, the token
-/// already changed, or the refresh failed).
-async fn retry_unauthorized(
-    ctx: &OutboundContext,
-    sent_token: Option<&str>,
-    msg: &JSONRPCMessage,
-) -> Option<reqwest::Result<reqwest::Response>> {
-    let oauth = ctx.oauth_client.as_ref()?;
-    let sent_token = sent_token?;
-
-    if let Err(error) = oauth.refresh_access_token_if_current(sent_token).await {
-        error!(
-            "OAuth token refresh failed after HTTP 401; re-authentication required: {}",
-            error
-        );
-        return None;
-    }
-    match outbound_post_request(ctx, msg).await {
-        Ok(request) => Some(send_http_message(ctx, request.headers, msg).await),
-        Err(error) => {
-            error!("Failed to prepare retried HTTP request headers: {}", error);
-            None
-        }
     }
 }
 
 #[async_trait]
 impl Transport for HttpClientTransport {
     async fn connect(&mut self) -> Result<()> {
+        // The first POST opens the first connection.
         info!("Connecting to HTTP endpoint: {}", self.endpoint);
-
-        // Create channels for bidirectional communication
-        let (tx, rx) = mpsc::unbounded();
-        self.sender = Some(tx);
-        self.receiver = Some(rx);
-
         Ok(())
     }
 
-    fn framed(mut self: Box<Self>) -> Result<Box<dyn TransportStream>> {
-        let sender = self.sender.take().ok_or(Error::ConnectionClosed)?;
-        let receiver = self.receiver.take().ok_or(Error::ConnectionClosed)?;
-
-        let ctx = OutboundContext {
-            client: self.client.clone(),
-            endpoint: self.endpoint.clone(),
-            session_id: self.session_id.clone(),
-            session_set: self.session_set.clone(),
-            last_event_id: self.last_event_id.clone(),
-            static_headers: self.static_headers.clone(),
-            protocol_version: self.protocol_version.clone(),
-            oauth_client: self.oauth_client.clone(),
-            sender,
-            inflight: Arc::new(DashMap::new()),
-            catalog: Arc::new(ToolCatalog::default()),
-        };
-
-        let shutdown = self.shutdown.clone();
-        tokio::spawn(run_sse_manager(ctx.clone(), shutdown));
-
-        let (http_tx, mut http_rx) = mpsc::unbounded::<JSONRPCMessage>();
-        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
-
-        let dispatch_task = tokio::spawn(async move {
-            while let Some(msg) = http_rx.next().await {
-                let task_ctx = ctx.clone();
-                // Closing the POST of a modern request cancels it; the modern
-                // era sends no cancellation notification over HTTP.
-                if let JSONRPCMessage::Notification(notification) = &msg
-                    && let Some(id) = cancelled_request(notification)
-                    && let Some((_, post)) = ctx.inflight.remove(&id)
-                {
-                    post.abort();
-                    continue;
-                }
-                if expects_response(&msg) {
-                    let Ok(permit) = semaphore.clone().acquire_owned().await else {
-                        break;
-                    };
-                    let modern_id = match &msg {
-                        JSONRPCMessage::Request(request) if modern_version(&msg).is_some() => {
-                            Some(request.id.clone())
-                        }
-                        _ => None,
-                    };
-                    let inflight = Arc::clone(&ctx.inflight);
-                    let done_id = modern_id.clone();
-                    // The task starts after its registration, so that its
-                    // removal always comes after the insertion.
-                    let (registered_tx, registered_rx) = oneshot::channel::<()>();
-                    let post = tokio::spawn(async move {
-                        let _permit = permit;
-                        drop(registered_rx.await);
-                        send_outbound(task_ctx, msg).await;
-                        if let Some(id) = done_id {
-                            inflight.remove(&id);
-                        }
-                    });
-                    if let Some(id) = modern_id {
-                        ctx.inflight.insert(id, post.abort_handle());
-                    }
-                    registered_tx.send(()).ok();
-                } else {
-                    // Notifications and responses bypass the request limit so
-                    // cancellations are never stuck behind slow calls.
-                    tokio::spawn(send_outbound(task_ctx, msg));
-                }
-            }
-        });
-
+    fn framed(self: Box<Self>) -> Result<Box<dyn TransportStream>> {
+        let (inbound_tx, inbound) = mpsc::unbounded();
+        let (outbound, outbound_rx) = mpsc::unbounded();
+        let connection = Connection::new(*self, inbound_tx)?;
+        let dispatch = tokio::spawn(dispatch(Arc::new(connection), outbound_rx));
         Ok(Box::new(HttpTransportStream {
-            sender: http_tx,
-            receiver,
-            dispatch_task,
-            shutdown: self.shutdown.clone(),
+            outbound,
+            inbound,
+            dispatch,
         }))
     }
 
@@ -920,126 +126,27 @@ impl Transport for HttpClientTransport {
     }
 }
 
-/// HTTP POST request data for one outbound JSON-RPC message.
-struct OutboundPostRequest {
-    /// Headers attached to the request.
-    headers: HeaderMap,
-    /// Access token attached to the request, if OAuth is configured.
-    access_token: Option<String>,
+/// The message stream of one HTTP connection.
+struct HttpTransportStream {
+    /// The messages for the server.
+    outbound: mpsc::UnboundedSender<JSONRPCMessage>,
+    /// The messages from the server, and the local failures of requests.
+    inbound: mpsc::UnboundedReceiver<IncomingMessage>,
+    /// The dispatch loop, which owns every task of the connection.
+    dispatch: JoinHandle<()>,
 }
 
-/// Builds HTTP POST request data for one outbound JSON-RPC message.
-async fn outbound_post_request(
-    ctx: &OutboundContext,
-    message: &JSONRPCMessage,
-) -> Result<OutboundPostRequest> {
-    let mut headers = ctx.static_headers.clone();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    headers.insert(
-        header::ACCEPT,
-        HeaderValue::from_static("application/json, text/event-stream"),
-    );
-    // A modern request mirrors its version, method, and name into headers,
-    // and has no session.
-    if let Some(version) = modern_version(message)
-        && let JSONRPCMessage::Request(request) = message
-    {
-        let header_value = |value: &str| {
-            HeaderValue::from_str(value)
-                .map_err(|_| Error::Protocol(format!("invalid header value `{value}`")))
-        };
-        headers.insert("MCP-Protocol-Version", header_value(version.as_str())?);
-        headers.insert("Mcp-Method", header_value(&request.request.method)?);
-        if let Some(name) = mirrored_name(request) {
-            headers.insert("Mcp-Name", header_value(&encode_header_value(&name))?);
-        }
-        for (name, value) in ctx.catalog.headers(request)? {
-            let name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| Error::Protocol(format!("invalid header name `{name}`")))?;
-            headers.insert(name, header_value(&value)?);
-        }
-        let access_token = attach_bearer(ctx, &mut headers).await?;
-        return Ok(OutboundPostRequest {
-            headers,
-            access_token,
-        });
+impl Drop for HttpTransportStream {
+    fn drop(&mut self) {
+        self.dispatch.abort();
     }
-    let version = match requested_protocol_version(message) {
-        Some(version) => Some(version),
-        None => ctx.protocol_version.lock().await.clone(),
-    };
-    if let Some(version) = version {
-        headers.insert(
-            "MCP-Protocol-Version",
-            HeaderValue::from_str(version.as_str())
-                .map_err(|_| Error::Protocol("invalid protocol version header".into()))?,
-        );
-    }
-
-    if let Some(ref sid) = *ctx.session_id.lock().await {
-        headers.insert(
-            "Mcp-Session-Id",
-            HeaderValue::from_str(sid)
-                .map_err(|_| Error::Transport("Invalid session ID".into()))?,
-        );
-    }
-
-    let access_token = attach_bearer(ctx, &mut headers).await?;
-
-    Ok(OutboundPostRequest {
-        headers,
-        access_token,
-    })
-}
-
-/// Attach a bearer token from the configured OAuth client, returning the token
-/// used.
-async fn attach_bearer(ctx: &OutboundContext, headers: &mut HeaderMap) -> Result<Option<String>> {
-    let Some(oauth_client) = &ctx.oauth_client else {
-        return Ok(None);
-    };
-    let token = oauth_client.get_valid_token().await?;
-    headers.insert(header::AUTHORIZATION, bearer_header(&token)?);
-    Ok(Some(token))
-}
-
-/// Marks caller-supplied static headers as sensitive before attaching them.
-fn sensitive_header_map(mut headers: HeaderMap) -> HeaderMap {
-    for value in headers.values_mut() {
-        value.set_sensitive(true);
-    }
-    headers
-}
-
-/// Sends one outbound JSON-RPC message over HTTP.
-async fn send_http_message(
-    ctx: &OutboundContext,
-    headers: HeaderMap,
-    msg: &JSONRPCMessage,
-) -> reqwest::Result<reqwest::Response> {
-    ctx.client
-        .post(&ctx.endpoint)
-        .headers(headers)
-        .json(msg)
-        .send()
-        .await
 }
 
 impl Stream for HttpTransportStream {
     type Item = Result<IncomingMessage>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.receiver.poll_next_unpin(cx) {
-            Poll::Ready(Some(message)) => Poll::Ready(Some(Ok(IncomingMessage {
-                message,
-                extensions: http::Extensions::new(),
-            }))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
+        self.inbound.poll_next_unpin(cx).map(|next| next.map(Ok))
     }
 }
 
@@ -1051,7 +158,7 @@ impl Sink<JSONRPCMessage> for HttpTransportStream {
     }
 
     fn start_send(self: Pin<&mut Self>, item: JSONRPCMessage) -> Result<()> {
-        self.sender
+        self.outbound
             .unbounded_send(item)
             .map_err(|_| Error::ConnectionClosed)
     }
@@ -1067,18 +174,517 @@ impl Sink<JSONRPCMessage> for HttpTransportStream {
 
 impl TransportStream for HttpTransportStream {}
 
+/// A request whose POST has not finished.
+struct InFlight {
+    /// Closes the POST.
+    post: AbortHandle,
+    /// Whether closing the POST is all that cancels the request: always in
+    /// the modern era, and in the legacy era only before the POST starts.
+    /// The server of a running legacy request needs a notification.
+    abort_cancels: Arc<AtomicBool>,
+}
+
+/// Send each outbound message on its own task, until the stream drops.
+async fn dispatch(
+    connection: Arc<Connection>,
+    mut outbound: mpsc::UnboundedReceiver<JSONRPCMessage>,
+) {
+    let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
+    let mut in_flight = HashMap::<RequestId, InFlight>::new();
+    // Each task returns the request that it finished.
+    let mut tasks = JoinSet::<Option<RequestId>>::new();
+    let events = Arc::clone(&connection);
+    tasks.spawn(async move {
+        run_event_stream(&events).await;
+        None
+    });
+    loop {
+        let message = tokio::select! {
+            message = outbound.next() => message,
+            Some(finished) = tasks.join_next() => {
+                if let Ok(Some(id)) = finished {
+                    in_flight.remove(&id);
+                }
+                continue;
+            }
+        };
+        let Some(message) = message else { return };
+        let connection = Arc::clone(&connection);
+        match &message {
+            JSONRPCMessage::Request(request) => {
+                let id = request.id.clone();
+                let abort_cancels = Arc::new(AtomicBool::new(true));
+                let task = send_request(
+                    connection,
+                    message,
+                    Arc::clone(&slots),
+                    Arc::clone(&abort_cancels),
+                );
+                let done = id.clone();
+                let post = tasks.spawn(async move {
+                    task.await;
+                    Some(done)
+                });
+                in_flight.insert(
+                    id,
+                    InFlight {
+                        post,
+                        abort_cancels,
+                    },
+                );
+                continue;
+            }
+            JSONRPCMessage::Notification(notification) => {
+                if let Some(id) = cancelled_request(notification) {
+                    if let Some(request) = in_flight.remove(&id)
+                        && request.abort_cancels.load(Ordering::Acquire)
+                    {
+                        request.post.abort();
+                        continue;
+                    }
+                    // Only a legacy server knows the notification.
+                    if !connection.session.is_initialized() {
+                        continue;
+                    }
+                }
+            }
+            JSONRPCMessage::Response(_) => {}
+        }
+        tasks.spawn(async move {
+            connection.send(&message).await;
+            None
+        });
+    }
+}
+
+/// Send one request once it has a slot. A subscription needs none, because
+/// its stream stays open.
+async fn send_request(
+    connection: Arc<Connection>,
+    message: JSONRPCMessage,
+    slots: Arc<Semaphore>,
+    abort_cancels: Arc<AtomicBool>,
+) {
+    let _slot = if is_listen(&message) {
+        None
+    } else {
+        slots.acquire().await.ok()
+    };
+    abort_cancels.store(modern_version(&message).is_some(), Ordering::Release);
+    connection.send(&message).await;
+}
+
+/// What the tasks of one connection share.
+pub struct Connection {
+    /// HTTP client used to send requests.
+    pub client: HttpClient,
+    /// HTTP client for subscriptions, which can stay silent for any time.
+    subscription_client: HttpClient,
+    /// Endpoint URL for HTTP transport.
+    pub endpoint: String,
+    /// Headers attached to every HTTP request.
+    pub static_headers: HeaderMap,
+    /// OAuth client for attaching bearer tokens.
+    oauth_client: Option<Arc<OAuth2Client>>,
+    /// The legacy session, empty on a modern connection.
+    pub session: LegacySession,
+    /// The header parameters of the listed tools.
+    catalog: ToolCatalog,
+    /// Channel delivering inbound messages to the connection loop.
+    inbound: mpsc::UnboundedSender<IncomingMessage>,
+}
+
+impl Connection {
+    /// Create the shared state of a connection.
+    fn new(
+        transport: HttpClientTransport,
+        inbound: mpsc::UnboundedSender<IncomingMessage>,
+    ) -> Result<Self> {
+        // No total request timeout: SSE streams and long calls are bounded by
+        // the idle read timeout instead, which keep-alives reset.
+        let builder = || {
+            let builder = HttpClient::builder().connect_timeout(CONNECT_TIMEOUT);
+            if is_loopback_http_url(&transport.endpoint) {
+                builder.no_proxy()
+            } else {
+                builder
+            }
+        };
+        let failed = |error| Error::Transport(format!("Failed to create HTTP client: {error}"));
+        Ok(Self {
+            client: builder()
+                .read_timeout(READ_TIMEOUT)
+                .build()
+                .map_err(failed)?,
+            subscription_client: builder()
+                .tcp_keepalive(SUBSCRIPTION_KEEPALIVE)
+                .build()
+                .map_err(failed)?,
+            endpoint: transport.endpoint,
+            static_headers: transport.static_headers,
+            oauth_client: transport.oauth_client,
+            session: LegacySession::default(),
+            catalog: ToolCatalog::default(),
+            inbound,
+        })
+    }
+
+    /// Deliver one message of the server.
+    pub fn forward(&self, message: JSONRPCMessage) {
+        debug!("HTTP client received {}", message.summary());
+        self.deliver(IncomingMessage {
+            message,
+            extensions: http::Extensions::new(),
+        });
+    }
+
+    /// Fail the request `message` with a local error. A message that expects
+    /// no answer only logs it.
+    fn fail(&self, message: &JSONRPCMessage, error: Error) {
+        warn!("HTTP request to {} failed: {error}", self.endpoint);
+        let JSONRPCMessage::Request(request) = message else {
+            return;
+        };
+        let response = JSONRPCResponse::Error(JSONRPCErrorResponse {
+            jsonrpc: JSONRPC_VERSION.to_owned(),
+            id: Some(request.id.clone()),
+            error: ErrorObject {
+                code: INTERNAL_ERROR,
+                message: error.to_string(),
+                data: None,
+            },
+        });
+        let mut extensions = http::Extensions::new();
+        extensions.insert(error);
+        self.deliver(IncomingMessage {
+            message: JSONRPCMessage::Response(response),
+            extensions,
+        });
+    }
+
+    /// Hand a message to the connection loop.
+    fn deliver(&self, message: IncomingMessage) {
+        if self.inbound.unbounded_send(message).is_err() {
+            debug!("The connection closed before a message arrived");
+        }
+    }
+
+    /// Send one message, and deliver what answers it.
+    async fn send(&self, message: &JSONRPCMessage) {
+        debug!("HTTP client sending {}", message.summary());
+        if let Err(error) = self.exchange(message).await {
+            self.fail(message, error);
+        }
+    }
+
+    /// Send one message, and deliver the messages of its response. An error
+    /// is a local failure of the exchange.
+    ///
+    /// When the server refuses a modern `tools/call` for its headers, the
+    /// client lists the tools again and sends the call once more.
+    async fn exchange(&self, message: &JSONRPCMessage) -> Result<()> {
+        let mut recovered = false;
+        loop {
+            let response = self.post(message).await?;
+            if response.status().is_success() {
+                return self.receive(message, response).await;
+            }
+            let mut refusal = refusal(response).await?;
+            if !recovered
+                && refusal.error.code == HEADER_MISMATCH
+                && is_modern_tool_call(message)
+                && self.refresh_catalog(message).await
+            {
+                recovered = true;
+                continue;
+            }
+            // The POST says which request the server refused, whatever ID the
+            // body has.
+            if let JSONRPCMessage::Request(request) = message {
+                refusal.id = Some(request.id.clone());
+                self.forward(JSONRPCMessage::Response(JSONRPCResponse::Error(refusal)));
+            }
+            return Ok(());
+        }
+    }
+
+    /// Send one message, and once more with a new token after a 401.
+    async fn post(&self, message: &JSONRPCMessage) -> Result<Response> {
+        let (response, token) = self.post_once(message).await?;
+        if response.status() == StatusCode::UNAUTHORIZED
+            && let (Some(oauth), Some(token)) = (&self.oauth_client, token)
+        {
+            match oauth.refresh_access_token_if_current(&token).await {
+                Ok(_) => return Ok(self.post_once(message).await?.0),
+                Err(error) => warn!("The token refresh after an HTTP 401 failed: {error}"),
+            }
+        }
+        Ok(response)
+    }
+
+    /// Send one message, and return the response and the token that it used.
+    async fn post_once(&self, message: &JSONRPCMessage) -> Result<(Response, Option<String>)> {
+        let mut headers = self.headers(message)?;
+        let token = self.attach_bearer(&mut headers).await?;
+        let client = if is_listen(message) {
+            &self.subscription_client
+        } else {
+            &self.client
+        };
+        let response = client
+            .post(&self.endpoint)
+            .headers(headers)
+            .json(message)
+            .send()
+            .await
+            .map_err(|error| Error::Transport(format!("HTTP request failed: {error}")))?;
+        Ok((response, token))
+    }
+
+    /// Return the headers of a POST, without its authorization.
+    fn headers(&self, message: &JSONRPCMessage) -> Result<HeaderMap> {
+        let mut headers = self.static_headers.clone();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        // A modern request mirrors its version, method, and name into
+        // headers, and has no session.
+        if let Some(version) = modern_version(message)
+            && let JSONRPCMessage::Request(request) = message
+        {
+            let mut mirrored = vec![
+                ("MCP-Protocol-Version".to_owned(), version.to_string()),
+                ("Mcp-Method".to_owned(), request.request.method.clone()),
+            ];
+            if let Some(name) = mirrored_name(request) {
+                mirrored.push(("Mcp-Name".to_owned(), encode_header_value(&name)));
+            }
+            mirrored.extend(self.catalog.headers(request)?);
+            for (name, value) in mirrored {
+                let invalid = || Error::Protocol(format!("invalid {name} header `{value}`"));
+                headers.insert(
+                    HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid())?,
+                    HeaderValue::from_str(&value).map_err(|_| invalid())?,
+                );
+            }
+        } else {
+            self.session.add_headers(message, &mut headers)?;
+        }
+        Ok(headers)
+    }
+
+    /// Attach a bearer token from the configured OAuth client, returning the
+    /// token used.
+    pub async fn attach_bearer(&self, headers: &mut HeaderMap) -> Result<Option<String>> {
+        let Some(oauth_client) = &self.oauth_client else {
+            return Ok(None);
+        };
+        let token = oauth_client.get_valid_token().await?;
+        headers.insert(header::AUTHORIZATION, bearer_header(&token)?);
+        Ok(Some(token))
+    }
+
+    /// Deliver the messages of a successful response to `message`.
+    async fn receive(&self, message: &JSONRPCMessage, response: Response) -> Result<()> {
+        let JSONRPCMessage::Request(request) = message else {
+            return Ok(());
+        };
+        if matches!(
+            response.status(),
+            StatusCode::ACCEPTED | StatusCode::NO_CONTENT
+        ) {
+            return Ok(());
+        }
+        let headers = response.headers().clone();
+        let accept = |mut received: JSONRPCMessage| {
+            let answered = match &mut received {
+                JSONRPCMessage::Response(JSONRPCResponse::Error(error)) => {
+                    // An error without an ID answers the request of its POST.
+                    *error.id.get_or_insert_with(|| request.id.clone()) == request.id
+                }
+                JSONRPCMessage::Response(JSONRPCResponse::Result(result)) => {
+                    result.id == request.id
+                }
+                _ => false,
+            };
+            self.catalog.observe(message, &mut received);
+            self.session.observe(message, &received, &headers);
+            self.forward(received);
+            answered
+        };
+        let invalid = |error| Error::Transport(format!("Invalid response from server: {error}"));
+        if !is_event_stream(&response) {
+            accept(response.json().await.map_err(invalid)?);
+            return Ok(());
+        }
+        let mut answered = false;
+        let mut events = Box::pin(response.bytes_stream().eventsource());
+        while let Some(event) = events.next().await {
+            let event = match event {
+                Ok(event) => event,
+                Err(error) if answered => {
+                    debug!("The response stream failed after its response: {error}");
+                    return Ok(());
+                }
+                Err(error) => {
+                    return Err(Error::Transport(format!(
+                        "The response stream failed: {error}"
+                    )));
+                }
+            };
+            self.session.record_event(event.id);
+            if let Ok(received) = serde_json::from_str(&event.data) {
+                answered |= accept(received);
+            }
+        }
+        if answered {
+            Ok(())
+        } else {
+            Err(Error::Transport(
+                "The server closed the response stream without a response".to_owned(),
+            ))
+        }
+    }
+
+    /// List the tools again into the catalog, with the protocol metadata of
+    /// the request `call`. Returns whether every page arrived.
+    async fn refresh_catalog(&self, call: &JSONRPCMessage) -> bool {
+        let JSONRPCMessage::Request(call) = call else {
+            return false;
+        };
+        let mut meta = call
+            .request
+            .params
+            .as_ref()
+            .and_then(|params| params._meta.clone());
+        if let Some(meta) = &mut meta {
+            meta.progress_token = None;
+        }
+        let mut cursor = None;
+        for page in 0..MAX_CATALOG_PAGES {
+            let id = RequestId::String(format!("tmcp-tool-catalog-{page}"));
+            let mut other = Map::new();
+            if let Some(cursor) = cursor.take() {
+                other.insert("cursor".to_owned(), cursor);
+            }
+            let list = JSONRPCMessage::Request(JSONRPCRequest {
+                jsonrpc: JSONRPC_VERSION.to_owned(),
+                id: id.clone(),
+                request: Request {
+                    method: "tools/list".to_owned(),
+                    params: Some(RequestParams {
+                        _meta: meta.clone(),
+                        other,
+                    }),
+                },
+            });
+            let Ok(response) = self.post(&list).await else {
+                return false;
+            };
+            let Some(mut result) = read_result(response, &id).await else {
+                return false;
+            };
+            self.catalog.record(&mut result);
+            match result.remove("nextCursor") {
+                Some(next) if !next.is_null() => cursor = Some(next),
+                _ => return true,
+            }
+        }
+        true
+    }
+}
+
+/// Return the protocol version in the `_meta` of a modern request.
+fn modern_version(message: &JSONRPCMessage) -> Option<&ProtocolVersion> {
+    let JSONRPCMessage::Request(request) = message else {
+        return None;
+    };
+    let params = request.request.params.as_ref()?;
+    params._meta.as_ref()?.protocol_version.as_ref()
+}
+
+/// Return whether `message` opens a subscription.
+fn is_listen(message: &JSONRPCMessage) -> bool {
+    matches!(message, JSONRPCMessage::Request(request)
+        if request.request.method == "subscriptions/listen")
+}
+
+/// Return whether `message` is a modern `tools/call`.
+fn is_modern_tool_call(message: &JSONRPCMessage) -> bool {
+    matches!(message, JSONRPCMessage::Request(request) if request.request.method == "tools/call")
+        && modern_version(message).is_some()
+}
+
+/// Return true if a response is an SSE stream.
+fn is_event_stream(response: &Response) -> bool {
+    response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"))
+}
+
+/// Return the JSON-RPC error with which the server refused a POST.
+///
+/// A refusal that asks for authorization, or that has no such body, is a
+/// local error.
+async fn refusal(response: Response) -> Result<JSONRPCErrorResponse> {
+    let status = response.status();
+    let challenge = bearer_challenge(response.headers());
+    if status == StatusCode::UNAUTHORIZED
+        || (status == StatusCode::FORBIDDEN && challenge.is_some())
+    {
+        return Err(Error::AuthorizationFailed {
+            message: format!("HTTP {status}"),
+            challenge: challenge.map(Box::new),
+        });
+    }
+    match response.json().await {
+        Ok(JSONRPCMessage::Response(JSONRPCResponse::Error(error))) => Ok(error),
+        _ => Err(Error::Transport(format!(
+            "HTTP request failed with status: {status}"
+        ))),
+    }
+}
+
+/// Return the result of the request `id` from its HTTP response, as JSON or
+/// in an SSE stream.
+async fn read_result(response: Response, id: &RequestId) -> Option<Map<String, Value>> {
+    if !response.status().is_success() {
+        return None;
+    }
+    let result_of = |message: JSONRPCMessage| match message {
+        JSONRPCMessage::Response(JSONRPCResponse::Result(response)) if &response.id == id => {
+            Some(Some(response.result.other))
+        }
+        JSONRPCMessage::Response(_) => Some(None),
+        _ => None,
+    };
+    if !is_event_stream(&response) {
+        return response.json().await.ok().and_then(result_of)?;
+    }
+    let mut events = Box::pin(response.bytes_stream().eventsource());
+    while let Some(Ok(event)) = events.next().await {
+        if let Ok(message) = serde_json::from_str(&event.data)
+            && let Some(result) = result_of(message)
+        {
+            return result;
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use futures::SinkExt;
-    use tmcp::schema::{JSONRPCNotification, JSONRPCRequest, Notification, Request, RequestId};
+    use tmcp::schema::{JSONRPCNotification, Notification};
 
     use super::*;
-
-    #[tokio::test]
-    async fn test_http_client_transport_creation() {
-        let transport = HttpClientTransport::new("http://localhost:8080");
-        assert_eq!(transport.endpoint, "http://localhost:8080");
-    }
 
     #[test]
     fn transport_accepts_loopback_and_remote_http_endpoints() {
@@ -1089,87 +695,36 @@ mod tests {
             "https://[::1]/mcp",
             "https://example.com/mcp",
         ] {
-            assert_eq!(HttpClientTransport::new(endpoint).endpoint, endpoint);
+            let transport = HttpClientTransport::new(endpoint);
+            assert_eq!(transport.remote_addr(), endpoint);
         }
     }
 
     #[test]
-    fn test_http_client_transport_static_headers() {
+    fn static_headers_are_redacted_in_debug_output() {
         let mut headers = HeaderMap::new();
-        headers.insert("X-Verber-Auth", HeaderValue::from_static("secret"));
+        headers.insert("X-Team-Auth", HeaderValue::from_static("secret"));
 
         let transport =
             HttpClientTransport::new("http://localhost:8080").with_static_headers(headers);
 
         assert_eq!(
-            transport.static_headers.get("X-Verber-Auth"),
+            transport.static_headers.get("X-Team-Auth"),
             Some(&HeaderValue::from_static("secret"))
         );
-    }
-
-    #[test]
-    fn test_http_client_transport_static_headers_are_debug_redacted() {
-        let mut headers = HeaderMap::new();
-        headers.insert("X-Verber-Auth", HeaderValue::from_static("secret"));
-
-        let transport =
-            HttpClientTransport::new("http://localhost:8080").with_static_headers(headers);
-        let debug = format!("{:?}", transport.static_headers);
-
-        assert!(!debug.contains("secret"));
-    }
-
-    #[test]
-    fn unauthorized_status_forwards_authorization_error_response() {
-        let request = JSONRPCMessage::Request(JSONRPCRequest {
-            jsonrpc: JSONRPC_VERSION.to_string(),
-            id: RequestId::String("request-1".to_string()),
-            request: Request {
-                method: "tools/call".to_string(),
-                params: None,
-            },
-        });
-        let (tx, mut rx) = mpsc::unbounded();
-
-        forward_status_error(&request, StatusCode::UNAUTHORIZED, &tx);
-
-        let response = rx.try_recv().unwrap();
-        let JSONRPCMessage::Response(JSONRPCResponse::Error(error)) = response else {
-            panic!("expected error response");
-        };
-        assert_eq!(error.error.code, AUTHORIZATION_FAILED);
-        assert_eq!(error.id, Some(RequestId::String("request-1".to_string())));
-        assert!(
-            error
-                .error
-                .message
-                .contains("Authorization failed: HTTP 401 Unauthorized")
-        );
+        assert!(!format!("{:?}", transport.static_headers).contains("secret"));
     }
 
     #[tokio::test]
-    async fn test_http_transport_stream() {
-        let (tx1, rx1) = mpsc::unbounded();
-        let (tx2, rx2) = mpsc::unbounded();
-        let shutdown1 = CancellationToken::new();
-        let shutdown2 = CancellationToken::new();
-
-        let mut stream1 = HttpTransportStream {
-            sender: tx1,
-            receiver: rx2,
-            dispatch_task: tokio::spawn(async {}), // Dummy task for testing
-            shutdown: shutdown1,
+    async fn the_stream_carries_messages_both_ways() {
+        let (outbound, mut sent) = mpsc::unbounded();
+        let (received, inbound) = mpsc::unbounded();
+        let mut stream = HttpTransportStream {
+            outbound,
+            inbound,
+            dispatch: tokio::spawn(async {}),
         };
-
-        let mut stream2 = HttpTransportStream {
-            sender: tx2,
-            receiver: rx1,
-            dispatch_task: tokio::spawn(async {}), // Dummy task for testing
-            shutdown: shutdown2,
-        };
-
-        // Test sending a message from stream1 to stream2
-        let msg = JSONRPCMessage::Notification(JSONRPCNotification {
+        let message = JSONRPCMessage::Notification(JSONRPCNotification {
             jsonrpc: "2.0".to_string(),
             notification: Notification {
                 method: "test".to_string(),
@@ -1177,14 +732,21 @@ mod tests {
             },
         });
 
-        stream1.send(msg.clone()).await.unwrap();
+        stream.send(message).await.unwrap();
+        let message = sent.next().await.unwrap();
+        assert!(
+            matches!(&message, JSONRPCMessage::Notification(n) if n.notification.method == "test")
+        );
 
-        let received = stream2.next().await.unwrap().unwrap().message;
-        match (msg, received) {
-            (JSONRPCMessage::Notification(n1), JSONRPCMessage::Notification(n2)) => {
-                assert_eq!(n1.notification.method, n2.notification.method);
-            }
-            _ => panic!("Message type mismatch"),
-        }
+        received
+            .unbounded_send(IncomingMessage {
+                message,
+                extensions: http::Extensions::new(),
+            })
+            .unwrap();
+        let received = stream.next().await.unwrap().unwrap().message;
+        assert!(
+            matches!(received, JSONRPCMessage::Notification(n) if n.notification.method == "test")
+        );
     }
 }

@@ -104,9 +104,17 @@ pub enum Error {
     #[error("Invalid configuration: {0}")]
     InvalidConfiguration(String),
 
-    /// Authorization failed error.
-    #[error("Authorization failed: {0}")]
-    AuthorizationFailed(String),
+    /// The peer, or an authorization server, refused the authorization.
+    ///
+    /// The HTTP client returns it for a 401, and for a 403 with a Bearer
+    /// challenge.
+    #[error("Authorization failed: {message}")]
+    AuthorizationFailed {
+        /// Error message details.
+        message: String,
+        /// The Bearer challenge of the server, when it sent one.
+        challenge: Option<Box<AuthChallenge>>,
+    },
 
     /// Request timed out.
     #[error("Request timed out after {timeout_ms}ms: {request_id}")]
@@ -298,7 +306,27 @@ impl TryFrom<ToolError> for CallToolResult {
     }
 }
 
+/// The Bearer challenge of a `WWW-Authenticate` header, which says what
+/// authorization a refused request needs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuthChallenge {
+    /// The error code, such as `invalid_token` or `insufficient_scope`.
+    pub error: Option<String>,
+    /// The scopes that the request needs.
+    pub scopes: Vec<String>,
+    /// The URL of the protected resource metadata of the server.
+    pub resource_metadata: Option<String>,
+}
+
 impl Error {
+    /// Create an [`Error::AuthorizationFailed`] without a challenge.
+    pub fn authorization_failed(message: impl Into<String>) -> Self {
+        Self::AuthorizationFailed {
+            message: message.into(),
+            challenge: None,
+        }
+    }
+
     /// Create a ToolExecutionFailed error
     pub fn tool_execution_failed(tool: impl Into<String>, message: impl Into<String>) -> Self {
         Self::ToolExecutionFailed {

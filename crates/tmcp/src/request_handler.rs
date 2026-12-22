@@ -27,9 +27,9 @@ use crate::{
     Error, Result,
     jsonrpc::request_params,
     schema::{
-        AUTHORIZATION_FAILED, ClientCapabilities, ClientRequest, ErrorObject, HEADER_MISMATCH,
-        INVALID_PARAMS, Implementation, InputRequiredResult, JSONRPC_VERSION, JSONRPCMessage,
-        JSONRPCNotification, JSONRPCRequest, JSONRPCResponse, LoggingLevel, METHOD_NOT_FOUND,
+        ClientCapabilities, ClientRequest, ErrorObject, HEADER_MISMATCH, INVALID_PARAMS,
+        Implementation, InputRequiredResult, JSONRPC_VERSION, JSONRPCMessage, JSONRPCNotification,
+        JSONRPCRequest, JSONRPCResponse, LoggingLevel, METHOD_NOT_FOUND,
         MISSING_REQUIRED_CLIENT_CAPABILITY, MissingClientCapabilityData, Notification,
         NotificationParams, ProtocolVersion, Request, RequestId, RequestMeta, RequestParams,
         ResultType, ServerRequest, TASKS_EXTENSION, UNSUPPORTED_PROTOCOL_VERSION,
@@ -102,7 +102,7 @@ impl ModernMeta {
 /// Metadata for a pending request.
 struct PendingRequest {
     /// Channel to send the response back to the caller.
-    response_tx: oneshot::Sender<JSONRPCResponse>,
+    response_tx: oneshot::Sender<Result<JSONRPCResponse>>,
 }
 
 /// A typed response future for an outbound JSON-RPC request.
@@ -149,7 +149,7 @@ impl OutboundRequest {
         handler: &RequestHandler,
         timeout_ms: u64,
         cancel: Option<CancelSender>,
-    ) -> (Self, oneshot::Receiver<JSONRPCResponse>) {
+    ) -> (Self, oneshot::Receiver<Result<JSONRPCResponse>>) {
         let id = handler.next_request_id();
         let (response_tx, response_rx) = oneshot::channel();
         handler
@@ -217,16 +217,18 @@ impl OutboundRequest {
     /// Wait for the response until the deadline.
     async fn response(
         mut self,
-        response_rx: oneshot::Receiver<JSONRPCResponse>,
+        response_rx: oneshot::Receiver<Result<JSONRPCResponse>>,
     ) -> Result<JSONRPCResponse> {
         let received = self.before_deadline(response_rx).await?;
         self.cancel = None;
-        received.map_err(|_recv_error| {
-            if self.handler.inner.shutting_down.load(Ordering::Acquire) {
-                Error::ConnectionClosed
-            } else {
-                Error::Protocol("Response channel closed unexpectedly".to_string())
-            }
+        received.unwrap_or_else(|_recv_error| {
+            Err(
+                if self.handler.inner.shutting_down.load(Ordering::Acquire) {
+                    Error::ConnectionClosed
+                } else {
+                    Error::Protocol("Response channel closed unexpectedly".to_string())
+                },
+            )
         })
     }
 }
@@ -702,7 +704,16 @@ impl RequestHandler {
             self.inner.pending_requests.len()
         );
 
-        self.dispatch_response(&id, response);
+        self.settle(&id, Ok(response));
+    }
+
+    /// Fail the request that `response` answers with a local error of the
+    /// transport.
+    pub(crate) fn handle_failure(&self, response: &JSONRPCResponse, error: Error) {
+        match Self::response_id(response) {
+            Some(id) => self.settle(&id, Err(error)),
+            None => tracing::warn!("The transport failed no known request: {error}"),
+        }
     }
 
     /// Extract the request ID key from a JSON-RPC response.
@@ -713,10 +724,10 @@ impl RequestHandler {
         }
     }
 
-    /// Route a response to the pending request receiver, if present.
-    fn dispatch_response(&self, id: &RequestId, response: JSONRPCResponse) {
+    /// Route an outcome to the pending request receiver, if present.
+    fn settle(&self, id: &RequestId, outcome: Result<JSONRPCResponse>) {
         if let Some((_, pending)) = self.inner.pending_requests.remove(id) {
-            if pending.response_tx.send(response).is_err() {
+            if pending.response_tx.send(outcome).is_err() {
                 tracing::debug!("Response receiver dropped for request {}", id);
             }
         } else {
@@ -764,7 +775,6 @@ pub fn error_from_response(method: &str, error: ErrorObject) -> Error {
                 .unwrap_or_default(),
         )),
         HEADER_MISMATCH => Error::HeaderMismatch(error.message),
-        AUTHORIZATION_FAILED => Error::AuthorizationFailed(error.message),
         _ => Error::Protocol(format!("JSON-RPC error {}: {}", error.code, error.message)),
     }
 }
@@ -813,6 +823,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        AuthChallenge,
         schema::{ErrorObject, JSONRPCErrorResponse, JSONRPCResult, JSONRPCResultResponse},
         transport::{StreamTransport, Transport},
     };
@@ -980,26 +991,57 @@ mod tests {
     }
 
     #[test]
-    fn authorization_error_response_decodes_to_authorization_failed() {
+    fn a_peer_cannot_make_an_authorization_failure() {
         let response = JSONRPCResponse::Error(JSONRPCErrorResponse {
             jsonrpc: JSONRPC_VERSION.to_string(),
             id: Some(RequestId::String("1".to_string())),
             error: ErrorObject {
-                code: AUTHORIZATION_FAILED,
-                message: "Authorization failed: HTTP 401 Unauthorized".to_string(),
+                code: -32010,
+                message: "a server-defined error".to_string(),
                 data: None,
             },
         });
 
         let error =
             RequestHandler::decode_response::<serde_json::Value>("tools/call", false, response)
-                .expect_err("authorization error");
+                .expect_err("a JSON-RPC error");
 
-        assert!(matches!(error, Error::AuthorizationFailed(_)));
+        assert!(matches!(error, Error::Protocol(_)), "got {error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_transport_failure_reaches_the_caller_unchanged() {
+        let (handler, _peer) = handler_over(64 * 1024);
+        let (id, pending) = handler
+            .request_raw_pending(large_request(), None, None)
+            .await
+            .expect("the request is sent");
+        let challenge = AuthChallenge {
+            error: Some("insufficient_scope".to_owned()),
+            scopes: vec!["files:write".to_owned()],
+            resource_metadata: None,
+        };
+
+        handler.handle_failure(
+            &JSONRPCResponse::Error(JSONRPCErrorResponse {
+                jsonrpc: JSONRPC_VERSION.to_string(),
+                id: Some(id),
+                error: ErrorObject {
+                    code: -32603,
+                    message: "synthetic".to_string(),
+                    data: None,
+                },
+            }),
+            Error::AuthorizationFailed {
+                message: "HTTP 403 Forbidden".to_owned(),
+                challenge: Some(Box::new(challenge.clone())),
+            },
+        );
+
+        let error = pending.await.expect_err("the transport failed the request");
         assert!(
-            error
-                .to_string()
-                .contains("Authorization failed: HTTP 401 Unauthorized")
+            matches!(&error, Error::AuthorizationFailed { challenge: Some(got), .. } if **got == challenge),
+            "got {error:?}"
         );
     }
 
