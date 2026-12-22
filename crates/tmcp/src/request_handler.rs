@@ -727,7 +727,7 @@ pub fn error_from_response(method: &str, error: ErrorObject) -> Error {
                 .unwrap_or_default(),
         )),
         HEADER_MISMATCH => Error::HeaderMismatch(error.message),
-        _ => Error::Protocol(format!("JSON-RPC error {}: {}", error.code, error.message)),
+        _ => Error::Response(Box::new(error)),
     }
 }
 
@@ -776,7 +776,8 @@ mod tests {
     use super::*;
     use crate::{
         AuthChallenge,
-        schema::{ErrorObject, JSONRPCErrorResponse, JSONRPCResult, JSONRPCResultResponse},
+        jsonrpc::error_object,
+        schema::{Era, ErrorObject, JSONRPCErrorResponse, JSONRPCResult, JSONRPCResultResponse},
         transport::{StreamTransport, Transport},
     };
 
@@ -965,7 +966,25 @@ mod tests {
             RequestHandler::decode_response::<serde_json::Value>("tools/call", false, response)
                 .expect_err("a JSON-RPC error");
 
-        assert!(matches!(error, Error::Protocol(_)), "got {error:?}");
+        assert!(matches!(error, Error::Response(_)), "got {error:?}");
+    }
+
+    #[test]
+    fn an_application_error_keeps_its_code_and_data() {
+        let busy = ErrorObject {
+            code: -32050,
+            message: "busy".to_owned(),
+            data: Some(serde_json::json!({"retryMs": 5})),
+        };
+        for era in [Era::Legacy, Era::Modern] {
+            let error = error_from_response("x/run", busy.clone());
+            assert_eq!(error.to_string(), "JSON-RPC error -32050: busy");
+            let relayed = error_object(era, &error);
+            assert_eq!(
+                serde_json::to_value(relayed).unwrap(),
+                serde_json::to_value(&busy).unwrap()
+            );
+        }
     }
 
     #[tokio::test]

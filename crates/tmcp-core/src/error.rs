@@ -3,7 +3,9 @@ use std::{io, result::Result as StdResult};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::schema::{CallToolResult, ClientCapabilities, InputRequiredResult, MalformedMessage};
+use crate::schema::{
+    CallToolResult, ClientCapabilities, ErrorObject, InputRequiredResult, MalformedMessage,
+};
 
 #[derive(Error, Debug, Clone)]
 /// Error type for MCP operations.
@@ -46,6 +48,14 @@ pub enum Error {
     /// Internal error.
     #[error("Internal error: {0}")]
     InternalError(String),
+
+    /// A JSON-RPC error without a variant of its own, such as an error code of
+    /// the application.
+    ///
+    /// A request that the peer answers with such an error fails with it, and
+    /// a handler returns it to answer with a code and data of its own.
+    #[error("JSON-RPC error {}: {}", .0.code, .0.message)]
+    Response(Box<ErrorObject>),
 
     /// The connection to the peer is closed or was lost.
     #[error("Connection closed")]
