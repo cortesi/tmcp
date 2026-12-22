@@ -75,6 +75,10 @@ struct JwksDocument {
 /// Timeout of one JWKS fetch.
 const JWKS_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long expired keys stay in use while the endpoint fails, so that the end
+/// of a withdrawn key does not depend on the endpoint.
+const JWKS_STALE_LIMIT: Duration = Duration::from_secs(60 * 60);
+
 /// How long a failed fetch keeps the validator from the next one.
 const JWKS_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -135,7 +139,7 @@ impl JwtValidator {
     }
 
     /// Override the JWKS cache TTL. While the endpoint fails, the validator
-    /// goes on with the keys that it has.
+    /// goes on with the keys that it has for one more hour.
     pub fn with_cache_ttl(mut self, cache_ttl: Duration) -> Self {
         self.cache_ttl = cache_ttl;
         self
@@ -167,7 +171,13 @@ impl JwtValidator {
         if let Some(jwk_set) = self.fresh_jwk_set().await {
             return Ok(jwk_set);
         }
-        let expired = self.cache.lock().await.keys.clone();
+        let expired = self
+            .cache
+            .lock()
+            .await
+            .keys
+            .clone()
+            .filter(|(at, _)| at.elapsed() < self.cache_ttl.saturating_add(JWKS_STALE_LIMIT));
         let _refresh_guard = match &expired {
             // One request refreshes the keys, and the others do not wait.
             Some((_, jwk_set)) => match self.refresh_lock.try_lock() {
@@ -457,7 +467,10 @@ mod tests {
         jwk::{Jwk, KeyAlgorithm},
     };
     use serde_json::json;
-    use tokio::{net::TcpListener, time::timeout};
+    use tokio::{
+        net::TcpListener,
+        time::{self, timeout},
+    };
 
     use super::*;
 
@@ -801,6 +814,26 @@ mod tests {
             }
             assert_eq!(requests.load(Ordering::SeqCst), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn a_long_failure_of_the_endpoint_ends_the_use_of_the_known_keys() {
+        let (key, set) = signing_key("kid-1");
+        let document = serde_json::to_value(&set).unwrap();
+        let (validator, _) = jwks_server(move |fetch| match fetch {
+            0 => Ok(Json(document.clone())),
+            _ => Err(StatusCode::BAD_GATEWAY),
+        })
+        .await;
+        let token = valid_token(&key, "kid-1");
+        validator.validate(&token).await.unwrap();
+
+        time::pause();
+        time::advance(DEFAULT_JWKS_CACHE_TTL + JWKS_STALE_LIMIT - Duration::from_secs(1)).await;
+        validator.validate(&token).await.unwrap();
+        time::advance(Duration::from_secs(1)).await;
+        let error = validator.validate(&token).await.unwrap_err();
+        assert!(matches!(error, AuthError::Unavailable(_)), "{error:?}");
     }
 
     #[tokio::test(start_paused = true)]
