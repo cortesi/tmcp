@@ -217,7 +217,7 @@ impl AuthorizationDiscoveryClient {
             }
         }
 
-        Err(Error::AuthorizationFailed(format!(
+        Err(Error::authorization_failed(format!(
             "Protected resource metadata discovery failed: {}",
             format_errors(&errors)
         )))
@@ -235,7 +235,7 @@ impl AuthorizationDiscoveryClient {
             .await?;
 
         if discovery.metadata.authorization_servers.is_empty() {
-            return Err(Error::AuthorizationFailed(
+            return Err(Error::authorization_failed(
                 "Protected resource metadata missing authorization_servers".to_string(),
             ));
         }
@@ -276,7 +276,7 @@ impl AuthorizationDiscoveryClient {
             }
         }
 
-        Err(Error::AuthorizationFailed(format!(
+        Err(Error::authorization_failed(format!(
             "Authorization server metadata discovery failed: {}",
             format_errors(&errors)
         )))
@@ -374,7 +374,7 @@ async fn fetch_json<T: DeserializeOwned>(client: &Client, url: &Url) -> Result<T
 
     let status = response.status();
     if !status.is_success() {
-        return Err(Error::AuthorizationFailed(format!(
+        return Err(Error::authorization_failed(format!(
             "Metadata request failed with status: {status}",
         )));
     }
@@ -385,7 +385,7 @@ async fn fetch_json<T: DeserializeOwned>(client: &Client, url: &Url) -> Result<T
         .content_length()
         .is_some_and(|length| length > MAX_METADATA_RESPONSE_BYTES as u64)
     {
-        return Err(Error::AuthorizationFailed(
+        return Err(Error::authorization_failed(
             "Metadata response is too large".to_string(),
         ));
     }
@@ -397,7 +397,7 @@ async fn fetch_json<T: DeserializeOwned>(client: &Client, url: &Url) -> Result<T
         .map_err(|e| Error::Transport(format!("Failed to read metadata response: {e}")))?
     {
         if body.len() + chunk.len() > MAX_METADATA_RESPONSE_BYTES {
-            return Err(Error::AuthorizationFailed(
+            return Err(Error::authorization_failed(
                 "Metadata response is too large".to_string(),
             ));
         }
@@ -414,14 +414,14 @@ fn ensure_json_content_type(headers: &HeaderMap) -> Result<(), Error> {
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| {
-            Error::AuthorizationFailed("Metadata response missing Content-Type".to_string())
+            Error::authorization_failed("Metadata response missing Content-Type".to_string())
         })?;
 
     if !content_type
         .to_ascii_lowercase()
         .starts_with("application/json")
     {
-        return Err(Error::AuthorizationFailed(
+        return Err(Error::authorization_failed(
             "Metadata response must be application/json".to_string(),
         ));
     }
@@ -435,19 +435,19 @@ fn validate_protected_resource_metadata(
     metadata: &ProtectedResourceMetadata,
 ) -> Result<(), Error> {
     if metadata.authorization_servers.is_empty() {
-        return Err(Error::AuthorizationFailed(
+        return Err(Error::authorization_failed(
             "Protected resource metadata missing authorization_servers".to_string(),
         ));
     }
 
     let metadata_resource = Url::parse(&metadata.resource).map_err(|e| {
-        Error::AuthorizationFailed(format!(
+        Error::authorization_failed(format!(
             "Protected resource metadata has invalid resource URL: {e}",
         ))
     })?;
 
     if !urls_match(resource_url, &metadata_resource) {
-        return Err(Error::AuthorizationFailed(
+        return Err(Error::authorization_failed(
             "Protected resource metadata resource mismatch".to_string(),
         ));
     }
@@ -461,17 +461,17 @@ fn validate_authorization_server_metadata(
     metadata: &AuthorizationServerMetadata,
 ) -> Result<(), Error> {
     let issuer = metadata.issuer.as_ref().ok_or_else(|| {
-        Error::AuthorizationFailed("Authorization server metadata missing issuer".to_string())
+        Error::authorization_failed("Authorization server metadata missing issuer".to_string())
     })?;
 
     let issuer_value = Url::parse(issuer).map_err(|e| {
-        Error::AuthorizationFailed(format!(
+        Error::authorization_failed(format!(
             "Authorization server metadata has invalid issuer: {e}",
         ))
     })?;
 
     if !urls_match(issuer_url, &issuer_value) {
-        return Err(Error::AuthorizationFailed(
+        return Err(Error::authorization_failed(
             "Authorization server metadata issuer mismatch".to_string(),
         ));
     }
@@ -485,32 +485,32 @@ fn validate_client_id_metadata_document(
     metadata: &ClientMetadata,
 ) -> Result<(), Error> {
     let redirect_uris = metadata.redirect_uris.as_ref().ok_or_else(|| {
-        Error::AuthorizationFailed("Client metadata document missing redirect_uris".to_string())
+        Error::authorization_failed("Client metadata document missing redirect_uris".to_string())
     })?;
 
     if redirect_uris.is_empty() {
-        return Err(Error::AuthorizationFailed(
+        return Err(Error::authorization_failed(
             "Client metadata document redirect_uris is empty".to_string(),
         ));
     }
 
     for redirect_uri in redirect_uris {
         parse_http_url(redirect_uri, "redirect URI").map_err(|e| {
-            Error::AuthorizationFailed(format!(
+            Error::authorization_failed(format!(
                 "Client metadata document has invalid redirect URI: {e}",
             ))
         })?;
     }
 
     if metadata_url.scheme() != "https" {
-        return Err(Error::AuthorizationFailed(
+        return Err(Error::authorization_failed(
             "Client metadata document must be served over HTTPS".to_string(),
         ));
     }
 
     // The document names itself: its client ID is its URL, exactly.
     if metadata.client_id.as_deref() != Some(metadata_url.as_str()) {
-        return Err(Error::AuthorizationFailed(format!(
+        return Err(Error::authorization_failed(format!(
             "Client metadata document client_id {:?} does not equal its URL `{metadata_url}`",
             metadata.client_id
         )));

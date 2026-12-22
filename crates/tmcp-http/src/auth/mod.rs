@@ -259,6 +259,8 @@
 //! - OpenID Connect Discovery
 //! - Model Context Protocol Authorization Specification
 
+/// The Bearer challenge of a refused request.
+pub(crate) mod challenge;
 /// OAuth 2.0 discovery helpers.
 mod discovery;
 /// OAuth 2.0 Dynamic Client Registration support.

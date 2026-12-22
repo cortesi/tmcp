@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 use tmcp::schema::{HeaderParam, JSONRPCMessage, JSONRPCRequest, JSONRPCResponse, Tool};
 use tracing::warn;
 
-use super::modern::encode_header_value;
+use super::headers::encode_header_value;
 
 /// The header parameters of the tools that the client has listed.
 #[derive(Default)]

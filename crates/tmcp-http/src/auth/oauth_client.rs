@@ -488,7 +488,7 @@ impl OAuth2Client {
             .ct_eq(flow.csrf_token.secret().as_bytes())
             .into();
         if !state_matches {
-            return Err(Error::AuthorizationFailed("CSRF token mismatch".into()));
+            return Err(Error::authorization_failed("CSRF token mismatch"));
         }
         check_issuer(&flow, iss.as_deref())?;
         let _lifecycle_guard = self.lifecycle_lock.lock().await;
@@ -511,19 +511,19 @@ impl OAuth2Client {
                 // Try to extract OAuth error details from the response
                 if let oauth2::RequestTokenError::ServerResponse(resp) = &e {
                     if let Some(error_description) = resp.error_description() {
-                        return Error::AuthorizationFailed(format!(
+                        return Error::authorization_failed(format!(
                             "OAuth error ({}): {}",
                             resp.error(),
                             error_description
                         ));
                     } else {
-                        return Error::AuthorizationFailed(format!(
+                        return Error::authorization_failed(format!(
                             "OAuth error: {}",
                             resp.error()
                         ));
                     }
                 }
-                Error::AuthorizationFailed(format!("Token exchange failed: {e}"))
+                Error::authorization_failed(format!("Token exchange failed: {e}"))
             })?;
 
         let expires_in = token_result.expires_in();
@@ -581,7 +581,7 @@ impl OAuth2Client {
             self.install_token_locked(token).await;
             Ok(access_token)
         } else {
-            Err(Error::AuthorizationFailed(
+            Err(Error::authorization_failed(
                 "No valid token available".to_string(),
             ))
         }
@@ -595,7 +595,7 @@ impl OAuth2Client {
     ) -> Result<String, Error> {
         let _lifecycle_guard = self.lifecycle_lock.lock().await;
         let token = self.token.read().await.clone().ok_or_else(|| {
-            Error::AuthorizationFailed("No token available for refresh".to_string())
+            Error::authorization_failed("No token available for refresh".to_string())
         })?;
 
         if token.access_token != current_access_token {
@@ -613,7 +613,7 @@ impl OAuth2Client {
 
         let refresh_token = token
             .refresh_token
-            .ok_or_else(|| Error::AuthorizationFailed("No refresh token available".to_string()))?;
+            .ok_or_else(|| Error::authorization_failed("No refresh token available".to_string()))?;
         let token = self.request_refreshed_token(&refresh_token).await?;
         let access_token = token.access_token.clone();
         self.install_token_locked(token).await;
@@ -635,7 +635,7 @@ impl OAuth2Client {
             .await
             .as_ref()
             .and_then(|token| token.refresh_token.clone())
-            .ok_or_else(|| Error::AuthorizationFailed("No refresh token available".to_string()))?;
+            .ok_or_else(|| Error::authorization_failed("No refresh token available".to_string()))?;
         let token = self.request_refreshed_token(&refresh_token).await?;
         self.install_token_locked(token.clone()).await;
         Ok(token)
@@ -658,7 +658,7 @@ impl OAuth2Client {
         let guard = store.lock().await?;
         let Some(stored) = store.load().await? else {
             *self.token.write().await = None;
-            return Err(Error::AuthorizationFailed(
+            return Err(Error::authorization_failed(
                 "Stored OAuth credential no longer exists".to_string(),
             ));
         };
@@ -692,7 +692,7 @@ impl OAuth2Client {
     ) -> Result<OAuth2Token, Error> {
         let refresh_token =
             baseline.token.refresh_token.clone().ok_or_else(|| {
-                Error::AuthorizationFailed("No refresh token available".to_string())
+                Error::authorization_failed("No refresh token available".to_string())
             })?;
         let new_token = self.request_refreshed_token(&refresh_token).await?;
         self.install_token_locked(new_token.clone()).await;
@@ -727,12 +727,12 @@ impl OAuth2Client {
         )
         .await
         .map_err(|_elapsed| {
-            Error::AuthorizationFailed(format!(
+            Error::authorization_failed(format!(
                 "Token refresh timed out after {:?}",
                 self.refresh_timeout
             ))
         })?
-        .map_err(|e| Error::AuthorizationFailed(format!("Token refresh failed: {e}")))?;
+        .map_err(|e| Error::authorization_failed(format!("Token refresh failed: {e}")))?;
 
         let expires_in = token_result.expires_in();
         let oauth_token = OAuth2Token {
@@ -767,7 +767,7 @@ impl OAuth2Client {
     fn check_token_issuer(&self, token: &OAuth2Token) -> Result<(), Error> {
         match (&token.issuer, &self.config.issuer) {
             (Some(token_issuer), Some(issuer)) if token_issuer != issuer => {
-                Err(Error::AuthorizationFailed(format!(
+                Err(Error::authorization_failed(format!(
                     "the credential belongs to issuer `{token_issuer}`, not `{issuer}`: \
                      register with the new authorization server"
                 )))
@@ -806,14 +806,14 @@ impl OAuth2Client {
 fn check_issuer(flow: &AuthorizationFlow, iss: Option<&str>) -> Result<(), Error> {
     match (iss, flow.issuer.as_deref()) {
         (Some(iss), Some(issuer)) if iss == issuer => Ok(()),
-        (Some(iss), Some(issuer)) => Err(Error::AuthorizationFailed(format!(
+        (Some(iss), Some(issuer)) => Err(Error::authorization_failed(format!(
             "the authorization response comes from issuer `{iss}`, not `{issuer}`"
         ))),
-        (Some(iss), None) => Err(Error::AuthorizationFailed(format!(
+        (Some(iss), None) => Err(Error::authorization_failed(format!(
             "the authorization response names issuer `{iss}`, but the flow recorded none: \
              set OAuth2Config::issuer from the authorization server metadata"
         ))),
-        (None, _) if flow.iss_parameter_supported => Err(Error::AuthorizationFailed(
+        (None, _) if flow.iss_parameter_supported => Err(Error::authorization_failed(
             "the authorization response has no `iss`, which its authorization server promises"
                 .to_owned(),
         )),
@@ -853,13 +853,13 @@ const MAX_CALLBACK_REQUEST_LEN: usize = 8 * 1024;
 fn parse_callback_query(query: Option<&str>) -> Result<AuthorizationCallback, Error> {
     let query = query.unwrap_or_default();
     if query.is_empty() {
-        return Err(Error::AuthorizationFailed(
+        return Err(Error::authorization_failed(
             "Missing callback query".to_string(),
         ));
     }
 
     if query.len() > MAX_CALLBACK_QUERY_LEN {
-        return Err(Error::AuthorizationFailed(
+        return Err(Error::authorization_failed(
             "Callback query is too large".to_string(),
         ));
     }
@@ -886,12 +886,12 @@ fn parse_callback_query(query: Option<&str>) -> Result<AuthorizationCallback, Er
             Some(description) => format!("OAuth error ({error}): {description}"),
             None => format!("OAuth error: {error}"),
         };
-        return Err(Error::AuthorizationFailed(message));
+        return Err(Error::authorization_failed(message));
     }
 
     let code =
-        code.ok_or_else(|| Error::AuthorizationFailed("Missing authorization code".to_string()))?;
-    let state = state.ok_or_else(|| Error::AuthorizationFailed("Missing state".to_string()))?;
+        code.ok_or_else(|| Error::authorization_failed("Missing authorization code".to_string()))?;
+    let state = state.ok_or_else(|| Error::authorization_failed("Missing state".to_string()))?;
 
     Ok(AuthorizationCallback { code, state, iss })
 }
@@ -910,15 +910,15 @@ fn parse_request_line(line: &str) -> Result<&str, Error> {
     let mut parts = line.split_whitespace();
     let method = parts
         .next()
-        .ok_or_else(|| Error::AuthorizationFailed("Missing HTTP method".to_string()))?;
+        .ok_or_else(|| Error::authorization_failed("Missing HTTP method".to_string()))?;
     if method != "GET" {
-        return Err(Error::AuthorizationFailed(
+        return Err(Error::authorization_failed(
             "Invalid callback method".to_string(),
         ));
     }
     let target = parts
         .next()
-        .ok_or_else(|| Error::AuthorizationFailed("Missing callback target".to_string()))?;
+        .ok_or_else(|| Error::authorization_failed("Missing callback target".to_string()))?;
     Ok(target)
 }
 
@@ -936,7 +936,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<String, Error> {
         }
         buffer.extend_from_slice(&scratch[..bytes_read]);
         if buffer.len() > MAX_CALLBACK_REQUEST_LEN {
-            return Err(Error::AuthorizationFailed(
+            return Err(Error::authorization_failed(
                 "Callback request is too large".to_string(),
             ));
         }
@@ -946,13 +946,13 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<String, Error> {
     }
 
     if buffer.is_empty() {
-        return Err(Error::AuthorizationFailed(
+        return Err(Error::authorization_failed(
             "Callback request is empty".to_string(),
         ));
     }
 
     let request = str::from_utf8(&buffer).map_err(|_| {
-        Error::AuthorizationFailed("Callback request is not valid UTF-8".to_string())
+        Error::authorization_failed("Callback request is not valid UTF-8".to_string())
     })?;
 
     Ok(request.to_string())
@@ -1040,7 +1040,7 @@ impl OAuth2CallbackServer {
             let request_line = request
                 .lines()
                 .next()
-                .ok_or_else(|| Error::AuthorizationFailed("Missing request line".to_string()))?;
+                .ok_or_else(|| Error::authorization_failed("Missing request line".to_string()))?;
             let target = parse_request_line(request_line)?;
             let (path, query) = split_target(target);
 

@@ -158,10 +158,10 @@ pub use subscriptions::Subscription;
 pub use subscriptions::{SubscriptionSink, notification_message};
 pub use tasks::{TaskHandle, TaskStore};
 pub use tmcp_core::{
-    Arguments, Error, McpApi, McpApiOptions, McpApiRefreshSnapshot, McpApiRefreshState,
-    McpApiRenderOptions, RequestStateCodec, Result, StateBinding, TOOL_ERROR_INTERNAL,
-    TOOL_ERROR_INVALID_INPUT, TOOL_ERROR_NOT_FOUND, TOOL_ERROR_TIMEOUT, ToolError, ToolResponse,
-    ToolResult, render_mcp_api, schema,
+    Arguments, AuthChallenge, Error, McpApi, McpApiOptions, McpApiRefreshSnapshot,
+    McpApiRefreshState, McpApiRenderOptions, RequestStateCodec, Result, StateBinding,
+    TOOL_ERROR_INTERNAL, TOOL_ERROR_INVALID_INPUT, TOOL_ERROR_NOT_FOUND, TOOL_ERROR_TIMEOUT,
+    ToolError, ToolResponse, ToolResult, render_mcp_api, schema,
 };
 pub use tmcp_macros::{
     Group, ToolResponse, delegate_server_handler, group, mcp_server, tool, tool_group, tool_params,

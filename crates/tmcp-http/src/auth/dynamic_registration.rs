@@ -267,7 +267,7 @@ impl DynamicRegistrationClient {
                 // An OpenID Connect server checks the redirect URIs against
                 // the application type.
                 Ok(error) if error.error == "invalid_redirect_uri" => {
-                    Err(Error::AuthorizationFailed(format!(
+                    Err(Error::authorization_failed(format!(
                         "Registration refused the redirect URIs {:?} for application_type \
                          `{}`: {}",
                         metadata.redirect_uris.unwrap_or_default(),
@@ -275,12 +275,12 @@ impl DynamicRegistrationClient {
                         error.error_description.unwrap_or_default()
                     )))
                 }
-                Ok(error) => Err(Error::AuthorizationFailed(format!(
+                Ok(error) => Err(Error::authorization_failed(format!(
                     "Registration failed: {} - {}",
                     error.error,
                     error.error_description.unwrap_or_default()
                 ))),
-                Err(_) => Err(Error::AuthorizationFailed(format!(
+                Err(_) => Err(Error::authorization_failed(format!(
                     "Registration failed with status: {status}"
                 ))),
             }
