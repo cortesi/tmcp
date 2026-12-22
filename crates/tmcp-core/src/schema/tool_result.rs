@@ -243,7 +243,8 @@ impl CallToolResult {
         self
     }
 
-    /// Serialize data to JSON and append it as a text content item.
+    /// Serialize data to JSON and append it as a text content item. A result
+    /// of [`Self::structured`] has this item already.
     pub fn with_json_text(self, data: impl Serialize) -> Result<Self, serde_json::Error> {
         let text = serde_json::to_string(&data)?;
         Ok(self.with_text_content(text))
