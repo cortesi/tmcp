@@ -1096,34 +1096,40 @@ fn simplify_schema_value(value: &mut Value) {
     }
 }
 
-/// Collapse `anyOf` nullability into a nullable type when possible.
+/// Collapse `anyOf: [T, null]` into `T` with a nullable `type`.
+///
+/// Only a `T` that its `type` and the keywords of that type describe
+/// collapses. An enum, a `$ref`, or a combination of schemas also constrains
+/// null, so its `anyOf` stays.
 fn simplify_nullable_anyof(map: &serde_json::Map<String, Value>) -> Option<Value> {
     let any_of = map.get("anyOf")?.as_array()?;
-    if any_of.len() != 2 {
-        return None;
-    }
-
-    let (_null_idx, other_idx) = if is_null_schema(&any_of[0]) {
-        (0, 1)
-    } else if is_null_schema(&any_of[1]) {
-        (1, 0)
-    } else {
-        return None;
+    let other = match any_of.as_slice() {
+        [null, other] | [other, null] if is_null_schema(null) => other.as_object()?,
+        _ => return None,
     };
+    if ["enum", "const", "$ref", "oneOf", "anyOf", "allOf", "not"]
+        .iter()
+        .any(|keyword| other.contains_key(*keyword))
+    {
+        return None;
+    }
 
-    let mut replacement = any_of[other_idx].clone();
-    if let Value::Object(obj) = &mut replacement {
-        for key in ["description", "title", "default", "examples"] {
-            if let Some(value) = map.get(key) {
-                obj.entry(key.to_string()).or_insert_with(|| value.clone());
-            }
-        }
+    let mut types = match other.get("type")? {
+        Value::Array(types) => types.clone(),
+        single => vec![single.clone()],
+    };
+    let null = Value::from("null");
+    if !types.contains(&null) {
+        types.push(null);
     }
-    add_null_type(&mut replacement);
-    if let Value::Object(obj) = &mut replacement {
-        obj.remove("anyOf");
+    let mut replacement = other.clone();
+    replacement.insert("type".to_owned(), Value::Array(types));
+    for (key, value) in map.iter().filter(|(key, _)| *key != "anyOf") {
+        replacement
+            .entry(key.clone())
+            .or_insert_with(|| value.clone());
     }
-    Some(replacement)
+    Some(Value::Object(replacement))
 }
 
 /// Collapse `oneOf` const enums into a plain `enum`.
@@ -1223,54 +1229,9 @@ fn is_const_variant(value: &Value) -> bool {
     })
 }
 
-/// Check whether a schema entry represents null.
+/// Check whether a schema entry accepts only null.
 fn is_null_schema(value: &Value) -> bool {
-    match value {
-        Value::Object(obj) => {
-            if let Some(Value::String(ty)) = obj.get("type") {
-                ty == "null"
-            } else if let Some(Value::Array(types)) = obj.get("type") {
-                types
-                    .iter()
-                    .any(|t| matches!(t, Value::String(s) if s == "null"))
-            } else if let Some(Value::Null) = obj.get("const") {
-                true
-            } else if let Some(Value::Array(values)) = obj.get("enum") {
-                values.iter().any(|v| v.is_null())
-            } else {
-                false
-            }
-        }
-        _ => false,
-    }
-}
-
-/// Add nullability to a schema by widening the `type` field.
-fn add_null_type(value: &mut Value) {
-    let Value::Object(obj) = value else {
-        return;
-    };
-    if let Some(ty) = obj.get_mut("type") {
-        match ty {
-            Value::String(s) if s != "null" => {
-                let current = mem::take(s);
-                *ty = Value::Array(vec![Value::String(current), Value::String("null".into())]);
-            }
-            Value::Array(arr)
-                if !arr
-                    .iter()
-                    .any(|v| matches!(v, Value::String(s) if s == "null")) =>
-            {
-                arr.push(Value::String("null".into()));
-            }
-            _ => {}
-        }
-    } else {
-        obj.insert(
-            "type".to_string(),
-            Value::Array(vec![Value::String("null".into())]),
-        );
-    }
+    value.get("type").is_some_and(|ty| ty == "null")
 }
 
 /// Ensure the root schema for tool inputs is an object schema.
@@ -2055,6 +2016,67 @@ mod tests {
         assert_eq!(variants[0]["description"], json!("Run in fast mode."));
         assert_eq!(variants[1]["const"], json!("Thorough"));
         assert_eq!(variants[1]["description"], json!("Run in thorough mode."));
+    }
+
+    #[test]
+    fn an_optional_field_accepts_each_value_of_its_type_and_null() {
+        use std::collections::HashMap;
+
+        #[derive(schemars::JsonSchema)]
+        #[expect(dead_code, reason = "only the schema of the type is used")]
+        enum Documented {
+            /// Run in fast mode.
+            Fast,
+            /// Run in thorough mode.
+            Thorough,
+        }
+
+        #[derive(schemars::JsonSchema)]
+        #[expect(dead_code, reason = "only the schema of the type is used")]
+        enum Plain {
+            Alpha,
+            Beta,
+        }
+
+        #[derive(schemars::JsonSchema)]
+        #[serde(untagged)]
+        #[expect(dead_code, reason = "only the schema of the type is used")]
+        enum Either {
+            Text(String),
+            Number(i64),
+        }
+
+        #[derive(schemars::JsonSchema)]
+        #[expect(dead_code, reason = "only the schema of the type is used")]
+        struct Params {
+            documented: Option<Documented>,
+            plain: Option<Plain>,
+            either: Option<Either>,
+            nested: Option<HashMap<String, Option<Plain>>>,
+            next: Option<Box<Self>>,
+        }
+
+        let validator = ToolSchema::from_json_schema::<Params>()
+            .compile()
+            .expect("compile schema");
+        for valid in [
+            json!({}),
+            json!({"documented": "Fast", "plain": "Alpha", "either": "a", "next": {}}),
+            json!({"documented": null, "plain": null, "either": null, "nested": null, "next": null}),
+            json!({"either": 1, "nested": {"a": "Beta", "b": null}, "next": {"plain": "Beta"}}),
+        ] {
+            validator
+                .validate(&valid)
+                .unwrap_or_else(|error| panic!("{valid}: {error}"));
+        }
+        for invalid in [
+            json!({"documented": "Slow"}),
+            json!({"plain": "Gamma"}),
+            json!({"either": true}),
+            json!({"next": {"plain": "Gamma"}}),
+        ] {
+            assert!(validator.validate(&invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]
