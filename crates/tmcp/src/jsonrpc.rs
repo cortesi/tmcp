@@ -248,7 +248,7 @@ pub fn error_object(era: Era, error: &Error) -> ErrorObject {
         Error::HeaderMismatch(message) => {
             (HEADER_MISMATCH, format!("Header mismatch: {message}"), None)
         }
-        Error::InputExpired(_) => (INVALID_PARAMS, error.to_string(), None),
+        Error::InputRejected(_) => (INVALID_PARAMS, error.to_string(), None),
         Error::ToolNotFound(tool_name) => {
             (INVALID_PARAMS, format!("Unknown tool: {tool_name}"), None)
         }

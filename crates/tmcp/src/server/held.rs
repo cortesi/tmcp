@@ -408,7 +408,7 @@ impl HeldTable {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InputExpired`] when the state does not verify, has
+    /// Returns [`Error::InputRejected`] when the state does not verify, has
     /// expired, or belongs to another request.
     pub fn open(&self, binding: &StateBinding, state: &str) -> Result<OpenedState> {
         let mut payload = self.codec.open(binding, state, SystemTime::now())?;
@@ -417,7 +417,7 @@ impl HeldTable {
         }
         serde_json::from_value::<(u64, u64)>(payload["held"].take())
             .map(|(handle, round)| OpenedState::Held { handle, round })
-            .map_err(|_| Error::InputExpired("the request state is malformed".to_owned()))
+            .map_err(|_| Error::InputRejected("the request state is malformed".to_owned()))
     }
 
     /// Seal the state `text` of an explicit input-required result.
@@ -472,7 +472,7 @@ impl HeldTable {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InputExpired`] when the handler is gone, or was
+    /// Returns [`Error::InputRejected`] when the handler is gone, or was
     /// resumed in this round before.
     pub fn resume(
         self: &Arc<Self>,
@@ -490,7 +490,7 @@ impl HeldTable {
                 answered: false,
             })
             .ok_or_else(|| {
-                Error::InputExpired("the request that asked for input is gone".to_owned())
+                Error::InputRejected("the request that asked for input is gone".to_owned())
             })
     }
 

@@ -55,6 +55,33 @@ pub struct CompleteResult {
     pub completion: CompletionInfo,
 }
 
+impl CompleteResult {
+    /// Create a result that offers `values`.
+    pub fn new(values: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            completion: CompletionInfo {
+                values: values.into_iter().map(Into::into).collect(),
+                total: None,
+                has_more: None,
+            },
+            _meta: None,
+            _extra: Default::default(),
+        }
+    }
+
+    /// Set the number of all matches, which can be more than the result holds.
+    pub fn with_total(mut self, total: i64) -> Self {
+        self.completion.total = Some(total);
+        self
+    }
+
+    /// Say whether more matches exist than the result holds.
+    pub fn with_has_more(mut self, has_more: bool) -> Self {
+        self.completion.has_more = Some(has_more);
+        self
+    }
+}
+
 /// Completion values offered for an argument.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompletionInfo {

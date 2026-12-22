@@ -120,7 +120,7 @@ impl StateCodec {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InputExpired`] when the state is malformed, its tag
+    /// Returns [`Error::InputRejected`] when the state is malformed, its tag
     /// does not verify, it has expired, or it belongs to another method,
     /// params, or principal.
     pub fn open(&self, binding: &StateBinding, state: &str, now: SystemTime) -> Result<Value> {
@@ -173,7 +173,7 @@ fn millis(time: SystemTime) -> u64 {
 
 /// Return the error for state that the codec rejects.
 fn rejected(reason: &str) -> Error {
-    Error::InputExpired(reason.to_owned())
+    Error::InputRejected(reason.to_owned())
 }
 
 #[cfg(test)]

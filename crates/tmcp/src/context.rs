@@ -485,14 +485,14 @@ impl ServerCtx {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidParams`] when the answer does not decode as
+    /// Returns [`Error::InputRejected`] when the answer does not decode as
     /// `T`.
     pub fn input<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
         self.input
             .as_ref()
             .and_then(|input| input.responses.get::<T>(key))
             .transpose()
-            .map_err(|error| Error::InvalidParams(format!("input response `{key}`: {error}")))
+            .map_err(|error| Error::InputRejected(format!("the answer `{key}`: {error}")))
     }
 
     /// Decode the state that the handler gave to its input-required result
@@ -506,14 +506,14 @@ impl ServerCtx {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidParams`] when the state does not decode as `S`.
+    /// Returns [`Error::InputRejected`] when the state does not decode as `S`.
     pub fn input_state<S: DeserializeOwned>(&self) -> Result<Option<S>> {
         self.input
             .as_ref()
             .and_then(|input| input.state.as_deref())
             .map(serde_json::from_str)
             .transpose()
-            .map_err(|error| Error::InvalidParams(format!("request state: {error}")))
+            .map_err(|error| Error::InputRejected(format!("the state: {error}")))
     }
 
     /// Create a new context for a request with the protocol context
@@ -671,19 +671,19 @@ impl ServerCtx {
         self.current_scope()?.progress_token().cloned()
     }
 
-    /// Send an informational progress notification for the current request.
+    /// Report one more step of progress on the current request, with a message
+    /// for the user.
     ///
-    /// Progress is best-effort: missing tokens and bounded-queue failures are
-    /// ignored.
+    /// Progress is best-effort: nothing is sent when the client did not ask for
+    /// it, or when its queue is full.
     pub fn send_progress(&self, message: &str) {
         self.send_progress_update(None, Some(message));
     }
 
-    /// Send a progress notification for the current request.
+    /// Report one more step of progress on the current request, out of
+    /// `total` steps when the number is known.
     ///
-    /// Each call increments the request-local progress counter. Missing
-    /// progress tokens and bounded-queue failures are ignored because MCP
-    /// progress is advisory.
+    /// Progress is best-effort, as for [`Self::send_progress`].
     pub fn send_progress_update(&self, total: Option<f64>, message: Option<&str>) {
         if let Some(scope) = self.current_scope()
             && let Err(error) = scope.send_progress(total, message)
@@ -838,7 +838,7 @@ impl ServerCtx {
             }
         })?;
         serde_json::from_value(answer)
-            .map_err(|error| Error::InvalidParams(format!("answer to {method}: {error}")))
+            .map_err(|error| Error::InputRejected(format!("the answer to {method}: {error}")))
     }
 
     /// Send a custom request to a legacy client, for

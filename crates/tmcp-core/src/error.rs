@@ -177,9 +177,10 @@ pub enum Error {
         method: String,
     },
 
-    /// The state of an input-required retry is invalid, expired, or used.
-    #[error("Input state rejected: {0}")]
-    InputExpired(String),
+    /// The input that a client sent back is not usable: an answer or the state
+    /// does not decode, or the state was changed, has expired, or was used.
+    #[error("Client input rejected: {0}")]
+    InputRejected(String),
 
     /// The handler needs client input before it can finish. The framework
     /// answers the request with this input-required result.
@@ -271,7 +272,7 @@ impl From<Error> for ToolError {
             Error::Timeout { .. } => Self::timeout(message),
             Error::InputRequired(_)
             | Error::MissingClientCapability(_)
-            | Error::InputExpired(_)
+            | Error::InputRejected(_)
             | Error::Cancelled { .. } => Self {
                 protocol: Some(Box::new(error)),
                 ..Self::internal(message)
@@ -402,7 +403,7 @@ mod tests {
         );
         for error in [
             Error::MissingClientCapability(Box::default()),
-            Error::InputExpired("used".to_owned()),
+            Error::InputRejected("used".to_owned()),
             Error::Cancelled {
                 request_id: "1".to_owned(),
             },

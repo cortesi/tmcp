@@ -445,7 +445,7 @@ impl TaskHandle {
         let _ask = Ask { task: self, key };
         let answer = answer.await.map_err(|_| ended())?;
         serde_json::from_value(answer)
-            .map_err(|error| Error::InvalidParams(format!("answer to {method}: {error}")))
+            .map_err(|error| Error::InputRejected(format!("the answer to {method}: {error}")))
     }
 
     /// Apply `action` to the task, or return `None` when it has ended.
