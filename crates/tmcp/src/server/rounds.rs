@@ -19,8 +19,8 @@ const MAX_INPUT_ROUNDS: usize = 32;
 /// results.
 ///
 /// Each round asks the client for every input at the same time, and runs the
-/// handler again with the answers and its state. A cancelled request starts no
-/// other round.
+/// handler again with the answers and its state. A round without input waits
+/// before the next one, and the cancellation of the request ends the run there.
 pub async fn run<H: ServerHandler + ?Sized>(
     handler: &H,
     ctx: &ServerCtx,
@@ -42,8 +42,9 @@ pub async fn run<H: ServerHandler + ?Sized>(
         check_input_requests(&input)?;
         if input.input_requests.is_empty() {
             select! {
-                () = sleep(state_retry_pause(rounds)) => {}
+                biased;
                 () = ctx.cancelled() => return Err(ctx.cancelled_error()),
+                () = sleep(state_retry_pause(rounds)) => {}
             }
         }
         let asks = input.input_requests.iter().map(|(key, ask)| async move {
