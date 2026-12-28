@@ -235,6 +235,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_get_can_list_its_media_types_on_several_lines() {
+        let (server, _) = serve().await;
+        let session = Session::open(&server).await;
+        let request = session
+            .http
+            .get(&session.url)
+            .header("Mcp-Session-Id", &session.id)
+            .header("Accept", "application/json")
+            .header("Accept", "Text/Event-Stream");
+        let response = timeout(PROMPT, request.send()).await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(response);
+        server.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn the_messages_of_a_request_go_to_its_own_stream() {
         let (server, _) = serve().await;
         let session = Session::open(&server).await;

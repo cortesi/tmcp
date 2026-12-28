@@ -484,9 +484,11 @@ fn refuse(status: StatusCode, reason: &'static str) -> Box<Response> {
 /// Return whether a client accepts an SSE stream.
 fn accepts_event_stream(headers: &HeaderMap) -> bool {
     headers
-        .get(header::ACCEPT)
-        .and_then(|accept| accept.to_str().ok())
-        .is_some_and(|accept| accept.contains("text/event-stream") || accept.contains("*/*"))
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|accept| accept.to_str().ok())
+        .map(str::to_ascii_lowercase)
+        .any(|accept| accept.contains("text/event-stream") || accept.contains("*/*"))
 }
 
 /// Read the negotiated version from a successful initialize response.
