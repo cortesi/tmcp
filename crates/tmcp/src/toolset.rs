@@ -671,15 +671,7 @@ impl ToolGroups {
                 }
             }
         }
-        let mut hooks = Vec::new();
-        for group in &to_deactivate {
-            if let Some(state) = registry.groups.get(group)
-                && state.active
-                && let Some(hook) = &state.on_deactivate
-            {
-                hooks.push(hook.clone());
-            }
-        }
+        let mut hooks = deactivation_hooks(&registry.groups, &to_deactivate);
         if !target.active
             && let Some(hook) = &target.on_activate
         {
@@ -720,37 +712,16 @@ impl ToolGroups {
     /// Build deactivation plan for a group.
     fn plan_deactivation(&self, name: &str) -> Result<GroupChangePlan> {
         let registry = self.registry.read().unwrap_or_else(|err| err.into_inner());
-        let target = registry
-            .groups
-            .get(name)
-            .ok_or_else(|| Error::GroupNotFound(name.to_string()))?;
-        let mut to_deactivate = Vec::new();
-        for group in collect_descendants_including_self(&registry.groups, name) {
-            to_deactivate.push(group);
+        if !registry.groups.contains_key(name) {
+            return Err(Error::GroupNotFound(name.to_string()));
         }
-        let mut hooks = Vec::new();
-        for group in &to_deactivate {
-            if let Some(state) = registry.groups.get(group)
-                && state.active
-                && let Some(hook) = &state.on_deactivate
-            {
-                hooks.push(hook.clone());
-            }
-        }
-        let changed = target.active
-            || to_deactivate.iter().any(|group| {
-                registry
-                    .groups
-                    .get(group)
-                    .map(|state| state.active)
-                    .unwrap_or(false)
-            });
+        let deactivate = collect_descendants_including_self(&registry.groups, name);
         Ok(GroupChangePlan {
             target: name.to_string(),
-            deactivate: to_deactivate,
             activate: false,
-            hooks,
-            changed,
+            hooks: deactivation_hooks(&registry.groups, &deactivate),
+            changed: deactivate.iter().any(|group| registry.groups[group].active),
+            deactivate,
         })
     }
 }
@@ -906,6 +877,19 @@ fn snapshot_from_registry(registry: &GroupRegistry) -> HashMap<String, GroupSnap
                 },
             )
         })
+        .collect()
+}
+
+/// Return the deactivation hooks of the active ones among `names`, in order.
+fn deactivation_hooks(
+    groups: &HashMap<String, GroupState>,
+    names: &[String],
+) -> Vec<SharedActivationHook> {
+    names
+        .iter()
+        .filter_map(|name| groups.get(name))
+        .filter(|state| state.active)
+        .filter_map(|state| state.on_deactivate.clone())
         .collect()
 }
 
