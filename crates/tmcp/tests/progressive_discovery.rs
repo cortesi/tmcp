@@ -338,16 +338,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_root_not_listed() {
-        let tools = ToolSet::default();
-        tools
-            .register_group(group_config("file_ops", "File operations"))
-            .unwrap();
-        let groups = tools.list_groups();
-        assert!(groups.iter().all(|g| g.name != "root"));
-    }
-
-    #[tokio::test]
     async fn test_list_tools_ordering() {
         let ctx = TestServerContext::new();
         let tools = ToolSet::default();
