@@ -554,7 +554,7 @@ async fn test_request_timeout() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn request_without_timeout_waits_past_the_default_deadline() {
     let (client_transport, _server_transport) = TestTransport::create_pair();
 
@@ -567,8 +567,8 @@ async fn request_without_timeout_waits_past_the_default_deadline() {
 
     // The server transport is never read, so `initialize` has no response.
     // A bounded client would fail here; this one must still be
-    // waiting.
-    let result = timeout(Duration::from_millis(300), client.init()).await;
+    // waiting. The clock is virtual.
+    let result = timeout(Duration::from_secs(3600), client.init()).await;
 
     assert!(result.is_err(), "expected the request to still be pending");
 }

@@ -228,9 +228,7 @@ mod tests {
             "Server should have queried client roots"
         );
 
-        if let Some(ContentBlock::Text(text)) = result.content.first() {
-            assert!(text.text.contains("1 client roots"));
-        }
+        assert_eq!(result.text(), Some("Found 1 client roots"));
 
         // Test 3: Server asks client to generate message during tool execution
         client_calls.lock().unwrap().clear();
@@ -245,9 +243,7 @@ mod tests {
             "Server should have asked client to create message"
         );
 
-        if let Some(ContentBlock::Text(text)) = result.content.first() {
-            assert_eq!(text.text, "Client received: Server request");
-        }
+        assert_eq!(result.text(), Some("Client received: Server request"));
 
         // Verify server tracked all tool calls
         {
