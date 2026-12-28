@@ -14,12 +14,13 @@ use crate::{
     connection::ClientHandler,
     context::ClientCtx,
     custom::{check_payload, is_server_request_method},
-    jsonrpc::{jsonrpc_response, params_object, parse_typed_request},
+    jsonrpc::{create_jsonrpc_notification, jsonrpc_response, params_object, parse_typed_request},
     request_handler::RequestHandler,
     schema::{
-        ClientCapabilities, ClientRequest, EmptyResult, Implementation, JSONRPCMessage,
-        JSONRPCRequest, JSONRPCResponse, LoggingLevel, Request, RequestParams, ServerCapabilities,
-        ServerRequest, SubscriptionFilter, SupportedProtocolVersions, legacy::InitializeResult,
+        ClientCapabilities, ClientNotification, ClientRequest, EmptyResult, Implementation,
+        JSONRPCMessage, JSONRPCRequest, JSONRPCResponse, LoggingLevel, Request, RequestParams,
+        ServerCapabilities, ServerRequest, SubscriptionFilter, SupportedProtocolVersions,
+        legacy::InitializeResult,
     },
     server::subscriptions::accept,
 };
@@ -48,8 +49,9 @@ impl LegacyClient<'_> {
                 result.protocol_version
             )));
         }
+        let initialized = create_jsonrpc_notification(&ClientNotification::initialized());
         self.requests
-            .send_notification("notifications/initialized", None)
+            .send_message(JSONRPCMessage::Notification(initialized))
             .await?;
         Ok(result)
     }

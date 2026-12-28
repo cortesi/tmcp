@@ -30,11 +30,10 @@ use crate::{
     legacy::stream::{RequestStream, withdrawal},
     schema::{
         ClientCapabilities, ClientRequest, ErrorObject, HEADER_MISMATCH, INVALID_PARAMS,
-        Implementation, InputRequiredResult, JSONRPC_VERSION, JSONRPCMessage, JSONRPCNotification,
-        JSONRPCRequest, JSONRPCResponse, LoggingLevel, METHOD_NOT_FOUND,
-        MISSING_REQUIRED_CLIENT_CAPABILITY, MissingClientCapabilityData, Notification,
-        NotificationParams, ProtocolVersion, Request, RequestId, RequestMeta, RequestParams,
-        ResultType, ServerRequest, TASKS_EXTENSION, UNSUPPORTED_PROTOCOL_VERSION,
+        Implementation, InputRequiredResult, JSONRPC_VERSION, JSONRPCMessage, JSONRPCRequest,
+        JSONRPCResponse, LoggingLevel, METHOD_NOT_FOUND, MISSING_REQUIRED_CLIENT_CAPABILITY,
+        MissingClientCapabilityData, ProtocolVersion, Request, RequestId, RequestMeta,
+        RequestParams, ResultType, ServerRequest, TASKS_EXTENSION, UNSUPPORTED_PROTOCOL_VERSION,
         UnsupportedProtocolVersionData, legacy,
     },
     transport::TransportStream,
@@ -559,32 +558,6 @@ impl RequestHandler {
         } else {
             Err(Error::Transport("Not connected".to_string()))
         }
-    }
-
-    /// Send a notification.
-    pub async fn send_notification(
-        &self,
-        method: &str,
-        params: Option<serde_json::Value>,
-    ) -> Result<()> {
-        let notification_params = params.map(|v| NotificationParams {
-            _meta: None,
-            other: match v {
-                serde_json::Value::Object(map) => map,
-                _ => serde_json::Map::new(),
-            },
-        });
-
-        let notification = JSONRPCNotification {
-            jsonrpc: JSONRPC_VERSION.to_string(),
-            notification: Notification {
-                method: method.to_string(),
-                params: notification_params,
-            },
-        };
-
-        self.send_message(JSONRPCMessage::Notification(notification))
-            .await
     }
 
     /// Generate the next request ID.
