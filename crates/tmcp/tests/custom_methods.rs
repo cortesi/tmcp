@@ -98,6 +98,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_method_param_reaches_a_custom_method_in_both_eras() {
+        for versions in [
+            SupportedProtocolVersions::default(),
+            SupportedProtocolVersions::legacy_only(),
+        ] {
+            let (client, _server, _events) = connect(versions).await;
+            let params = json!({"method": "tools/list", "n": 1});
+            let request = CustomRequest::new("test/echo", &params).unwrap();
+            let mut answer: Value = client.send_request(request).await.expect("echo");
+            // The protocol fields of a modern request are no params of the
+            // sender.
+            answer["params"].as_object_mut().unwrap().remove("_meta");
+            assert_eq!(answer["params"], params);
+        }
+    }
+
+    #[tokio::test]
     async fn modern_custom_requests_carry_the_protocol_meta() {
         let (client, _server, _events) = connect(SupportedProtocolVersions::default()).await;
         let request = CustomRequest::new("test/echo", ()).unwrap();
