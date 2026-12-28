@@ -590,7 +590,7 @@ impl ToolGroups {
         }
         let mut unique = HashSet::new();
         let mut entries = Vec::new();
-        let registry = self.registry.read().unwrap_or_else(|err| err.into_inner());
+        let mut registry = self.registry.write().unwrap_or_else(|err| err.into_inner());
         for group in groups {
             if !registry.groups.contains_key(*group) {
                 return Err(Error::GroupNotFound((*group).to_string()));
@@ -599,8 +599,6 @@ impl ToolGroups {
                 entries.push((*group).to_string());
             }
         }
-        drop(registry);
-        let mut registry = self.registry.write().unwrap_or_else(|err| err.into_inner());
         registry.exclusions.push(entries);
         Ok(())
     }
