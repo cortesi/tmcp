@@ -11,7 +11,7 @@ use serde_json::Value;
 use tmcp::{AuthChallenge, Error};
 use url::Url;
 
-use super::util::{http_client_builder, read_body, require_https_or_loopback};
+use super::util::{failure, http_client_builder, read_body, require_https_or_loopback};
 
 /// Well-known path segment for protected resource metadata discovery.
 const WELL_KNOWN_PROTECTED_RESOURCE: &str = "oauth-protected-resource";
@@ -266,11 +266,10 @@ async fn fetch_json<T: DeserializeOwned>(url: &Url) -> Result<T, Error> {
         .timeout(METADATA_TIMEOUT)
         .build()
         .map_err(|error| Error::Transport(format!("Failed to create HTTP client: {error}")))?;
-    let response = client
-        .get(url.clone())
-        .send()
-        .await
-        .map_err(|error| Error::Transport(format!("Failed to fetch {url}: {error}")))?;
+    let response =
+        client.get(url.clone()).send().await.map_err(|error| {
+            Error::Transport(format!("Failed to fetch {url}: {}", failure(error)))
+        })?;
     let status = response.status();
     if !status.is_success() {
         return Err(Error::Transport(format!("{url} answered with {status}")));
@@ -278,7 +277,7 @@ async fn fetch_json<T: DeserializeOwned>(url: &Url) -> Result<T, Error> {
     if !is_json(response.headers()) {
         return Err(Error::Transport(format!("{url} is not application/json")));
     }
-    serde_json::from_slice(&read_body(response).await?)
+    serde_json::from_slice(&read_body(response, url).await?)
         .map_err(|error| Error::InvalidConfiguration(format!("Invalid metadata at {url}: {error}")))
 }
 

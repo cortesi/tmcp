@@ -7,7 +7,7 @@ use tmcp::Error;
 
 use super::{
     config::AUTH_NONE,
-    util::{http_client_builder, read_body, require_https_or_loopback},
+    util::{failure, http_client_builder, read_body, require_https_or_loopback},
 };
 use crate::http::is_loopback_http_url;
 
@@ -196,9 +196,9 @@ impl ClientMetadata {
             .json(&self)
             .send()
             .await
-            .map_err(|error| Error::Transport(format!("Failed to register: {error}")))?;
+            .map_err(|error| Error::Transport(format!("Failed to register: {}", failure(error))))?;
         let status = response.status();
-        let body = read_body(response).await;
+        let body = read_body(response, "the registration response").await;
         if status.is_success() {
             // The error of the parser can quote a value of the response, such
             // as the client secret.

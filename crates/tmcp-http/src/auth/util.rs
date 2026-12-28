@@ -1,6 +1,8 @@
 //! Shared URL, header, and HTTP helpers used across the OAuth client and
 //! server code.
 
+use std::{error::Error as StdError, fmt::Display, iter};
+
 use reqwest::{ClientBuilder, Response, header::HeaderValue, redirect::Policy};
 use tmcp::Error;
 use url::Url;
@@ -39,18 +41,29 @@ pub fn http_client_builder(url: &str) -> ClientBuilder {
     }
 }
 
-/// Read the body of a response from an OAuth endpoint. Its size is capped, so
-/// that a misbehaving endpoint cannot exhaust memory.
-pub async fn read_body(mut response: Response) -> Result<Vec<u8>, Error> {
-    let url = response.url().clone();
+/// Say why a request to an OAuth endpoint failed: the error with its causes,
+/// and without the URL, which can hold a credential.
+pub fn failure(error: reqwest::Error) -> String {
+    let error = error.without_url();
+    let error: &(dyn StdError + 'static) = &error;
+    let causes: Vec<_> = iter::successors(Some(error), |&error| error.source())
+        .map(ToString::to_string)
+        .collect();
+    causes.join(": ")
+}
+
+/// Read the body of a response from an OAuth endpoint, which an error calls
+/// `name`. Its size is capped, so that a misbehaving endpoint cannot exhaust
+/// memory.
+pub async fn read_body(mut response: Response, name: impl Display) -> Result<Vec<u8>, Error> {
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|error| Error::Transport(format!("Failed to read {url}: {error}")))?
+        .map_err(|error| Error::Transport(format!("Failed to read {name}: {}", failure(error))))?
     {
         if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-            return Err(Error::Transport(format!("{url} is too large")));
+            return Err(Error::Transport(format!("{name} is too large")));
         }
         body.extend_from_slice(&chunk);
     }

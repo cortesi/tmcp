@@ -6,6 +6,7 @@ mod tests {
     use std::{
         collections::HashMap,
         future::pending,
+        io,
         sync::{
             Arc, Mutex,
             atomic::{AtomicBool, Ordering},
@@ -31,10 +32,11 @@ mod tests {
         },
     };
     use tokio::{
-        net::TcpListener,
+        net::{TcpListener, TcpSocket, TcpStream},
         sync::{Semaphore, mpsc},
         time::timeout,
     };
+    use tracing::{Level, subscriber::set_default};
     use url::Url;
 
     /// The redirect URL of the test client.
@@ -578,38 +580,101 @@ mod tests {
         assert!(script.registrations.is_empty());
     }
 
+    /// Keeps what the code under test logs.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[tokio::test]
-    async fn a_lost_token_request_says_what_failed() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        // Close each connection without an answer.
-        tokio::spawn(async move { while listener.accept().await.is_ok() {} });
-        let config = OAuth2Config {
-            client_id: "client".to_owned(),
-            auth_url: format!("{origin}/authorize"),
-            token_url: format!("{origin}/token"),
-            redirect_url: REDIRECT.to_owned(),
-            ..OAuth2Config::default()
+    async fn a_failed_oauth_request_names_its_cause_and_not_its_url() {
+        // The socket holds the port, and refuses each connection to it.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let closed = socket.local_addr().unwrap();
+        let cause = TcpStream::connect(closed).await.unwrap_err().to_string();
+        let secret_url = |path| format!("http://user:url-secret@{closed}/{path}?key=query-secret");
+
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = set_default(subscriber);
+
+        let config = |origin: &str| OAuth2Config {
+            token_url: secret_url("token"),
+            ..unlisted(origin)
         };
-        let error = sign_in(&OAuth2Client::new(config).unwrap())
-            .await
-            .unwrap_err();
-        assert!(
-            error.to_string().contains(&format!("{origin}/token")),
-            "{error}"
-        );
+        let unauthorized = post(async || StatusCode::UNAUTHORIZED);
+        let origin = listen(Router::new().route("/mcp", unauthorized)).await;
+        let connect = async |token| {
+            let oauth = Arc::new(OAuth2Client::new(config(&origin)).unwrap());
+            oauth.set_token(token).await.unwrap();
+            Client::new("client", "1")
+                .connect_http_with_oauth(format!("{origin}/mcp"), oauth)
+                .await
+                .unwrap_err()
+        };
+        let exchange = sign_in(&OAuth2Client::new(config(&origin)).unwrap()).await;
+        let refresh = connect(expired("refresh")).await;
+        let refused = connect(OAuth2Token {
+            expires_at: None,
+            ..expired("refresh")
+        })
+        .await;
+        let (stub, server) = Stub::serve().await;
+        let changes = json!({"registration_endpoint": secret_url("register")});
+        let server = stub.metadata(&server, changes).await;
+        let client = ClientMetadata::new("test", REDIRECT);
+        let register = OAuth2Config::register(&server, &client, "").await;
+        let discover = AuthorizationServerMetadata::discover(&format!("http://{closed}")).await;
+
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let retry = log
+            .lines()
+            .find(|line| line.contains("The token refresh after an HTTP 401 failed"))
+            .expect("a refresh after the refusal");
+        for failure in [
+            &exchange.unwrap_err().to_string(),
+            &refresh.to_string(),
+            &register.unwrap_err().to_string(),
+            &discover.unwrap_err().to_string(),
+            retry,
+        ] {
+            assert!(failure.contains(&cause), "{failure}");
+            assert!(!failure.contains("-secret"), "{failure}");
+        }
+        for text in [&refused.to_string(), &log] {
+            assert!(!text.contains("-secret"), "{text}");
+        }
     }
 
     #[tokio::test]
     async fn a_registration_response_has_a_size_limit() {
         let (stub, origin) = Stub::serve().await;
-        let server = stub.metadata(&origin, json!({})).await;
+        let endpoint = format!("{origin}/register?key=query-secret");
+        let changes = json!({"registration_endpoint": endpoint});
+        let server = stub.metadata(&origin, changes).await;
         stub.0.lock().unwrap().registered = json!({"padding": "x".repeat(2 * 1024 * 1024)});
         let client = ClientMetadata::new("test", REDIRECT);
         let error = OAuth2Config::register(&server, &client, "")
             .await
-            .unwrap_err();
-        assert!(error.to_string().contains("too large"), "{error}");
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("too large"), "{error}");
+        assert!(!error.contains("query-secret"), "{error}");
     }
 
     #[tokio::test]
@@ -619,16 +684,15 @@ mod tests {
         let token = post(async move || Json(token.clone()));
         let origin = listen(Router::new().route("/token", token)).await;
         let config = OAuth2Config {
-            client_id: "client".to_owned(),
-            auth_url: format!("{origin}/authorize"),
-            token_url: format!("{origin}/token"),
-            redirect_url: REDIRECT.to_owned(),
-            ..OAuth2Config::default()
+            token_url: format!("{origin}/token?key=query-secret"),
+            ..unlisted(&origin)
         };
         let error = sign_in(&OAuth2Client::new(config).unwrap())
             .await
-            .unwrap_err();
-        assert!(error.to_string().contains("too large"), "{error}");
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("too large"), "{error}");
+        assert!(!error.contains("query-secret"), "{error}");
     }
 
     #[tokio::test]
