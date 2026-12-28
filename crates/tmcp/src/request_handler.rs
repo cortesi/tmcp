@@ -686,7 +686,7 @@ impl RequestHandler {
     }
 
     /// Extract the request ID key from a JSON-RPC response.
-    fn response_id(response: &JSONRPCResponse) -> Option<RequestId> {
+    pub(crate) fn response_id(response: &JSONRPCResponse) -> Option<RequestId> {
         match response {
             JSONRPCResponse::Result(result) => Some(result.id.clone()),
             JSONRPCResponse::Error(error) => error.id.clone(),

@@ -396,16 +396,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_message_over_the_frame_limit_fails_alone() {
-        let (probe, _events) = Probe::new(|_, name| {
-            let length = if name == "large" { 65 * 1024 * 1024 } else { 1 };
-            Ok("x".repeat(length))
+        let large = || "x".repeat(65 * 1024 * 1024);
+        let (probe, _events) = Probe::new(move |_, name| match name.as_str() {
+            "result" => Ok(large()),
+            "error" => Err(Error::InternalError(large())),
+            _ => Ok("x".to_owned()),
         });
         let mut conn = probe.connect().await;
-        conn.send(&modern_call(1, "large", &json!({}))).await;
-        let refused = conn.recv().await;
-        assert_eq!(refused["id"], 1);
-        assert_eq!(refused["error"]["code"], -32603, "{refused}");
-        conn.send(&modern_call(2, "small", &json!({}))).await;
+        for (id, name) in [(1, "result"), (2, "error")] {
+            conn.send(&modern_call(id, name, &json!({}))).await;
+            let refused = conn.recv().await;
+            assert_eq!(refused["id"], id);
+            assert_eq!(refused["error"]["code"], -32603, "{refused}");
+        }
+        conn.send(&modern_call(3, "small", &json!({}))).await;
         assert_eq!(conn.recv().await["result"]["content"][0]["text"], "x");
     }
 

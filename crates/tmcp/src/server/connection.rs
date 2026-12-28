@@ -339,8 +339,8 @@ async fn send(
     message: JSONRPCMessage,
 ) -> Result<()> {
     let refusal = match &message {
-        JSONRPCMessage::Response(JSONRPCResponse::Result(response)) => {
-            Some((response.id.clone(), true))
+        JSONRPCMessage::Response(response) => {
+            RequestHandler::response_id(response).map(|id| (id, true))
         }
         JSONRPCMessage::Request(request) => Some((request.id.clone(), false)),
         _ => None,
