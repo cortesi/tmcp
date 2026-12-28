@@ -7,7 +7,7 @@ use tmcp::Error;
 
 use super::{
     config::AUTH_NONE,
-    util::{http_client_builder, require_https_or_loopback},
+    util::{http_client_builder, read_body, require_https_or_loopback},
 };
 use crate::http::is_loopback_http_url;
 
@@ -198,26 +198,35 @@ impl ClientMetadata {
             .await
             .map_err(|error| Error::Transport(format!("Failed to register: {error}")))?;
         let status = response.status();
+        let body = read_body(response).await;
         if status.is_success() {
-            return response.json().await.map_err(|error| {
-                Error::authorization_failed(format!("Invalid registration response: {error}"))
+            // The error of the parser can quote a value of the response, such
+            // as the client secret.
+            return serde_json::from_slice(&body?).map_err(|error| {
+                Error::authorization_failed(format!(
+                    "Invalid registration response: line {}, column {}",
+                    error.line(),
+                    error.column()
+                ))
             });
         }
-        let refusal = response.json::<RegistrationError>().await;
+        let refusal = body
+            .ok()
+            .and_then(|body| serde_json::from_slice::<RegistrationError>(&body).ok());
         Err(Error::authorization_failed(match refusal {
             // An OpenID Connect server checks the redirect URIs against the
             // application type.
-            Ok(refusal) if refusal.error == "invalid_redirect_uri" => format!(
+            Some(refusal) if refusal.error == "invalid_redirect_uri" => format!(
                 "Registration refused the redirect URIs {:?} for application_type `{}`: {}",
                 self.redirect_uris.unwrap_or_default(),
                 self.application_type.unwrap_or_default(),
                 refusal.error_description
             ),
-            Ok(refusal) => format!(
+            Some(refusal) => format!(
                 "Registration failed: {} - {}",
                 refusal.error, refusal.error_description
             ),
-            Err(_) => format!("Registration failed with status: {status}"),
+            None => format!("Registration failed with status: {status}"),
         }))
     }
 }

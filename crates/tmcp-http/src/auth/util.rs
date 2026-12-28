@@ -1,11 +1,14 @@
 //! Shared URL, header, and HTTP helpers used across the OAuth client and
 //! server code.
 
-use reqwest::{ClientBuilder, header::HeaderValue, redirect::Policy};
+use reqwest::{ClientBuilder, Response, header::HeaderValue, redirect::Policy};
 use tmcp::Error;
 use url::Url;
 
 use crate::http::is_loopback_http_url;
+
+/// The largest response body that is read from an OAuth endpoint.
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Validate that a URL uses HTTPS, permitting plain HTTP only for loopback
 /// hosts.
@@ -34,6 +37,24 @@ pub fn http_client_builder(url: &str) -> ClientBuilder {
     } else {
         builder
     }
+}
+
+/// Read the body of a response from an OAuth endpoint. Its size is capped, so
+/// that a misbehaving endpoint cannot exhaust memory.
+pub async fn read_body(mut response: Response) -> Result<Vec<u8>, Error> {
+    let url = response.url().clone();
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| Error::Transport(format!("Failed to read {url}: {error}")))?
+    {
+        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(Error::Transport(format!("{url} is too large")));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Builds an authorization header without exposing token material through logs.

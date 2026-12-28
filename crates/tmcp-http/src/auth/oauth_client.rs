@@ -27,7 +27,7 @@ use tracing::warn;
 use super::{
     callback::{AuthorizationCallback, AuthorizationFlow},
     config::OAuth2Config,
-    util::{http_client_builder, require_https_or_loopback},
+    util::{http_client_builder, read_body, require_https_or_loopback},
 };
 
 /// Time before expiration at which tokens are proactively refreshed.
@@ -639,10 +639,7 @@ impl OAuth2Client {
         &self,
         action: &str,
         response: impl Future<
-            Output = Result<
-                BasicTokenResponse,
-                RequestTokenError<reqwest::Error, BasicErrorResponse>,
-            >,
+            Output = Result<BasicTokenResponse, RequestTokenError<Error, BasicErrorResponse>>,
         >,
     ) -> Result<BasicTokenResponse, Error> {
         let response = timeout(self.request_timeout, response)
@@ -746,11 +743,13 @@ impl OAuth2Client {
 async fn send_token_request(
     client: reqwest::Client,
     request: HttpRequest,
-) -> Result<HttpResponse, reqwest::Error> {
-    let response = client.execute(request.try_into()?).await?;
+) -> Result<HttpResponse, Error> {
+    let failed = |error: reqwest::Error| Error::Transport(error.to_string());
+    let request = request.try_into().map_err(failed)?;
+    let response = client.execute(request).await.map_err(failed)?;
     let status = response.status();
     let headers = response.headers().clone();
-    let mut answer = HttpResponse::new(response.bytes().await?.to_vec());
+    let mut answer = HttpResponse::new(read_body(response).await?);
     *answer.status_mut() = status;
     *answer.headers_mut() = headers;
     Ok(answer)

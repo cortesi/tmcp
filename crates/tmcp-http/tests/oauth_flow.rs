@@ -601,6 +601,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_registration_response_has_a_size_limit() {
+        let (stub, origin) = Stub::serve().await;
+        let server = stub.metadata(&origin, json!({})).await;
+        stub.0.lock().unwrap().registered = json!({"padding": "x".repeat(2 * 1024 * 1024)});
+        let client = ClientMetadata::new("test", REDIRECT);
+        let error = OAuth2Config::register(&server, &client, "")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_token_response_has_a_size_limit() {
+        let padding = "x".repeat(2 * 1024 * 1024);
+        let token = json!({"access_token": "token", "token_type": "Bearer", "padding": padding});
+        let token = post(async move || Json(token.clone()));
+        let origin = listen(Router::new().route("/token", token)).await;
+        let config = OAuth2Config {
+            client_id: "client".to_owned(),
+            auth_url: format!("{origin}/authorize"),
+            token_url: format!("{origin}/token"),
+            redirect_url: REDIRECT.to_owned(),
+            ..OAuth2Config::default()
+        };
+        let error = sign_in(&OAuth2Client::new(config).unwrap())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+    }
+
+    #[tokio::test]
     async fn a_code_exchange_has_a_deadline() {
         let origin =
             listen(Router::new().route("/token", post(|| async { pending::<StatusCode>().await })))

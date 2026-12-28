@@ -11,7 +11,7 @@ use serde_json::Value;
 use tmcp::{AuthChallenge, Error};
 use url::Url;
 
-use super::util::{http_client_builder, require_https_or_loopback};
+use super::util::{http_client_builder, read_body, require_https_or_loopback};
 
 /// Well-known path segment for protected resource metadata discovery.
 const WELL_KNOWN_PROTECTED_RESOURCE: &str = "oauth-protected-resource";
@@ -21,8 +21,6 @@ const WELL_KNOWN_AUTHORIZATION_SERVER: &str = "oauth-authorization-server";
 const WELL_KNOWN_OPENID_CONFIGURATION: &str = "openid-configuration";
 /// Timeout of one metadata request.
 const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
-/// Maximum metadata document size accepted from discovery endpoints.
-const MAX_METADATA_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// Protected resource metadata as defined by RFC 9728.
@@ -260,9 +258,7 @@ fn urls_match(left: &Url, right: &Url) -> bool {
 
 /// Fetch JSON from a URL and deserialize it as the requested type.
 ///
-/// Redirects stay on HTTPS when the URL has it. Response bodies are capped at
-/// [`MAX_METADATA_RESPONSE_BYTES`] so a misbehaving endpoint cannot exhaust
-/// memory.
+/// Redirects stay on HTTPS when the URL has it.
 async fn fetch_json<T: DeserializeOwned>(url: &Url) -> Result<T, Error> {
     let client = http_client_builder(url.as_str())
         .redirect(Policy::default())
@@ -270,7 +266,7 @@ async fn fetch_json<T: DeserializeOwned>(url: &Url) -> Result<T, Error> {
         .timeout(METADATA_TIMEOUT)
         .build()
         .map_err(|error| Error::Transport(format!("Failed to create HTTP client: {error}")))?;
-    let mut response = client
+    let response = client
         .get(url.clone())
         .send()
         .await
@@ -282,18 +278,7 @@ async fn fetch_json<T: DeserializeOwned>(url: &Url) -> Result<T, Error> {
     if !is_json(response.headers()) {
         return Err(Error::Transport(format!("{url} is not application/json")));
     }
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| Error::Transport(format!("Failed to read {url}: {error}")))?
-    {
-        if body.len() + chunk.len() > MAX_METADATA_RESPONSE_BYTES {
-            return Err(Error::Transport(format!("{url} is too large")));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&body)
+    serde_json::from_slice(&read_body(response).await?)
         .map_err(|error| Error::InvalidConfiguration(format!("Invalid metadata at {url}: {error}")))
 }
 
