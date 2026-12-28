@@ -678,6 +678,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_invalid_registration_response_keeps_its_secret() {
+        let (stub, origin) = Stub::serve().await;
+        let server = stub.metadata(&origin, json!({})).await;
+        // The parser quotes a value of the wrong type.
+        stub.0.lock().unwrap().registered = json!({"client_secret": 8_675_309});
+        let client = ClientMetadata::new("test", REDIRECT);
+        let error = OAuth2Config::register(&server, &client, "")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Invalid registration response"), "{error}");
+        assert!(!error.contains("8675309"), "{error}");
+    }
+
+    #[tokio::test]
     async fn a_token_response_has_a_size_limit() {
         let padding = "x".repeat(2 * 1024 * 1024);
         let token = json!({"access_token": "token", "token_type": "Bearer", "padding": padding});
