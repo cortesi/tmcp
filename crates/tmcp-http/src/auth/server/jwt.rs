@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     str::FromStr,
+    sync::Arc,
     time::Duration,
 };
 
@@ -51,14 +52,14 @@ enum JwkSource {
         client: Client,
     },
     /// Use a fixed in-memory key set.
-    Static(JwkSet),
+    Static(Arc<JwkSet>),
 }
 
 /// Cached key set state.
 #[derive(Default)]
 struct JwksCache {
     /// The keys of the last successful fetch, and its time.
-    keys: Option<(Instant, JwkSet)>,
+    keys: Option<(Instant, Arc<JwkSet>)>,
     /// Last time an unknown `kid` triggered a forced refresh.
     last_unknown_kid_refresh: Option<Instant>,
     /// The time of the last fetch, if it failed.
@@ -117,7 +118,7 @@ impl JwtValidator {
         audiences: impl IntoIterator<Item = impl Into<String>>,
         jwk_set: JwkSet,
     ) -> Self {
-        Self::with_source(issuer, audiences, JwkSource::Static(jwk_set))
+        Self::with_source(issuer, audiences, JwkSource::Static(Arc::new(jwk_set)))
     }
 
     /// Create a validator with the default settings.
@@ -163,9 +164,9 @@ impl JwtValidator {
     }
 
     /// Load the current JWK set, refreshing the cache when required.
-    async fn load_jwk_set(&self) -> Result<JwkSet, AuthError> {
+    async fn load_jwk_set(&self) -> Result<Arc<JwkSet>, AuthError> {
         let (url, client) = match &self.source {
-            JwkSource::Static(jwk_set) => return Ok(jwk_set.clone()),
+            JwkSource::Static(jwk_set) => return Ok(Arc::clone(jwk_set)),
             JwkSource::Remote { url, client } => (url, client),
         };
         if let Some(jwk_set) = self.fresh_jwk_set().await {
@@ -182,7 +183,7 @@ impl JwtValidator {
             // One request refreshes the keys, and the others do not wait.
             Some((_, jwk_set)) => match self.refresh_lock.try_lock() {
                 Ok(guard) => guard,
-                Err(_) => return Ok(jwk_set.clone()),
+                Err(_) => return Ok(Arc::clone(jwk_set)),
             },
             None => self.refresh_lock.lock().await,
         };
@@ -196,10 +197,10 @@ impl JwtValidator {
     }
 
     /// Return the cached JWK set if it is still fresh.
-    async fn fresh_jwk_set(&self) -> Option<JwkSet> {
+    async fn fresh_jwk_set(&self) -> Option<Arc<JwkSet>> {
         let cache = self.cache.lock().await;
         let (fetched_at, jwk_set) = cache.keys.as_ref()?;
-        (fetched_at.elapsed() < self.cache_ttl).then(|| jwk_set.clone())
+        (fetched_at.elapsed() < self.cache_ttl).then(|| Arc::clone(jwk_set))
     }
 
     /// Fetch and cache a remote JWK set, unless the last fetch has just
@@ -209,19 +210,19 @@ impl JwtValidator {
         url: &str,
         client: &Client,
         last_unknown_kid_refresh: Option<Instant>,
-    ) -> Result<JwkSet, AuthError> {
+    ) -> Result<Arc<JwkSet>, AuthError> {
         let failed_at = self.cache.lock().await.failed_at;
         if failed_at.is_some_and(|at| at.elapsed() < JWKS_RETRY_INTERVAL) {
             return Err(AuthError::Unavailable(
                 "The last JWKS fetch failed".to_owned(),
             ));
         }
-        let fetched = fetch_jwk_set(url, client).await;
+        let fetched = fetch_jwk_set(url, client).await.map(Arc::new);
         let mut cache = self.cache.lock().await;
         match &fetched {
             Ok(jwk_set) => {
                 *cache = JwksCache {
-                    keys: Some((Instant::now(), jwk_set.clone())),
+                    keys: Some((Instant::now(), Arc::clone(jwk_set))),
                     last_unknown_kid_refresh,
                     failed_at: None,
                 };
@@ -252,9 +253,9 @@ impl JwtValidator {
     }
 
     /// Refresh the remote JWK set for an unknown `kid`, subject to a cooldown.
-    async fn refresh_unknown_kid(&self, kid: &str) -> Result<JwkSet, AuthError> {
+    async fn refresh_unknown_kid(&self, kid: &str) -> Result<Arc<JwkSet>, AuthError> {
         match &self.source {
-            JwkSource::Static(jwk_set) => Ok(jwk_set.clone()),
+            JwkSource::Static(jwk_set) => Ok(Arc::clone(jwk_set)),
             JwkSource::Remote { url, client } => {
                 let _refresh_guard = self.refresh_lock.lock().await;
 
@@ -265,7 +266,7 @@ impl JwtValidator {
                             .last_unknown_kid_refresh
                             .is_some_and(|last| last.elapsed() < self.unknown_kid_refresh_cooldown))
                 {
-                    return Ok(jwk_set.clone());
+                    return Ok(Arc::clone(jwk_set));
                 }
                 drop(cache);
 
