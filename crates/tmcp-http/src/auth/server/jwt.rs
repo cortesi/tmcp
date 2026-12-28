@@ -20,7 +20,7 @@ use tracing::{debug, warn};
 use super::{
     AuthError, AuthInfo, DEFAULT_JWKS_CACHE_TTL, TokenValidator, extra_claims, parse_scope_set,
 };
-use crate::auth::util::{http_client_builder, require_https_or_loopback};
+use crate::auth::util::{failure, http_client_builder, read_body, require_https_or_loopback};
 
 /// Validates JWT bearer tokens using a local JWK set or a remote JWKS endpoint.
 pub struct JwtValidator {
@@ -330,11 +330,9 @@ impl TokenValidator for JwtValidator {
 /// Fetch a JWK set, without the keys that the validator cannot read: a set can
 /// hold keys of any kind, for other uses.
 async fn fetch_jwk_set(url: &str, client: &Client) -> Result<JwkSet, AuthError> {
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| AuthError::Unavailable(format!("Failed to fetch JWKS: {error}")))?;
+    let response = client.get(url).send().await.map_err(|error| {
+        AuthError::Unavailable(format!("Failed to fetch JWKS: {}", failure(error)))
+    })?;
     let status = response.status();
     if !status.is_success() {
         return Err(AuthError::Unavailable(format!(
@@ -342,9 +340,10 @@ async fn fetch_jwk_set(url: &str, client: &Client) -> Result<JwkSet, AuthError> 
         )));
     }
 
-    let document: JwksDocument = response
-        .json()
+    let body = read_body(response, "the JWKS response")
         .await
+        .map_err(|error| AuthError::Unavailable(error.to_string()))?;
+    let document: JwksDocument = serde_json::from_slice(&body)
         .map_err(|error| AuthError::Unavailable(format!("Invalid JWKS response: {error}")))?;
     let usable = document.keys.into_iter().filter_map(|key| {
         serde_json::from_value(key)
@@ -790,6 +789,22 @@ mod tests {
             .validate(&valid_token(&key, "kid-1"))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_key_set_has_a_size_limit() {
+        let (key, set) = signing_key("kid-1");
+        let mut document = serde_json::to_value(&set).unwrap();
+        document["padding"] = "x".repeat(2 * 1024 * 1024).into();
+        let (validator, _) = jwks_server(move |_| Ok(Json(document.clone()))).await;
+        let error = validator
+            .validate(&valid_token(&key, "kid-1"))
+            .await
+            .unwrap_err();
+        let AuthError::Unavailable(message) = error else {
+            panic!("expected an unavailable key set: {error:?}");
+        };
+        assert!(message.contains("too large"), "{message}");
     }
 
     #[tokio::test]
