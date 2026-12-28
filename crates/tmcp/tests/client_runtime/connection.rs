@@ -17,10 +17,7 @@ use serde_json::{Value, json};
 use tmcp::{
     Client, ClientCtx, ClientHandler, Error, Result, Server, ServerCtx, ServerHandler,
     inspect_client,
-    schema::{
-        ClientRequest, ElicitRequestParams, ElicitResult, EmptyResult, Era, ListRootsResult,
-        ServerDescription, SupportedProtocolVersions,
-    },
+    schema::{ClientRequest, EmptyResult, Era, ServerDescription, SupportedProtocolVersions},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex},
@@ -30,7 +27,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
-use crate::peer::{PROMPT, connect, connected, ping};
+use crate::peer::{PROMPT, connect, connected};
 
 /// A client handler that counts its connections.
 struct Counting(Arc<AtomicUsize>);
@@ -51,25 +48,6 @@ impl ClientHandler for Ended {
     async fn on_shutdown(&self, _context: &ClientCtx) -> Result<()> {
         self.0.fetch_add(1, Ordering::Relaxed);
         Ok(())
-    }
-}
-
-/// A client handler whose answers do not fit in a frame.
-struct Oversized;
-
-#[async_trait]
-impl ClientHandler for Oversized {
-    async fn list_roots(&self, _context: &ClientCtx) -> Result<ListRootsResult> {
-        let uri = "x".repeat(65 * 1024 * 1024);
-        Ok(serde_json::from_value(json!({"roots": [{"uri": uri}]}))?)
-    }
-
-    async fn elicit(
-        &self,
-        _context: &ClientCtx,
-        _params: ElicitRequestParams,
-    ) -> Result<ElicitResult> {
-        Err(Error::InternalError("x".repeat(65 * 1024 * 1024)))
     }
 }
 
@@ -130,24 +108,6 @@ async fn a_modern_client_writes_no_response() {
     drop(client);
     let rest = timeout(PROMPT, peer.lines.next_line()).await.expect("EOF");
     assert_eq!(rest.expect("read"), None);
-}
-
-#[tokio::test]
-async fn a_client_response_over_the_frame_limit_becomes_an_error() {
-    let client = Client::new("client", "1").with_handler(Oversized);
-    let (client, mut peer) = connect(client, Era::Legacy, 64 * 1024).await;
-    let form = json!({"message": "?", "requestedSchema": {"type": "object", "properties": {}}});
-    for (id, method, params) in [
-        (1, "roots/list", json!({})),
-        (2, "elicitation/create", form),
-    ] {
-        peer.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
-            .await;
-        let refused = peer.recv().await;
-        assert_eq!(refused["id"], id, "{refused}");
-        assert_eq!(refused["error"]["code"], -32603, "{refused}");
-    }
-    ping(&client, &mut peer).await;
 }
 
 #[tokio::test]

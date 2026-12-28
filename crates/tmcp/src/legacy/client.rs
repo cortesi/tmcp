@@ -278,3 +278,50 @@ async fn handle_custom_request<C: ClientHandler + ?Sized>(
         .custom_request(context, method, params.map(Value::Object))
         .await
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+
+    use futures::{FutureExt, StreamExt};
+    use serde_json::json;
+
+    use super::*;
+    use crate::{schema::RequestId, transport::TestTransport};
+
+    /// The frame limit of the transport of the tests.
+    const LIMIT: usize = 4096;
+
+    #[tokio::test]
+    async fn an_error_replaces_a_response_over_the_frame_limit() {
+        let (client, server) = TestTransport::create_pair_with_limit(LIMIT);
+        let (sink, _incoming) = client.framed().expect("a stream").split();
+        let requests = RequestHandler::new(Some(Arc::new(Mutex::new(sink))), "req".to_owned());
+        let mut server = server.framed().expect("a stream");
+        let large = "x".repeat(LIMIT);
+        for response in [
+            jsonrpc_response(RequestId::Number(1), Ok(json!({"data": large}))),
+            jsonrpc_response::<()>(
+                RequestId::Number(2),
+                Err(Error::InternalError(large.clone())),
+            ),
+            // No response with this ID fits.
+            jsonrpc_response(RequestId::String(large), Ok(json!({}))),
+            jsonrpc_response(RequestId::Number(3), Ok(json!({"data": "small"}))),
+        ] {
+            send_response(requests.clone(), pending(), response).await;
+        }
+        let mut next = || {
+            let incoming = server.next().now_or_never().flatten().expect("a response");
+            serde_json::to_value(incoming.expect("a message").message).expect("JSON")
+        };
+        for id in [1, 2] {
+            let refused = next();
+            assert_eq!(refused["id"], id, "{refused}");
+            assert_eq!(refused["error"]["code"], -32603, "{refused}");
+        }
+        let small = next();
+        assert_eq!(small["id"], 3, "{small}");
+        assert_eq!(small["result"]["data"], "small", "{small}");
+    }
+}
