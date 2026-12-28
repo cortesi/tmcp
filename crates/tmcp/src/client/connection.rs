@@ -266,7 +266,8 @@ impl<C: ClientHandler + 'static> Reader<C> {
 }
 
 /// Write the notifications of the client and the notices about abandoned
-/// requests, until the connection ends. A failed write ends the connection.
+/// requests, until the connection ends. A failed write ends the connection, but
+/// a message that the transport refuses, because it is too large, fails alone.
 async fn write_messages(
     sink: TransportSink,
     closed: CancellationToken,
@@ -286,10 +287,17 @@ async fn write_messages(
                 else => return,
             };
             let message = JSONRPCMessage::Notification(create_jsonrpc_notification(&notification));
-            if let Err(e) = sink.lock().await.send(message).await {
-                error!("Error sending notification to server: {}", e);
-                closed.cancel();
-                return;
+            let sent = sink.lock().await.send(message).await;
+            match sent {
+                Ok(()) => {}
+                Err(e @ Error::InvalidMessageFormat { .. }) => {
+                    error!("A notification was not sent: {e}");
+                }
+                Err(e) => {
+                    error!("Error sending notification to server: {}", e);
+                    closed.cancel();
+                    return;
+                }
             }
         }
     };
@@ -299,5 +307,72 @@ async fn write_messages(
         biased;
         () = write => {}
         () = closed.cancelled() => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+    use tokio::{join, time::timeout};
+
+    use super::*;
+    use crate::{
+        schema::{ClientRequest, EmptyResult},
+        transport::TestTransport,
+    };
+
+    /// The frame limit of the transport of the tests.
+    const LIMIT: usize = 4096;
+
+    /// Return the next message of the client.
+    async fn next(server: &mut Box<dyn TransportStream>) -> Value {
+        let incoming = timeout(Duration::from_secs(5), server.next())
+            .await
+            .expect("a message in time")
+            .expect("an open connection")
+            .expect("a message");
+        serde_json::to_value(incoming.message).expect("JSON")
+    }
+
+    /// Answer the request `id` of the client.
+    async fn answer(server: &mut Box<dyn TransportStream>, id: &Value) {
+        let response = json!({"jsonrpc": "2.0", "id": id, "result": {}});
+        let response = serde_json::from_value(response).expect("a response");
+        server.send(response).await.expect("send");
+    }
+
+    #[tokio::test]
+    async fn a_notification_over_the_frame_limit_fails_alone() {
+        let (client, server) = TestTransport::create_pair_with_limit(LIMIT);
+        let mut server = server.framed().expect("a stream");
+        let requests = RequestHandler::new(None, "req".to_owned());
+        let stream = client.framed().expect("a stream");
+        let connection = Connection::open(stream, Arc::new(()), &requests);
+
+        let earlier = requests
+            .prepare::<_, EmptyResult>(&ClientRequest::ping(), None)
+            .expect("a request")
+            .send()
+            .await
+            .expect("send");
+        let earlier_id = next(&mut server).await["id"].clone();
+        for reason in ["x".repeat(LIMIT), "small".to_owned()] {
+            let notification = ClientNotification::cancelled(None, Some(reason));
+            connection.context.notify(notification).expect("queue");
+        }
+        let small = next(&mut server).await;
+        assert_eq!(small["params"]["reason"], "small", "{small}");
+
+        // The request in progress goes on, and so does the connection.
+        answer(&mut server, &earlier_id).await;
+        earlier.await.expect("the earlier request");
+        let ping = ClientRequest::ping();
+        let (later, ()) = join!(requests.request::<_, EmptyResult>(&ping, None), async {
+            let id = next(&mut server).await["id"].clone();
+            answer(&mut server, &id).await;
+        });
+        later.expect("the later request");
     }
 }
