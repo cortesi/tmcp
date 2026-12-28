@@ -86,7 +86,7 @@ mod tests {
             .connect_stream(client_reader, client_writer)
             .await
             .unwrap();
-        client.list_tools(None).await.ok();
+        client.list_tools(None).await.unwrap();
 
         // Verify on_connect was called
         assert_eq!(server_impl.connect_count.load(Ordering::SeqCst), 1);
@@ -186,7 +186,7 @@ mod tests {
             .connect_http(&format!("http://{addr}"))
             .await
             .unwrap();
-        client1.list_tools(None).await.ok();
+        client1.list_tools(None).await.unwrap();
 
         // Each HTTP session is its own connection with its own handler
         // lifecycle, so the first client triggers one on_connect.
@@ -206,13 +206,13 @@ mod tests {
             .connect_http(&format!("http://{addr}"))
             .await
             .unwrap();
-        client2.list_tools(None).await.ok();
+        client2.list_tools(None).await.unwrap();
 
         assert_eq!(server_impl.connect_count.load(Ordering::SeqCst), 2);
 
         // Make requests to verify connections work
-        client1.list_tools(None).await.ok();
-        client2.list_tools(None).await.ok();
+        client1.list_tools(None).await.unwrap();
+        client2.list_tools(None).await.unwrap();
 
         // Clean up
         drop(client1);
@@ -318,7 +318,7 @@ mod tests {
             .await
             .unwrap();
         client1.init().await.unwrap();
-        client1.list_tools(None).await.ok();
+        client1.list_tools(None).await.unwrap();
 
         assert_eq!(server_impl.connect_count.load(Ordering::SeqCst), 1);
 
@@ -328,7 +328,7 @@ mod tests {
             .await
             .unwrap();
         client2.init().await.unwrap();
-        client2.list_tools(None).await.ok();
+        client2.list_tools(None).await.unwrap();
 
         assert_eq!(server_impl.connect_count.load(Ordering::SeqCst), 2);
 
@@ -389,7 +389,7 @@ mod tests {
                 .connect_stream(client_reader, client_writer)
                 .await
                 .unwrap();
-            client.list_tools(None).await.ok();
+            client.list_tools(None).await.unwrap();
 
             let addrs = server_impl.connect_addrs.lock().await;
             assert_eq!(addrs.last().unwrap(), "unknown");
@@ -412,7 +412,7 @@ mod tests {
                 .connect_http(&format!("http://{addr}"))
                 .await
                 .unwrap();
-            client.list_tools(None).await.ok();
+            client.list_tools(None).await.unwrap();
 
             let addrs = server_impl.connect_addrs.lock().await;
             assert!(
