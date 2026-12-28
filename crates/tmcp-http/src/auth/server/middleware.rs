@@ -1,4 +1,5 @@
 use std::{
+    mem,
     sync::Arc,
     task::{Context, Poll},
 };
@@ -123,7 +124,10 @@ where
     }
 
     fn call(&mut self, mut request: Request<B>) -> Self::Future {
-        let mut inner = self.inner.clone();
+        // Only the service that `poll_ready` made ready can take the request,
+        // so its clone stays behind.
+        let clone = self.inner.clone();
+        let mut inner = mem::replace(&mut self.inner, clone);
         let rules = Arc::clone(&self.rules);
 
         Box::pin(async move {
@@ -160,5 +164,49 @@ fn bearer_token(headers: &http::HeaderMap) -> Option<&str> {
         Some(token)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashSet, convert::Infallible};
+
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use serde_json::Value;
+    use tower::{ServiceExt, limit::ConcurrencyLimit, service_fn};
+
+    use super::*;
+    use crate::auth::server::AuthInfo;
+
+    /// Accepts every token.
+    struct AcceptAll;
+
+    #[async_trait]
+    impl TokenValidator for AcceptAll {
+        async fn validate(&self, _token: &str) -> Result<AuthInfo, AuthError> {
+            Ok(AuthInfo {
+                subject: "user".to_owned(),
+                scopes: HashSet::new(),
+                audiences: Vec::new(),
+                extra: Value::Null,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_service_that_was_ready_takes_the_request() {
+        let config = AuthConfig::new("https://example.com", Arc::new(AcceptAll));
+        let answer = service_fn(async |_: Request<Body>| {
+            Ok::<_, Infallible>(StatusCode::NO_CONTENT.into_response())
+        });
+        // The limit panics when a service that was not ready takes a request.
+        let service = BearerAuthLayer::new(&config, "/mcp").layer(ConcurrencyLimit::new(answer, 1));
+        let request = Request::post("/mcp").header(AUTHORIZATION, "Bearer token");
+        let response = service
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
     }
 }
