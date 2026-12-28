@@ -335,22 +335,33 @@ pub mod test_transport {
     pub struct TestTransport {
         sender: mpsc::UnboundedSender<JSONRPCMessage>,
         receiver: mpsc::UnboundedReceiver<JSONRPCMessage>,
+        /// The length of a message, in bytes of JSON, from which on the
+        /// transport refuses it.
+        limit: usize,
     }
 
     impl TestTransport {
         /// Create a pair of connected test transports.
         pub fn create_pair() -> (Box<dyn Transport>, Box<dyn Transport>) {
+            Self::create_pair_with_limit(usize::MAX)
+        }
+
+        /// Create a pair that refuses each message of `limit` bytes or more,
+        /// as the codec does at its frame limit.
+        pub fn create_pair_with_limit(limit: usize) -> (Box<dyn Transport>, Box<dyn Transport>) {
             let (tx1, rx1) = mpsc::unbounded_channel();
             let (tx2, rx2) = mpsc::unbounded_channel();
 
             let transport1 = Box::new(Self {
                 sender: tx2,
                 receiver: rx1,
+                limit,
             });
 
             let transport2 = Box::new(Self {
                 sender: tx1,
                 receiver: rx2,
+                limit,
             });
 
             (transport1, transport2)
@@ -367,6 +378,7 @@ pub mod test_transport {
             Ok(Box::new(TestTransportStream {
                 sender: self.sender,
                 receiver: self.receiver,
+                limit: self.limit,
             }))
         }
     }
@@ -374,6 +386,7 @@ pub mod test_transport {
     struct TestTransportStream {
         sender: mpsc::UnboundedSender<JSONRPCMessage>,
         receiver: mpsc::UnboundedReceiver<JSONRPCMessage>,
+        limit: usize,
     }
 
     impl Stream for TestTransportStream {
@@ -402,6 +415,12 @@ pub mod test_transport {
         }
 
         fn start_send(self: Pin<&mut Self>, item: JSONRPCMessage) -> StdResult<(), Self::Error> {
+            let length = serde_json::to_vec(&item)?.len();
+            if length >= self.limit {
+                return Err(Error::InvalidMessageFormat {
+                    message: format!("{length} bytes, over the limit of the test"),
+                });
+            }
             self.sender.send(item).map_err(|_| Error::ConnectionClosed)
         }
 

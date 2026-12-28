@@ -332,7 +332,8 @@ impl Writer {
 ///
 /// A message that the transport refuses, because it is too large, fails alone
 /// and not the connection: an error response replaces a response, and an error
-/// answers a request of the server, which `requests` tracks.
+/// answers a request of the server, which `requests` tracks. A request whose ID
+/// leaves no room for an error response gets no answer.
 async fn send(
     sink: &mut SplitSink<Wire, JSONRPCMessage>,
     requests: &RequestHandler,
@@ -355,7 +356,13 @@ async fn send(
     };
     let response = error_response(id, error);
     if is_response {
-        return sink.send(JSONRPCMessage::Response(response)).await;
+        return match sink.send(JSONRPCMessage::Response(response)).await {
+            Err(error @ Error::InvalidMessageFormat { .. }) => {
+                error!("An error response was not sent: {error}");
+                Ok(())
+            }
+            outcome => outcome,
+        };
     }
     requests.handle_response(response).await;
     Ok(())
@@ -679,6 +686,113 @@ impl Connection {
         tokio::select! {
             _ = &mut task => {}
             () = overdue => task.abort(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::{
+        Arguments, ServerHandle,
+        schema::{CallToolResponse, CallToolResult, ServerDescription},
+        transport::TestTransport,
+    };
+
+    /// The frame limit of the transport of the tests.
+    const LIMIT: usize = 4096;
+
+    /// A server whose tools `result` and `error` answer with too much.
+    struct Verbose;
+
+    #[async_trait]
+    impl ServerHandler for Verbose {
+        async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("verbose").with_tools())
+        }
+
+        async fn call_tool(
+            &self,
+            _ctx: &ServerCtx,
+            name: String,
+            _arguments: Option<Arguments>,
+        ) -> Result<CallToolResponse> {
+            let text = match name.as_str() {
+                "result" => "x".repeat(LIMIT),
+                "error" => return Err(Error::InternalError("x".repeat(LIMIT))),
+                _ => name,
+            };
+            Ok(CallToolResult::new().with_text_content(text).into())
+        }
+    }
+
+    /// Serve [`Verbose`] over a transport with [`LIMIT`], and return the
+    /// server and the stream of its client.
+    async fn serve() -> (ServerHandle, Wire) {
+        let (client, server) = TestTransport::create_pair_with_limit(LIMIT);
+        let server = ServerHandle::from_transport(Server::new(|| Verbose), server)
+            .await
+            .expect("serve");
+        (server, client.framed().expect("a stream"))
+    }
+
+    /// Send `message` to the server.
+    async fn send_json(client: &mut Wire, message: Value) {
+        let message = serde_json::from_value(message).expect("a message");
+        client.send(message).await.expect("send");
+    }
+
+    /// Call the tool `name`, and return the next message of the server.
+    async fn call(client: &mut Wire, id: i64, name: &str) -> Value {
+        let call = json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }}
+        });
+        send_json(client, call).await;
+        let incoming = timeout(Duration::from_secs(5), client.next())
+            .await
+            .expect("a message in time")
+            .expect("an open connection")
+            .expect("a message");
+        serde_json::to_value(incoming.message).expect("JSON")
+    }
+
+    #[tokio::test]
+    async fn an_error_replaces_a_response_over_the_frame_limit() {
+        let (_server, mut client) = serve().await;
+        for (id, name) in [(1, "result"), (2, "error")] {
+            let refused = call(&mut client, id, name).await;
+            assert_eq!(refused["id"], id, "{refused}");
+            assert_eq!(refused["error"]["code"], -32603, "{refused}");
+        }
+        let small = call(&mut client, 3, "small").await;
+        assert_eq!(small["result"]["content"][0]["text"], "small", "{small}");
+    }
+
+    #[tokio::test]
+    async fn an_id_that_fits_in_no_response_does_not_end_the_connection() {
+        let (_server, mut client) = serve().await;
+        // The request fits in a frame, and an error response with its ID does
+        // not.
+        let id = "x".repeat(LIMIT - 64);
+        send_json(
+            &mut client,
+            json!({"jsonrpc": "2.0", "id": id, "method": "x"}),
+        )
+        .await;
+        // The second call shows that the first one did not overtake the
+        // refusal.
+        for id in [1, 2] {
+            let small = call(&mut client, id, "small").await;
+            assert_eq!(small["id"], id, "{small}");
+            assert_eq!(small["result"]["content"][0]["text"], "small", "{small}");
         }
     }
 }
