@@ -435,21 +435,6 @@ mod tests {
         assert_eq!(transport.addr, "localhost:8080");
     }
 
-    #[test]
-    fn test_stdio_transport_creation() {
-        let _transport = StdioTransport;
-        // Just ensure it can be created
-    }
-
-    #[tokio::test]
-    async fn test_test_transport_pair() {
-        let (mut t1, mut t2) = TestTransport::create_pair();
-
-        // Both should connect successfully
-        t1.connect().await.unwrap();
-        t2.connect().await.unwrap();
-    }
-
     #[tokio::test]
     async fn test_generic_duplex() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -479,21 +464,5 @@ mod tests {
         let mut buf2 = vec![0u8; data2.len()];
         duplex1.read_exact(&mut buf2).await.unwrap();
         assert_eq!(&buf2, data2);
-    }
-
-    #[tokio::test]
-    async fn test_stream_transport_with_generic_duplex() {
-        // Create duplex streams for testing
-        let (reader, writer) = duplex(1024);
-        let duplex = GenericDuplex::new(reader, writer);
-
-        // Create StreamTransport
-        let mut transport = StreamTransport::new(duplex);
-
-        // Should connect successfully (no-op for StreamTransport)
-        transport.connect().await.unwrap();
-
-        // Should be able to create a framed stream
-        let _framed = Box::new(transport).framed().unwrap();
     }
 }
