@@ -263,30 +263,32 @@ impl SseCursor {
     }
 }
 
-/// Removes the byte order mark that can open an SSE stream.
+/// Removes the byte order marks that open an SSE stream. Only one is valid,
+/// but the parser panics on any that it sees first.
 #[derive(Default)]
 struct Opening {
-    /// The first bytes, while they can still become the mark.
+    /// The last bytes, while they can still become a mark.
     held: Vec<u8>,
-    /// Whether the stream is past the mark.
+    /// Whether the stream is past the marks.
     passed: bool,
 }
 
 impl Opening {
-    /// Return the next bytes of the stream without the mark.
+    /// Return the next bytes of the stream without the marks.
     fn strip(&mut self, bytes: Bytes) -> Bytes {
         if self.passed {
             return bytes;
         }
         self.held.extend_from_slice(&bytes);
-        if self.held.len() < BYTE_ORDER_MARK.len() && BYTE_ORDER_MARK.starts_with(&self.held) {
+        let mut first = Bytes::from(mem::take(&mut self.held));
+        while first.starts_with(BYTE_ORDER_MARK) {
+            first.advance(BYTE_ORDER_MARK.len());
+        }
+        if BYTE_ORDER_MARK.starts_with(&first) {
+            self.held = first.into();
             return Bytes::new();
         }
         self.passed = true;
-        let mut first = Bytes::from(mem::take(&mut self.held));
-        if first.starts_with(BYTE_ORDER_MARK) {
-            first.advance(BYTE_ORDER_MARK.len());
-        }
         first
     }
 }
@@ -362,10 +364,15 @@ pub async fn run_event_stream(connection: &Connection) {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+
+    use futures::stream;
+    use reqwest::Body;
+
     use super::*;
 
     #[test]
-    fn a_byte_order_mark_is_removed_only_from_the_start() {
+    fn byte_order_marks_are_removed_only_from_the_start() {
         for (chunks, rest) in [
             (vec!["\u{feff}data".as_bytes()], "data"),
             (vec![b"\xEF", b"", b"\xBB", b"\xBFda", b"ta"], "data"),
@@ -376,8 +383,9 @@ mod tests {
                     "\u{feff}".as_bytes().get(1..).unwrap(),
                     "\u{feff}".as_bytes(),
                 ],
-                "\u{feff}",
+                "",
             ),
+            (vec![b"data", "\u{feff}".as_bytes()], "data\u{feff}"),
             (vec![b"\xEF", b"\xBC\x9A"], "\u{ff1a}"),
         ] {
             let mut opening = Opening::default();
@@ -386,6 +394,30 @@ mod tests {
                 .flat_map(|chunk| opening.strip(Bytes::copy_from_slice(chunk)))
                 .collect();
             assert_eq!(str::from_utf8(&read), Ok(rest), "{chunks:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_can_open_with_several_byte_order_marks() {
+        let event = "data: {\"jsonrpc\": \"2.0\", \"id\": 1, \"result\": {}}\n\n";
+        for marks in 0..4 {
+            let text = "\u{feff}".repeat(marks) + event;
+            for size in [1, 2, 3, 4, text.len()] {
+                let chunks: Vec<_> = text
+                    .as_bytes()
+                    .chunks(size)
+                    .map(|chunk| Ok::<_, Infallible>(Bytes::copy_from_slice(chunk)))
+                    .collect();
+                let body = Body::wrap_stream(stream::iter(chunks));
+                let response = Response::from(http::Response::new(body));
+                let mut messages = 0;
+                let count = |_| {
+                    messages += 1;
+                    false
+                };
+                SseCursor::default().read(response, count).await.unwrap();
+                assert_eq!(messages, 1, "{marks} marks in chunks of {size}");
+            }
         }
     }
 
