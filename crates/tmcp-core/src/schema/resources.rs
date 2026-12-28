@@ -1,6 +1,6 @@
 //! Resource types and helpers.
 
-use std::{fs, path::Path, result::Result as StdResult};
+use std::{fs, path::Path, result::Result as StdResult, string::FromUtf8Error};
 
 use base64::{Engine, engine::general_purpose::STANDARD as Base64Standard};
 use mime_guess::mime::{APPLICATION, TEXT};
@@ -420,61 +420,35 @@ impl ResourceContents {
         let path = path.as_ref();
         let contents = fs::read(path)?;
         let mime_type = mime_guess::from_path(path).first_or_octet_stream();
-        let uri_string = uri.into();
-
-        // Determine if the content should be treated as text or binary
-        // Based on the MIME type's primary type
-        match mime_type.type_() {
-            TEXT | APPLICATION => {
-                // Try to read as UTF-8 text
-                match String::from_utf8(contents.clone()) {
-                    Ok(text) => {
-                        // Special handling for common text-based application
-                        // types
-                        let is_text_app = mime_type.subtype() == "json"
-                            || mime_type.subtype() == "xml"
-                            || mime_type.subtype() == "javascript"
-                            || mime_type.subtype() == "x-yaml"
-                            || mime_type.subtype() == "yaml";
-
-                        if mime_type.type_() == TEXT || is_text_app {
-                            Ok(Self::Text(TextResourceContents {
-                                uri: uri_string,
-                                mime_type: Some(mime_type.to_string()),
-                                text,
-                                _meta: None,
-                            }))
-                        } else {
-                            // Binary application type
-                            Ok(Self::Blob(BlobResourceContents {
-                                uri: uri_string,
-                                mime_type: Some(mime_type.to_string()),
-                                blob: Base64Standard.encode(text.as_bytes()),
-                                _meta: None,
-                            }))
-                        }
-                    }
-                    Err(_) => {
-                        // Not valid UTF-8, treat as binary
-                        Ok(Self::Blob(BlobResourceContents {
-                            uri: uri_string,
-                            mime_type: Some(mime_type.to_string()),
-                            blob: Base64Standard.encode(&contents),
-                            _meta: None,
-                        }))
-                    }
-                }
-            }
-            _ => {
-                // All other types (IMAGE, AUDIO, VIDEO, etc.) are binary
-                Ok(Self::Blob(BlobResourceContents {
-                    uri: uri_string,
-                    mime_type: Some(mime_type.to_string()),
-                    blob: Base64Standard.encode(&contents),
-                    _meta: None,
-                }))
-            }
-        }
+        let is_text = match mime_type.type_() {
+            TEXT => true,
+            APPLICATION => matches!(
+                mime_type.subtype().as_str(),
+                "json" | "xml" | "javascript" | "x-yaml" | "yaml"
+            ),
+            _ => false,
+        };
+        let text = if is_text {
+            String::from_utf8(contents).map_err(FromUtf8Error::into_bytes)
+        } else {
+            Err(contents)
+        };
+        let uri = uri.into();
+        let mime_type = Some(mime_type.to_string());
+        Ok(match text {
+            Ok(text) => Self::Text(TextResourceContents {
+                uri,
+                mime_type,
+                text,
+                _meta: None,
+            }),
+            Err(bytes) => Self::Blob(BlobResourceContents {
+                uri,
+                mime_type,
+                blob: Base64Standard.encode(bytes),
+                _meta: None,
+            }),
+        })
     }
 }
 

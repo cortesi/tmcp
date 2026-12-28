@@ -89,6 +89,24 @@ mod tests {
     }
 
     #[test]
+    fn only_utf8_in_a_text_type_is_text() {
+        let directory = temp_dir();
+        for (name, data) in [
+            ("tmcp_not_utf8.txt", b"\xff\xfe".as_slice()),
+            ("tmcp_ascii.pdf", b"%PDF-1.7".as_slice()),
+        ] {
+            let file = directory.join(name);
+            fs::write(&file, data).unwrap();
+            let contents = ResourceContents::from_file(&file, "file://test").unwrap();
+            fs::remove_file(&file).unwrap();
+            let ResourceContents::Blob(blob) = contents else {
+                panic!("expected blob content for {name}");
+            };
+            assert_eq!(blob.blob_bytes().unwrap(), data);
+        }
+    }
+
+    #[test]
     fn test_read_multiple_files() {
         // Create temporary files
         let temp_dir = temp_dir();
