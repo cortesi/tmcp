@@ -398,17 +398,20 @@ mod tests {
                 let server = server.clone();
                 tokio::spawn(async move {
                     let group = if i % 2 == 0 { "file_ops" } else { "network" };
-                    let _ = server.tools.activate_group(group).await.unwrap_or(false);
+                    server.tools.activate_group(group).await.unwrap()
                 })
             })
             .collect();
 
+        let mut changes = 0;
         for handle in handles {
-            handle.await.unwrap();
+            changes += usize::from(handle.await.unwrap());
         }
 
-        let groups = server.tools.list_groups();
-        assert!(groups.iter().any(|g| g.active));
+        // Only the first activation of each group is a change.
+        assert_eq!(changes, 2);
+        assert!(server.tools.is_group_active("file_ops"));
+        assert!(server.tools.is_group_active("network"));
     }
 
     /// Return the context of a modern request on `ctx`.
