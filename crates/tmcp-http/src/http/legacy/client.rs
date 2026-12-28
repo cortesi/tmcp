@@ -3,6 +3,7 @@
 //! of the SSE streams that end early.
 
 use std::{
+    mem,
     pin::pin,
     str,
     sync::{Arc, Mutex, MutexGuard},
@@ -10,6 +11,7 @@ use std::{
 };
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use bytes::{Buf, Bytes};
 use eventsource_stream::Eventsource;
 use futures::{StreamExt, TryStreamExt};
 use reqwest::Response;
@@ -33,6 +35,8 @@ const RECONNECT_MAX: Duration = Duration::from_secs(30);
 const MAX_RESUMPTIONS: u32 = 5;
 /// Longer than any line with a valid `retry` field.
 const RETRY_LINE: usize = 32;
+/// The byte order mark, which can open an SSE stream and is no part of it.
+const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 
 /// The session of one connection. It is empty until a server answers an
 /// `initialize` request, and so stays empty on a modern connection.
@@ -170,13 +174,16 @@ impl SseCursor {
         response: Response,
         mut take: impl FnMut(JSONRPCMessage) -> bool,
     ) -> Result<()> {
-        // The parser drops a `retry` field that comes without data.
+        // The parser panics on a byte order mark, and drops a `retry` field
+        // that comes without data.
+        let mut opening = Opening::default();
         let mut fields = RetryFields {
             line: Vec::new(),
             retry: Arc::clone(&self.retry),
         };
         let bytes = response
             .bytes_stream()
+            .map_ok(move |bytes| opening.strip(bytes))
             .inspect_ok(move |bytes| fields.read(bytes));
         let mut events = pin!(bytes.eventsource());
         while let Some(event) = events.next().await {
@@ -256,6 +263,34 @@ impl SseCursor {
     }
 }
 
+/// Removes the byte order mark that can open an SSE stream.
+#[derive(Default)]
+struct Opening {
+    /// The first bytes, while they can still become the mark.
+    held: Vec<u8>,
+    /// Whether the stream is past the mark.
+    passed: bool,
+}
+
+impl Opening {
+    /// Return the next bytes of the stream without the mark.
+    fn strip(&mut self, bytes: Bytes) -> Bytes {
+        if self.passed {
+            return bytes;
+        }
+        self.held.extend_from_slice(&bytes);
+        if self.held.len() < BYTE_ORDER_MARK.len() && BYTE_ORDER_MARK.starts_with(&self.held) {
+            return Bytes::new();
+        }
+        self.passed = true;
+        let mut first = Bytes::from(mem::take(&mut self.held));
+        if first.starts_with(BYTE_ORDER_MARK) {
+            first.advance(BYTE_ORDER_MARK.len());
+        }
+        first
+    }
+}
+
 /// Reads the `retry` fields from the bytes of an SSE stream.
 struct RetryFields {
     /// The start of the current line.
@@ -328,6 +363,31 @@ pub async fn run_event_stream(connection: &Connection) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_byte_order_mark_is_removed_only_from_the_start() {
+        for (chunks, rest) in [
+            (vec!["\u{feff}data".as_bytes()], "data"),
+            (vec![b"\xEF", b"", b"\xBB", b"\xBFda", b"ta"], "data"),
+            (vec![b"d", b"ata"], "data"),
+            (
+                vec![
+                    b"\xEF",
+                    "\u{feff}".as_bytes().get(1..).unwrap(),
+                    "\u{feff}".as_bytes(),
+                ],
+                "\u{feff}",
+            ),
+            (vec![b"\xEF", b"\xBC\x9A"], "\u{ff1a}"),
+        ] {
+            let mut opening = Opening::default();
+            let read: Vec<u8> = chunks
+                .iter()
+                .flat_map(|chunk| opening.strip(Bytes::copy_from_slice(chunk)))
+                .collect();
+            assert_eq!(str::from_utf8(&read), Ok(rest), "{chunks:?}");
+        }
+    }
 
     #[test]
     fn retry_fields_are_read_across_chunks_and_line_ends() {

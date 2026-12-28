@@ -20,7 +20,6 @@ use std::{
 
 use async_trait::async_trait;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
-use eventsource_stream::Eventsource;
 use futures::{Sink, Stream, StreamExt, channel::mpsc};
 use reqwest::{Client as HttpClient, Response, redirect::Policy};
 use serde_json::{Map, Value};
@@ -738,7 +737,7 @@ async fn read_result(response: Response, id: &RequestId) -> Option<Map<String, V
     if !response.status().is_success() {
         return None;
     }
-    let result_of = |message: JSONRPCMessage| match message {
+    let result_of = |message| match message {
         JSONRPCMessage::Response(JSONRPCResponse::Result(response)) if &response.id == id => {
             Some(Some(response.result.other))
         }
@@ -748,15 +747,13 @@ async fn read_result(response: Response, id: &RequestId) -> Option<Map<String, V
     if !is_event_stream(&response) {
         return response.json().await.ok().and_then(result_of)?;
     }
-    let mut events = Box::pin(response.bytes_stream().eventsource());
-    while let Some(Ok(event)) = events.next().await {
-        if let Ok(message) = serde_json::from_str(&event.data)
-            && let Some(result) = result_of(message)
-        {
-            return result;
-        }
-    }
-    None
+    let mut result = None;
+    let take = |message| {
+        result = result_of(message);
+        result.is_some()
+    };
+    SseCursor::default().read(response, take).await.ok();
+    result?
 }
 
 #[cfg(test)]

@@ -863,6 +863,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_response_stream_can_open_with_a_byte_order_mark() {
+        let url = stub(|body| match body["method"].as_str() {
+            Some("tools/list") => {
+                let response = json!({
+                    "jsonrpc": "2.0", "id": body["id"],
+                    "result": {"resultType": "complete", "tools": []},
+                });
+                closing_stream(&format!("\u{feff}data: {response}\n\n")).into()
+            }
+            _ => handshake(body),
+        })
+        .await;
+        let client = connect(&url, SupportedProtocolVersions::modern_only())
+            .await
+            .expect("connect");
+        timeout(PROMPT, client.list_tools(None))
+            .await
+            .expect("a prompt response")
+            .expect("the stream has the response");
+    }
+
+    #[tokio::test]
     async fn a_response_that_does_not_answer_fails_the_request() {
         let url = stub(|body| match body["method"].as_str() {
             Some("tools/list") => {
