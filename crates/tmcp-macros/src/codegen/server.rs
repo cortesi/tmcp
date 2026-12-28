@@ -1,5 +1,7 @@
 //! Expansion of `#[mcp_server]` impl blocks.
 
+use std::collections::HashSet;
+
 use heck::ToSnakeCase;
 use proc_macro2::TokenStream;
 use quote::{ToTokens, format_ident, quote};
@@ -104,10 +106,11 @@ fn check_arguments(args: &ServerMacroArgs, info: &ServerInfo, impl_block: &ItemI
             "tool_state_param requires tool_state_fn",
         ));
     }
+    let mut names: HashSet<_> = info.tools.iter().map(|tool| tool.name.clone()).collect();
     if let Some(path) = args
         .tools
         .iter()
-        .find(|path| info.tools.iter().any(|tool| tool.name == path_name(path)))
+        .find(|path| !names.insert(path_name(path)))
     {
         return Err(Error::new(
             path.span(),

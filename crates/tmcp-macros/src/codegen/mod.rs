@@ -221,16 +221,14 @@ mod tests {
             }
         };
 
-        let result = expand_mcp_server(
-            quote! { tools = [concern::echo], tool_state_fn = state },
-            &input,
-        );
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("duplicate tool name `echo`")
-        );
+        for (tools, name) in [
+            (quote! { [concern::echo] }, "echo"),
+            (quote! { [concern::list, other::list] }, "list"),
+        ] {
+            let error = expand_mcp_server(quote! { tools = #tools, tool_state_fn = state }, &input)
+                .unwrap_err();
+            assert_eq!(error.to_string(), format!("duplicate tool name `{name}`"));
+        }
     }
 
     #[test]
