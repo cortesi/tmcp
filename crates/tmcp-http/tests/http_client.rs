@@ -885,6 +885,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_media_type_of_a_response_stream_has_no_case() {
+        let url = stub(|body| match body["method"].as_str() {
+            Some("tools/list") => {
+                let response = json!({
+                    "jsonrpc": "2.0", "id": body["id"],
+                    "result": {"resultType": "complete", "tools": []},
+                });
+                let media_type = [(header::CONTENT_TYPE, "Text/Event-Stream")];
+                (media_type, format!("data: {response}\n\n"))
+                    .into_response()
+                    .into()
+            }
+            _ => handshake(body),
+        })
+        .await;
+        let client = connect(&url, SupportedProtocolVersions::modern_only())
+            .await
+            .expect("connect");
+        client.list_tools(None).await.expect("the tools");
+    }
+
+    #[tokio::test]
     async fn a_response_that_does_not_answer_fails_the_request() {
         let url = stub(|body| match body["method"].as_str() {
             Some("tools/list") => {

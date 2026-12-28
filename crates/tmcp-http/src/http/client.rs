@@ -690,7 +690,7 @@ fn is_event_stream(response: &Response) -> bool {
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("text/event-stream"))
+        .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/event-stream"))
 }
 
 /// Return the JSON-RPC error with which the server refused the POST of
