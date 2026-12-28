@@ -61,7 +61,7 @@ impl Outlet {
 }
 
 /// Convert the error of a bounded notification queue.
-fn send_error<T>(error: &TrySendError<T>) -> Error {
+pub fn send_error<T>(error: &TrySendError<T>) -> Error {
     match error {
         TrySendError::Full(_) => Error::Transport("Notification queue full".into()),
         TrySendError::Closed(_) => Error::ConnectionClosed,

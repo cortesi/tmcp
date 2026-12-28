@@ -12,7 +12,7 @@ use http::Extensions;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use tokio::{
-    sync::mpsc::{self, error::TrySendError},
+    sync::mpsc,
     time::{Instant, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
@@ -31,7 +31,7 @@ use crate::{
     server::{
         dispatch::Shared,
         held::Held,
-        scope::{Outlet, Scope},
+        scope::{Outlet, Scope, send_error},
     },
 };
 
@@ -122,8 +122,7 @@ impl ClientCtx {
     pub fn notify(&self, notification: schema::ClientNotification) -> Result<()> {
         self.notification_tx
             .try_send(notification)
-            .map_err(|err| notification_send_error(&err))?;
-        Ok(())
+            .map_err(|err| send_error(&err))
     }
 
     /// Return the ID of the server request that this context handles.
@@ -990,14 +989,6 @@ fn input_request(request: &schema::ServerRequest) -> Result<schema::InputRequest
             });
         }
     })
-}
-
-/// Convert a bounded notification queue error into the crate error type.
-fn notification_send_error<T>(err: &TrySendError<T>) -> Error {
-    match err {
-        TrySendError::Full(_) => Error::Transport("Notification queue full".into()),
-        TrySendError::Closed(_) => Error::ConnectionClosed,
-    }
 }
 
 #[cfg(test)]
