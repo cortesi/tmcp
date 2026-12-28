@@ -962,6 +962,7 @@ fn value_inline(value: &Value) -> String {
         Value::Null => "null".to_owned(),
         Value::Bool(value) => value.to_string(),
         Value::Number(value) => value.to_string(),
+        Value::Array(items) if items.is_empty() => "[]".to_owned(),
         Value::Array(items) => items
             .iter()
             .map(value_inline)
@@ -1085,6 +1086,21 @@ mod tests {
             render_mcp_api_value(&api, RenderTheme::new(McpApiRenderOptions { color: true }));
 
         assert!(rendered.contains("\x1b["));
+    }
+
+    #[test]
+    fn an_empty_array_is_visible() {
+        let rendered = render_plain(&json!({
+            "tools": [{
+                "name": "eval",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"tags": {"type": "array", "default": []}}
+                }
+            }]
+        }));
+
+        assert!(rendered.contains("Default: []\n"), "{rendered}");
     }
 
     fn render_plain(api: &Value) -> String {
