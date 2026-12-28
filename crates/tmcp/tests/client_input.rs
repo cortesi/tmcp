@@ -17,7 +17,10 @@ mod tests {
         },
         testutils::{WireConnection, make_duplex_pair},
     };
-    use tokio::{sync::mpsc, time::Instant};
+    use tokio::{
+        sync::mpsc,
+        time::{Instant, timeout},
+    };
 
     /// A form that asks for a name.
     fn name_form() -> ElicitRequestParams {
@@ -206,6 +209,57 @@ mod tests {
             let result = client.call_tool("wait", Arguments::new()).await.unwrap();
             assert_eq!(result.text(), Some("ready"));
         }
+    }
+
+    /// A server whose tool reports each run, and is never ready.
+    struct Never(mpsc::UnboundedSender<()>);
+
+    #[async_trait]
+    impl ServerHandler for Never {
+        async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
+            Ok(ServerDescription::new("never").with_tools())
+        }
+
+        async fn call_tool(
+            &self,
+            _ctx: &ServerCtx,
+            _name: String,
+            _arguments: Option<Arguments>,
+        ) -> Result<CallToolResponse> {
+            self.0.send(()).expect("the test listens");
+            Err(InputRequiredResult::new().with_state(&"later")?.into())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_request_with_only_a_state_does_not_run_again() {
+        let (runs_tx, mut runs) = mpsc::unbounded_channel();
+        let mut conn = WireConnection::start(move || Never(runs_tx.clone()))
+            .await
+            .expect("start server");
+        conn.send(&json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "wire", "version": "1"}
+            }
+        }))
+        .await;
+        assert_eq!(conn.recv().await["id"], 0);
+        conn.send(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "wait"}
+        }))
+        .await;
+        runs.recv().await.expect("the first run");
+        conn.send(&json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}
+        }))
+        .await;
+        // The clock is virtual, and jumps past each pause between two runs.
+        timeout(Duration::from_secs(60), runs.recv())
+            .await
+            .expect_err("no second run");
     }
 
     /// Connect an answering client of `versions` to an asking server of the

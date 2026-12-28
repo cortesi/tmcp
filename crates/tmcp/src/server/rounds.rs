@@ -3,7 +3,7 @@
 
 use futures::future::try_join_all;
 use serde_json::Value;
-use tokio::time::sleep;
+use tokio::{select, time::sleep};
 
 use super::{dispatch::check_input_requests, held::DEFAULT_LIFETIME};
 use crate::{
@@ -19,7 +19,8 @@ const MAX_INPUT_ROUNDS: usize = 32;
 /// results.
 ///
 /// Each round asks the client for every input at the same time, and runs the
-/// handler again with the answers and its state.
+/// handler again with the answers and its state. A cancelled request starts no
+/// other round.
 pub async fn run<H: ServerHandler + ?Sized>(
     handler: &H,
     ctx: &ServerCtx,
@@ -40,7 +41,10 @@ pub async fn run<H: ServerHandler + ?Sized>(
         rounds += 1;
         check_input_requests(&input)?;
         if input.input_requests.is_empty() {
-            sleep(state_retry_pause(rounds)).await;
+            select! {
+                () = sleep(state_retry_pause(rounds)) => {}
+                () = ctx.cancelled() => return Err(ctx.cancelled_error()),
+            }
         }
         let asks = input.input_requests.iter().map(|(key, ask)| async move {
             let request = match ask {
