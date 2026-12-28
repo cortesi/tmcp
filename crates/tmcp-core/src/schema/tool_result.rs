@@ -342,8 +342,9 @@ impl CallToolResult {
         {
             return Some(message.to_owned());
         }
-        if !self.content.is_empty() {
-            return Some(self.all_text());
+        let text = self.all_text();
+        if !text.is_empty() {
+            return Some(text);
         }
         Some("tool returned an error".to_owned())
     }
@@ -661,6 +662,20 @@ mod tests {
             serde_json::to_value(CallToolResult::error("oops")).unwrap(),
             json!({"content": [{"type": "text", "text": "oops"}], "isError": true})
         );
+    }
+
+    #[test]
+    fn an_error_result_always_has_a_message() {
+        let error = CallToolResult::new().with_is_error(true);
+        let image = ContentBlock::image("AA==", "image/png");
+        for (result, message) in [
+            (CallToolResult::error("oops"), "oops"),
+            (error.clone(), "tool returned an error"),
+            (error.with_content(image), "tool returned an error"),
+        ] {
+            assert_eq!(result.error_message().as_deref(), Some(message));
+        }
+        assert_eq!(CallToolResult::new().error_message(), None);
     }
 
     #[test]
