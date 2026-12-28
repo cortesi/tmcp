@@ -315,7 +315,7 @@ fn parse_icons_from_expr(expr: &Expr) -> Result<Vec<String>> {
 fn parse_output_schema_type(expr: &Expr) -> Result<syn::Type> {
     match expr {
         Expr::Path(path) => Ok(syn::Type::Path(syn::TypePath {
-            qself: None,
+            qself: path.qself.clone(),
             path: path.path.clone(),
         })),
         Expr::Group(group) => parse_output_schema_type(group.expr.as_ref()),
@@ -892,6 +892,19 @@ mod tests {
         let tool = result.unwrap();
         assert_eq!(tool.name, "test_tool");
         assert_eq!(tool.docs, "This is a test tool");
+    }
+
+    #[test]
+    fn an_output_schema_can_be_an_associated_type() {
+        let method: syn::ImplItemFn = syn::parse_quote! {
+            #[tool(output_schema = <Params as Api>::Output)]
+            async fn test_tool(&self, params: Params) -> Result<schema::CallToolResult> {
+                Ok(schema::CallToolResult::new())
+            }
+        };
+        let tool = parse_tool_method(&method).unwrap().unwrap();
+        let output: syn::Type = syn::parse_quote!(<Params as Api>::Output);
+        assert_eq!(tool.attrs.output_schema, Some(output));
     }
 
     #[test]
