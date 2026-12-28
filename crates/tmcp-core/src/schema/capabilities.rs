@@ -83,7 +83,11 @@ impl ClientCapabilities {
             }
         }
         if let Some(elicitation) = &other.elicitation {
-            if elicitation.supports_form() {
+            // A set that names no mode has form mode only until the URL mode
+            // joins it.
+            let own = self.elicitation.as_ref();
+            if elicitation.supports_form() || own.is_some_and(ElicitationCapability::supports_form)
+            {
                 caps = caps.with_elicitation();
             }
             if elicitation.url.is_some() {
@@ -436,6 +440,15 @@ mod tests {
         let encoded = |missing: Option<ClientCapabilities>| serde_json::to_value(missing).unwrap();
         let bare: ClientCapabilities = serde_json::from_value(json!({"elicitation": {}})).unwrap();
         assert!(bare.missing(&none().with_elicitation()).is_none());
+        for both in [
+            bare.union(&none().with_elicitation_url()),
+            none().with_elicitation_url().union(&bare),
+        ] {
+            assert_eq!(
+                encoded(Some(both)),
+                json!({"elicitation": {"form": {}, "url": {}}})
+            );
+        }
         assert_eq!(
             encoded(bare.missing(&none().with_elicitation().with_elicitation_url())),
             json!({"elicitation": {"url": {}}})
