@@ -160,6 +160,7 @@ fn bearer_token(headers: &http::HeaderMap) -> Option<&str> {
     let authorization = headers.get(AUTHORIZATION)?;
     let authorization = authorization.to_str().ok()?;
     let (scheme, token) = authorization.split_once(' ')?;
+    let token = token.trim_start_matches(' ');
     if scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() {
         Some(token)
     } else {
@@ -172,7 +173,7 @@ mod tests {
     use std::{collections::HashSet, convert::Infallible};
 
     use async_trait::async_trait;
-    use axum::body::Body;
+    use axum::{body::Body, http::HeaderMap};
     use serde_json::Value;
     use tower::{ServiceExt, limit::ConcurrencyLimit, service_fn};
 
@@ -191,6 +192,20 @@ mod tests {
                 audiences: Vec::new(),
                 extra: Value::Null,
             })
+        }
+    }
+
+    #[test]
+    fn a_bearer_token_follows_one_or_more_spaces() {
+        for (value, token) in [
+            ("Bearer abc", Some("abc")),
+            ("bearer   abc", Some("abc")),
+            ("Bearer ", None),
+            ("Bearer", None),
+            ("Basic abc", None),
+        ] {
+            let headers = HeaderMap::from_iter([(AUTHORIZATION, value.parse().unwrap())]);
+            assert_eq!(bearer_token(&headers), token, "{value:?}");
         }
     }
 
