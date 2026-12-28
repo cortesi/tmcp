@@ -579,6 +579,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lost_token_request_says_what_failed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        // Close each connection without an answer.
+        tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+        let config = OAuth2Config {
+            client_id: "client".to_owned(),
+            auth_url: format!("{origin}/authorize"),
+            token_url: format!("{origin}/token"),
+            redirect_url: REDIRECT.to_owned(),
+            ..OAuth2Config::default()
+        };
+        let error = sign_in(&OAuth2Client::new(config).unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(&format!("{origin}/token")),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_code_exchange_has_a_deadline() {
         let origin =
             listen(Router::new().route("/token", post(|| async { pending::<StatusCode>().await })))

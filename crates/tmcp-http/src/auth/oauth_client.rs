@@ -663,6 +663,8 @@ impl OAuth2Client {
                         description.unwrap_or("no description")
                     )
                 }
+                // Its own message does not name the cause.
+                RequestTokenError::Request(error) => format!("{action} failed: {error}"),
                 error => format!("{action} failed: {error}"),
             })
         })
