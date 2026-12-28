@@ -416,15 +416,10 @@ impl CallToolResult {
 
     /// Extract the first text block and parse it as JSON.
     fn extract_first_json_text(&self) -> Result<ExtractedToolResult<'_>, ToolResultExtractError> {
-        let text = self
-            .content
-            .iter()
-            .find_map(|block| match block {
-                ContentBlock::Text(text) => Some(text.text.as_str()),
-                _ => None,
-            })
-            .ok_or(ToolResultExtractError::MissingTextContent)?;
-        parse_json_text(text)
+        parse_json_text(
+            self.text()
+                .ok_or(ToolResultExtractError::MissingTextContent)?,
+        )
     }
 
     /// Extract the natural automatic result shape.
