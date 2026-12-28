@@ -200,15 +200,32 @@ pub fn serve_request<C: ClientHandler + 'static>(
 
 /// Send a response to the server, until `cancelled` resolves: the server can
 /// leave while the response waits for the transport.
+///
+/// An error response replaces a response that the transport refuses, because
+/// it is too large.
 pub async fn send_response(
     requests: RequestHandler,
     cancelled: impl Future<Output = ()>,
     response: JSONRPCResponse,
 ) {
+    let send = async {
+        let id = RequestHandler::response_id(&response);
+        let sent = requests.send_message(JSONRPCMessage::Response(response));
+        match (sent.await, id) {
+            (Err(error @ Error::InvalidMessageFormat { .. }), Some(id)) => {
+                error!("A response was not sent: {error}");
+                let refusal = jsonrpc_response::<()>(id, Err(error));
+                requests
+                    .send_message(JSONRPCMessage::Response(refusal))
+                    .await
+            }
+            (sent, _) => sent,
+        }
+    };
     tokio::select! {
         biased;
         () = cancelled => {}
-        sent = requests.send_message(JSONRPCMessage::Response(response)) => {
+        sent = send => {
             if let Err(e) = sent {
                 error!("Failed to send response to server: {}", e);
             }
