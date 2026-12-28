@@ -538,34 +538,13 @@ fn force_object_schema(value: &mut Value) {
     let has_object_shape = map.contains_key("properties")
         || map.contains_key("required")
         || map.contains_key("additionalProperties");
-
-    match map.get_mut("type") {
-        Some(Value::String(ty)) => {
-            if ty != "object" && has_object_shape {
-                *ty = "object".to_string();
-            }
-        }
-        Some(Value::Array(types)) => {
-            let has_object = types
-                .iter()
-                .any(|v| matches!(v, Value::String(s) if s == "object"));
-            if has_object || has_object_shape {
-                map.insert("type".to_string(), Value::String("object".to_string()));
-            }
-        }
-        Some(_) => {
-            if has_object_shape {
-                map.insert("type".to_string(), Value::String("object".to_string()));
-            }
-        }
-        None => {
-            if has_object_shape {
-                map.insert("type".to_string(), Value::String("object".to_string()));
-            }
-        }
-    }
-
-    if matches!(map.get("type"), Some(Value::String(s)) if s == "object") {
+    let names_object = match map.get("type") {
+        Some(Value::Array(types)) => types.iter().any(|name| name == "object"),
+        Some(name) => name == "object",
+        None => false,
+    };
+    if has_object_shape || names_object {
+        map.insert("type".to_owned(), Value::from("object"));
         map.entry("properties")
             .or_insert_with(|| Value::Object(Default::default()));
     }
