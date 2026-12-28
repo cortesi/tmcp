@@ -321,6 +321,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_method_param_does_not_select_the_method() {
+        // The server does not advertise prompts, so it knows no `prompts/list`.
+        let mut conn = start(SupportedProtocolVersions::default()).await;
+        let params = json!({"method": "prompts/list"});
+        let response = modern(&mut conn, 1, "tools/list", params).await;
+        assert_eq!(response["result"]["tools"][0]["name"], "echo", "{response}");
+    }
+
+    #[tokio::test]
     async fn any_unknown_version_string_is_refused_with_the_supported_ones() {
         let mut conn = start(SupportedProtocolVersions::default()).await;
         for version in ["v999.0.0", "DRAFT-2027-v1", ""] {

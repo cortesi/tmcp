@@ -14,11 +14,9 @@ pub fn parse_typed_request<T>(method: &str, params: Option<RequestParams>) -> Re
 where
     T: DeserializeOwned,
 {
-    let mut object = serde_json::Map::new();
+    let mut object = params.map(params_object).transpose()?.unwrap_or_default();
+    // A param can have the name `method`, and the envelope names the method.
     object.insert("method".to_string(), Value::String(method.to_string()));
-    if let Some(params) = params {
-        object.extend(params_object(params)?);
-    }
     serde_json::from_value(Value::Object(object)).map_err(|err| classify_parse_error(method, &err))
 }
 
@@ -57,14 +55,12 @@ where
     T: DeserializeOwned,
 {
     let method = notification.method;
-    let mut object = serde_json::Map::new();
-    object.insert("method".to_string(), Value::String(method.clone()));
-    if let Some(params) = notification.params {
-        if let Some(meta) = params._meta {
-            object.insert("_meta".to_string(), Value::Object(meta));
-        }
-        object.extend(params.other);
+    let params = notification.params.unwrap_or_default();
+    let mut object = params.other;
+    if let Some(meta) = params._meta {
+        object.insert("_meta".to_string(), Value::Object(meta));
     }
+    object.insert("method".to_string(), Value::String(method.clone()));
     serde_json::from_value(Value::Object(object)).map_err(|err| classify_parse_error(&method, &err))
 }
 
@@ -282,5 +278,35 @@ pub fn error_object(era: Era, error: &Error) -> ErrorObject {
         code,
         message,
         data,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_method_param_does_not_replace_the_method() {
+        let params = json!({"method": "tools/call", "name": "echo"});
+        let params = serde_json::from_value(params).expect("params");
+        let request: ClientRequest =
+            parse_typed_request("tools/list", Some(params)).expect("a request");
+        assert!(
+            matches!(request, ClientRequest::ListTools { .. }),
+            "{request:?}"
+        );
+
+        let params = json!({"method": "notifications/cancelled", "requestId": 1});
+        let notification: ClientNotification = parse_typed_notification(Notification {
+            method: "notifications/roots/list_changed".to_owned(),
+            params: Some(serde_json::from_value(params).expect("params")),
+        })
+        .expect("a notification");
+        assert!(
+            matches!(notification, ClientNotification::RootsListChanged { .. }),
+            "{notification:?}"
+        );
     }
 }
