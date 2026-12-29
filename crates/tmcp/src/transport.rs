@@ -62,6 +62,11 @@ pub trait Transport: Send + Sync {
 }
 
 /// Trait for a bidirectional stream of JSON-RPC messages.
+///
+/// A sink that cannot carry one message, because it is too large, refuses it
+/// with [`Error::InvalidMessageFormat`] and stays usable: the message fails or
+/// is dropped alone, and the connection goes on. Every other error of the sink
+/// means that the transport failed.
 pub trait TransportStream:
     Stream<Item = Result<IncomingMessage>> + Sink<JSONRPCMessage, Error = Error> + Send + Unpin
 {
@@ -321,6 +326,7 @@ pub use test_transport::TestTransport;
 #[cfg(test)]
 pub mod test_transport {
     use std::{
+        mem,
         pin::Pin,
         result::Result as StdResult,
         task::{Context, Poll},
@@ -330,6 +336,7 @@ pub mod test_transport {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::codec::check_length;
 
     /// Test transport for unit testing.
     pub struct TestTransport {
@@ -376,7 +383,8 @@ pub mod test_transport {
 
         fn framed(self: Box<Self>) -> Result<Box<dyn TransportStream>> {
             Ok(Box::new(TestTransportStream {
-                sender: self.sender,
+                sender: Some(self.sender),
+                written: Vec::new(),
                 receiver: self.receiver,
                 limit: self.limit,
             }))
@@ -384,7 +392,10 @@ pub mod test_transport {
     }
 
     struct TestTransportStream {
-        sender: mpsc::UnboundedSender<JSONRPCMessage>,
+        /// Where the messages go, until the sink closes.
+        sender: Option<mpsc::UnboundedSender<JSONRPCMessage>>,
+        /// The messages that no flush has delivered yet.
+        written: Vec<JSONRPCMessage>,
         receiver: mpsc::UnboundedReceiver<JSONRPCMessage>,
         limit: usize,
     }
@@ -414,28 +425,33 @@ pub mod test_transport {
             Poll::Ready(Ok(()))
         }
 
-        fn start_send(self: Pin<&mut Self>, item: JSONRPCMessage) -> StdResult<(), Self::Error> {
-            let length = serde_json::to_vec(&item)?.len();
-            if length >= self.limit {
-                return Err(Error::InvalidMessageFormat {
-                    message: format!("{length} bytes, over the limit of the test"),
-                });
-            }
-            self.sender.send(item).map_err(|_| Error::ConnectionClosed)
+        fn start_send(
+            mut self: Pin<&mut Self>,
+            item: JSONRPCMessage,
+        ) -> StdResult<(), Self::Error> {
+            check_length(&item, serde_json::to_vec(&item)?.len(), self.limit)?;
+            self.written.push(item);
+            Ok(())
         }
 
         fn poll_flush(
-            self: Pin<&mut Self>,
+            mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
         ) -> Poll<StdResult<(), Self::Error>> {
+            let sender = self.sender.clone().ok_or(Error::ConnectionClosed)?;
+            for message in mem::take(&mut self.written) {
+                sender.send(message).map_err(|_| Error::ConnectionClosed)?;
+            }
             Poll::Ready(Ok(()))
         }
 
         fn poll_close(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
         ) -> Poll<StdResult<(), Self::Error>> {
-            Poll::Ready(Ok(()))
+            let flushed = self.as_mut().poll_flush(cx);
+            self.sender = None;
+            flushed
         }
     }
 

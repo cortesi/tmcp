@@ -105,6 +105,23 @@ impl Decoder for JsonRpcCodec {
     }
 }
 
+/// Refuse `message`, whose JSON has `length` bytes, when its frame would be
+/// over `limit` bytes with the newline.
+///
+/// The error is all that a log line or a caller has of the message, so it
+/// tells which one it was, and nothing of its payload.
+pub fn check_length(message: &JSONRPCMessage, length: usize, limit: usize) -> Result<()> {
+    if length < limit {
+        return Ok(());
+    }
+    Err(Error::InvalidMessageFormat {
+        message: format!(
+            "Outgoing {} is {length} bytes, over the {limit} byte frame maximum",
+            message.summary()
+        ),
+    })
+}
+
 impl Encoder<JSONRPCMessage> for JsonRpcCodec {
     type Error = Error;
 
@@ -112,14 +129,7 @@ impl Encoder<JSONRPCMessage> for JsonRpcCodec {
         let json = serde_json::to_vec(&item)?;
         // Refuse here rather than let the peer's decoder sever the session.
         // The sender is the only side that can name what it tried to write.
-        if json.len() >= MAX_FRAME_LENGTH {
-            return Err(Error::InvalidMessageFormat {
-                message: format!(
-                    "Outgoing message is {} bytes, over the {MAX_FRAME_LENGTH} byte frame maximum",
-                    json.len()
-                ),
-            });
-        }
+        check_length(&item, json.len(), MAX_FRAME_LENGTH)?;
         dst.reserve(json.len() + 1);
         dst.put_slice(&json);
         dst.put_u8(b'\n');
@@ -274,6 +284,13 @@ mod tests {
             error.to_string().contains("frame maximum"),
             "encode error should name the frame maximum: {error}"
         );
+        assert!(
+            error
+                .to_string()
+                .contains("request \"oversized\" \"tools/call\""),
+            "encode error should name the message"
+        );
+        assert!(error.to_string().len() < 200, "and not hold its payload");
         assert!(buf.is_empty(), "a refused message must not reach the wire");
     }
 }

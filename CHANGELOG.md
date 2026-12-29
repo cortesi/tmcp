@@ -78,7 +78,9 @@ need changes: see [Migration from 0.6.0](#migration-from-060).
 - **Logs.** The transports log the kind, ID, method, error code, and size of a message, and never
   its payload.
 - **Frames.** A frame of a stream transport can have up to 64 MiB, in both directions. The limit was
-  16 MiB, for incoming frames only.
+  16 MiB, for incoming frames only. After the handshake, an outgoing message over the limit fails
+  alone, and the connection stays open: a request returns an error, an error replaces a response,
+  and a notification is dropped with a log line.
 - **API snapshots.** `McpApi::surface_digest` changes for every server.
 
 ### Removed

@@ -2421,6 +2421,11 @@ pub mod transport {
     }
 
     /// Trait for a bidirectional stream of JSON-RPC messages.
+    ///
+    /// A sink that cannot carry one message, because it is too large, refuses it
+    /// with [`Error::InvalidMessageFormat`] and stays usable: the message fails or
+    /// is dropped alone, and the connection goes on. Every other error of the sink
+    /// means that the transport failed.
     pub trait TransportStream:
         Send
         + Sink<JSONRPCMessage, Error = Error>

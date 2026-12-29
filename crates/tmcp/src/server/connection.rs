@@ -697,6 +697,8 @@ impl Connection {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+
     use async_trait::async_trait;
     use serde_json::{Value, json};
     use tokio::time::timeout;
@@ -867,5 +869,41 @@ mod tests {
             let small = (name != "small").then(|| json!(format!("{FOLLOWED}/{name}")));
             assert_eq!(updates, Vec::from_iter(small));
         }
+    }
+
+    #[tokio::test]
+    async fn the_last_changes_go_out_around_one_over_the_frame_limit() {
+        let (server, client) = TestTransport::create_pair_with_limit(LIMIT);
+        let mut client = client.framed().expect("a stream");
+        // The read half stays, so only the writer can close the transport.
+        let (sink, _incoming) = server.framed().expect("a stream").split();
+        let (queue, queued) = mpsc::channel(1);
+        let (abandoned_tx, abandoned) = mpsc::unbounded_channel();
+        let requests = outbound_requests(queue.clone(), abandoned_tx);
+        let outlet = Outlet::Connection(queue.clone());
+        let shared = Shared::new(&Server::new(|| Verbose), Audience::Connection(outlet));
+        let finish = CancellationToken::new();
+        finish.cancel();
+
+        // The writer has left its loop, and waits for the last sender of the
+        // queue, when the changes come.
+        let room = queue.reserve().await.expect("room");
+        let mut write = pin!(write(sink, &shared, requests, queued, abandoned, finish));
+        assert!(write.as_mut().now_or_never().is_none());
+        assert!(queue.is_closed());
+        for uri in ["first", &"x".repeat(LIMIT), "last"] {
+            let change = ServerNotification::resource_updated(uri);
+            shared.legacy.defer(change);
+        }
+        drop(room);
+        write.await.expect("the writer closes the transport");
+
+        for uri in ["first", "last"] {
+            let change = next(&mut client).await;
+            assert_eq!(change["params"]["uri"], uri, "{change}");
+        }
+        let end = timeout(Duration::from_secs(5), client.next()).await;
+        let end = end.expect("the writer closes the transport in time");
+        assert!(end.is_none(), "the transport is open");
     }
 }
