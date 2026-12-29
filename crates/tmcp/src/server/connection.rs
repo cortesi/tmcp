@@ -332,8 +332,9 @@ impl Writer {
 ///
 /// A message that the transport refuses, because it is too large, fails alone
 /// and not the connection: an error response replaces a response, and an error
-/// answers a request of the server, which `requests` tracks. A request whose ID
-/// leaves no room for an error response gets no answer.
+/// answers a request of the server, which `requests` tracks. A notification is
+/// dropped, and a request whose ID leaves no room for an error response gets no
+/// answer.
 async fn send(
     sink: &mut SplitSink<Wire, JSONRPCMessage>,
     requests: &RequestHandler,
@@ -368,7 +369,9 @@ async fn send(
     Ok(())
 }
 
-/// Write the queued messages until `finish`, and then those that are left.
+/// Write the queued messages until `finish`, and then those that are left. Each
+/// one goes through [`send`], so only a failure of the transport ends the
+/// writer, and with it the connection.
 async fn write(
     mut sink: SplitSink<Wire, JSONRPCMessage>,
     shared: &Shared,
@@ -386,9 +389,11 @@ async fn write(
                 while let Ok(message) = queue.try_recv() {
                     send(&mut sink, &requests, message).await?;
                 }
-                sink.send(withdrawal(id)).await?;
+                send(&mut sink, &requests, withdrawal(id)).await?;
             }
-            change = deferred.next() => sink.send(notification_message(&change)).await?,
+            change = deferred.next() => {
+                send(&mut sink, &requests, notification_message(&change)).await?;
+            }
             Some(message) = queue.recv() => send(&mut sink, &requests, message).await?,
             () = finish.cancelled() => break,
         }
@@ -398,7 +403,7 @@ async fn write(
         send(&mut sink, &requests, message).await?;
     }
     while let Some(change) = deferred.pop() {
-        sink.send(notification_message(&change)).await?;
+        send(&mut sink, &requests, notification_message(&change)).await?;
     }
     sink.close().await
 }
@@ -699,28 +704,50 @@ mod tests {
     use super::*;
     use crate::{
         Arguments, ServerHandle,
-        schema::{CallToolResponse, CallToolResult, ServerDescription},
+        schema::{
+            CallToolResponse, CallToolResult, LoggingLevel, ServerDescription, ServerNotification,
+        },
         transport::TestTransport,
     };
 
     /// The frame limit of the transport of the tests.
     const LIMIT: usize = 4096;
 
-    /// A server whose tools `result` and `error` answer with too much.
+    /// The resource that the legacy client of the tests follows.
+    const FOLLOWED: &str = "file:///dir";
+
+    /// A server whose tools `result` and `error` answer with too much, and
+    /// whose tools `update` and `deferred` send an update that is too large,
+    /// and one that is not.
     struct Verbose;
 
     #[async_trait]
     impl ServerHandler for Verbose {
         async fn describe(&self, _ctx: &ServerCtx) -> Result<ServerDescription> {
-            Ok(ServerDescription::new("verbose").with_tools())
+            Ok(ServerDescription::new("verbose")
+                .with_tools()
+                .with_logging()
+                .with_resources_subscribe())
         }
 
         async fn call_tool(
             &self,
-            _ctx: &ServerCtx,
+            ctx: &ServerCtx,
             name: String,
             _arguments: Option<Arguments>,
         ) -> Result<CallToolResponse> {
+            if name == "deferred" {
+                // The tool does not yield, so the queue of the writer fills,
+                // and the updates wait outside it.
+                let mut logs = 0..=WRITE_QUEUE;
+                assert!(logs.any(|log| ctx.send_log(LoggingLevel::Error, log).is_err()));
+            }
+            if name == "deferred" || name == "update" {
+                for below in ["x".repeat(LIMIT), name.clone()] {
+                    let uri = format!("{FOLLOWED}/{below}");
+                    ctx.notify(ServerNotification::resource_updated(uri))?;
+                }
+            }
             let text = match name.as_str() {
                 "result" => "x".repeat(LIMIT),
                 "error" => return Err(Error::InternalError("x".repeat(LIMIT))),
@@ -746,6 +773,16 @@ mod tests {
         client.send(message).await.expect("send");
     }
 
+    /// Return the next message of the server.
+    async fn next(client: &mut Wire) -> Value {
+        let incoming = timeout(Duration::from_secs(5), client.next())
+            .await
+            .expect("a message in time")
+            .expect("an open connection")
+            .expect("a message");
+        serde_json::to_value(incoming.message).expect("JSON")
+    }
+
     /// Call the tool `name`, and return the next message of the server.
     async fn call(client: &mut Wire, id: i64, name: &str) -> Value {
         let call = json!({
@@ -756,12 +793,7 @@ mod tests {
             }}
         });
         send_json(client, call).await;
-        let incoming = timeout(Duration::from_secs(5), client.next())
-            .await
-            .expect("a message in time")
-            .expect("an open connection")
-            .expect("a message");
-        serde_json::to_value(incoming.message).expect("JSON")
+        next(client).await
     }
 
     #[tokio::test]
@@ -793,6 +825,47 @@ mod tests {
             let small = call(&mut client, id, "small").await;
             assert_eq!(small["id"], id, "{small}");
             assert_eq!(small["result"]["content"][0]["text"], "small", "{small}");
+        }
+    }
+
+    /// Return a legacy request.
+    fn request(id: i64, method: &str, params: &Value) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    }
+
+    #[tokio::test]
+    async fn an_update_over_the_frame_limit_is_dropped_alone() {
+        let (_server, mut client) = serve().await;
+        let initialize = json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "client", "version": "1"}
+        });
+        for (id, method, params) in [
+            (0, "initialize", initialize),
+            (1, "resources/subscribe", json!({"uri": FOLLOWED})),
+        ] {
+            send_json(&mut client, request(id, method, &params)).await;
+            let done = next(&mut client).await;
+            assert!(done["id"] == id && done["result"].is_object(), "{done}");
+        }
+        for (id, name) in [(2, "update"), (3, "deferred"), (4, "small")] {
+            let call = request(id, "tools/call", &json!({"name": name}));
+            send_json(&mut client, call).await;
+            let mut updates = Vec::new();
+            let done = loop {
+                let message = next(&mut client).await;
+                match message["method"].as_str() {
+                    Some("notifications/resources/updated") => {
+                        updates.push(message["params"]["uri"].clone());
+                    }
+                    Some(_) => {}
+                    None => break message,
+                }
+            };
+            assert_eq!(done["result"]["content"][0]["text"], name, "{done}");
+            let small = (name != "small").then(|| json!(format!("{FOLLOWED}/{name}")));
+            assert_eq!(updates, Vec::from_iter(small));
         }
     }
 }

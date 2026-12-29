@@ -36,11 +36,13 @@ pub enum Frame {
 /// and yielded as [`Frame::Malformed`], so callers can answer it and keep the
 /// connection alive; framing stays consistent because
 /// resynchronization happens at the next newline. A frame exceeding
-/// [`MAX_FRAME_LENGTH`] is reported as the fatal
-/// [`Error::InvalidMessageFormat`] in either direction. The encoder refuses an
-/// oversized message before it reaches the wire, so the sender learns the size
-/// it tried to write. Without that check the peer's decoder is the only guard,
-/// and the sender observes nothing but a closed connection.
+/// [`MAX_FRAME_LENGTH`] is reported as [`Error::InvalidMessageFormat`] in
+/// either direction. The error is fatal for the decoder, which cannot find the
+/// next frame. The encoder refuses an oversized message before any of it
+/// reaches the wire, so only that message fails, the connection goes on, and
+/// the sender learns the size it tried to write. Without that check the peer's
+/// decoder is the only guard, and the sender observes nothing but a closed
+/// connection.
 #[derive(Default)]
 pub struct JsonRpcCodec {
     /// Index from which to resume scanning for the next newline, so
