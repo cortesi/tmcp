@@ -6,7 +6,7 @@
 
 use std::{
     fmt,
-    future::{self, Future},
+    future::{self, Future, poll_fn},
     pin::Pin,
     sync::{
         Arc, Mutex as StdMutex,
@@ -68,6 +68,30 @@ pub fn timeout_millis(timeout: Duration) -> u64 {
 
 /// Transport sink type used by the request handler.
 pub type TransportSink = Arc<TokioMutex<SplitSink<Box<dyn TransportStream>, JSONRPCMessage>>>;
+
+/// Send `message` through `sink`, and flush it: the split sink reports a
+/// refusal only then.
+///
+/// The transport refuses a message over its frame limit with
+/// [`Error::InvalidMessageFormat`], and stays usable, so that error fails the
+/// message and not the connection. Every other error is a failure of the
+/// transport.
+///
+/// A send that its caller drops while the transport blocks leaves its message
+/// in the sink, and the next send delivers it first. Its refusal concerns no
+/// caller any more, and must not fail `message`.
+pub async fn send_through(
+    sink: &mut SplitSink<Box<dyn TransportStream>, JSONRPCMessage>,
+    message: JSONRPCMessage,
+) -> Result<()> {
+    match poll_fn(|cx| sink.poll_ready_unpin(cx)).await {
+        Err(error @ Error::InvalidMessageFormat { .. }) => {
+            tracing::error!("An abandoned message was not sent: {error}");
+        }
+        ready => ready?,
+    }
+    sink.send(message).await
+}
 
 /// The sender of the cancellation notices of a connection.
 ///
@@ -553,8 +577,7 @@ impl RequestHandler {
 
         if let Some(transport_tx) = transport {
             let mut tx = transport_tx.lock().await;
-            tx.send(message).await?;
-            Ok(())
+            send_through(&mut tx, message).await
         } else {
             Err(Error::Transport("Not connected".to_string()))
         }
@@ -766,7 +789,7 @@ mod tests {
         AuthChallenge,
         jsonrpc::error_object,
         schema::{Era, ErrorObject, JSONRPCErrorResponse, JSONRPCResult, JSONRPCResultResponse},
-        transport::{StreamTransport, Transport},
+        transport::{StreamTransport, TestTransport, Transport},
     };
 
     #[test]
@@ -806,6 +829,43 @@ mod tests {
         let (sink, _stream) = stream.split();
         let handler = RequestHandler::new(Some(Arc::new(TokioMutex::new(sink))), "test".into());
         (handler, peer)
+    }
+
+    #[tokio::test]
+    async fn a_request_over_the_frame_limit_fails_alone() {
+        let (local, _peer) = TestTransport::create_pair_with_limit(512);
+        let (sink, _stream) = local.framed().expect("a stream").split();
+        let sink = Arc::new(TokioMutex::new(sink));
+        let handler = RequestHandler::new(Some(Arc::clone(&sink)), "test".into());
+        let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel();
+        handler.set_cancellations(Some(cancel_tx));
+        let small = || Request {
+            method: "test/small".into(),
+            params: None,
+        };
+
+        let refused = handler.prepare_raw(large_request(), None).send().await;
+        assert!(
+            matches!(refused, Err(Error::InvalidMessageFormat { .. })),
+            "{refused:?}"
+        );
+        assert!(handler.inner.pending_requests.is_empty());
+        assert!(cancel_rx.try_recv().is_err(), "the peer has no request");
+        let sent = handler.prepare_raw(small(), None).send().await;
+        sent.map(drop).expect("the next request is sent");
+
+        // A sender that stops waiting for a blocked transport leaves its
+        // message in the sink, and the next send finds it there.
+        let large = JSONRPCMessage::Request(JSONRPCRequest {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id: RequestId::Number(1),
+            request: large_request(),
+        });
+        let mut abandoned = sink.lock().await;
+        abandoned.start_send_unpin(large).expect("the sink is free");
+        drop(abandoned);
+        let sent = handler.prepare_raw(small(), None).send().await;
+        sent.map(drop).expect("the next request is sent");
     }
 
     /// A request body larger than the transport buffer of a blocked handler.

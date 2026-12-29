@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use tokio::{
     sync::{Mutex, mpsc},
     task::JoinHandle,
@@ -18,7 +18,7 @@ use crate::{
     context::ClientCtx,
     jsonrpc::{create_jsonrpc_notification, parse_typed_notification},
     legacy::client::{send_response, serve_request},
-    request_handler::{RequestHandler, TransportSink},
+    request_handler::{RequestHandler, TransportSink, send_through},
     schema::{
         ClientNotification, JSONRPCMessage, JSONRPCNotification, JSONRPCRequest, JSONRPCResponse,
         MalformedMessage, RequestId, ServerNotification,
@@ -287,7 +287,7 @@ async fn write_messages(
                 else => return,
             };
             let message = JSONRPCMessage::Notification(create_jsonrpc_notification(&notification));
-            let sent = sink.lock().await.send(message).await;
+            let sent = send_through(&mut *sink.lock().await, message).await;
             match sent {
                 Ok(()) => {}
                 Err(e @ Error::InvalidMessageFormat { .. }) => {
@@ -314,6 +314,7 @@ async fn write_messages(
 mod tests {
     use std::time::Duration;
 
+    use futures::SinkExt;
     use serde_json::{Value, json};
     use tokio::{join, time::timeout};
 
